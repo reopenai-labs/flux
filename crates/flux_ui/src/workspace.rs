@@ -1,0 +1,2170 @@
+use std::collections::HashMap;
+
+use flux_config::AppState;
+use flux_core::{
+    AppPaths, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
+    ProjectTaskSummary, SimpleDate, TaskId, TaskPriority, TaskStatus, UpdateProject, UpdateTask,
+    format_assignees, parse_assignees,
+};
+use flux_storage::{Database, ProjectRepository, TaskRepository};
+use gpui::{
+    Context, Entity, Focusable, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollHandle, SharedString, Subscription, Window, div, point, prelude::*, px,
+};
+use tracing::error;
+
+use crate::actions::{NewProjectAction, NewTaskAction, ToggleSidebar};
+use crate::gantt::render_gantt;
+use crate::sidebar::render_sidebar;
+use crate::text_input::{TextInput, TextInputEvent};
+
+/// Default widths (in logical px) for the 9 Gantt table columns:
+/// `[任务名称, 优先级, 负责人, 状态, 预计上线, 开始日期, 提测日期, 结束日期, 外部依赖]`.
+pub(crate) const DEFAULT_COL_WIDTHS: [f32; 9] =
+    [180.0, 72.0, 120.0, 88.0, 112.0, 108.0, 108.0, 108.0, 120.0];
+
+/// Minimum allowed width (in logical px) for each column when dragging dividers.
+pub(crate) const MIN_COL_WIDTHS: [f32; 9] = [96.0, 56.0, 76.0, 72.0, 96.0, 96.0, 96.0, 96.0, 76.0];
+
+/// Default visibility for the 9 Gantt table columns (`外部依赖` hidden by default).
+pub(crate) const DEFAULT_COL_VISIBLE: [bool; 9] =
+    [true, true, true, true, true, true, true, true, false];
+
+/// Feature switch controlling whether the left project sidebar can be resized by dragging.
+pub(crate) const SIDEBAR_RESIZABLE: bool = true;
+
+/// Maximum allowed width (in logical px) for any column.
+const MAX_COL_WIDTH: f32 = 420.0;
+
+const DEFAULT_SIDEBAR_WIDTH: f32 = 256.0;
+const MIN_SIDEBAR_WIDTH: f32 = DEFAULT_SIDEBAR_WIDTH;
+const MAX_SIDEBAR_WIDTH: f32 = 440.0;
+
+const MIN_TABLE_PANE_WIDTH: f32 = 220.0;
+const MAX_TABLE_PANE_WIDTH: f32 = 1200.0;
+
+pub(crate) const DAY_COLUMN_WIDTH: f32 = 52.0;
+
+pub(crate) enum ProjectFormMode {
+    Create,
+    Edit(ProjectId),
+}
+
+pub(crate) struct ProjectFormState {
+    pub mode: ProjectFormMode,
+    pub name_input: Entity<TextInput>,
+    pub desc_input: Entity<TextInput>,
+    pub current_version_input: Entity<TextInput>,
+    pub next_version_input: Entity<TextInput>,
+    pub next_release_date: Option<SimpleDate>,
+    pub release_picker_month: Option<SimpleDate>,
+    pub color_hex: u32,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Text/tag columns edited inline with a `TextInput`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditableField {
+    Title,
+    Assignees,
+    Dependencies,
+}
+
+impl EditableField {
+    pub(crate) const fn is_multi_tag(self) -> bool {
+        matches!(self, Self::Assignees | Self::Dependencies)
+    }
+}
+
+/// Target cell for inline text editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CellEditTarget {
+    Existing(TaskId, EditableField),
+    NewRowTitle(usize),
+}
+
+pub(crate) struct ActiveCellEdit {
+    pub target: CellEditTarget,
+    pub input: Entity<TextInput>,
+    pub anchor_pos: Option<Point<Pixels>>,
+    _subscription: Subscription,
+}
+
+/// Dropdown selector columns (`优先级` / `状态`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropdownKind {
+    Priority,
+    Status,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveDropdown {
+    pub task_id: TaskId,
+    pub kind: DropdownKind,
+    pub position: Point<Pixels>,
+}
+
+/// Date columns edited via the visual calendar picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateField {
+    ExpectedLaunch,
+    StartDate,
+    TestSubmit,
+    EndDate,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveDatePicker {
+    pub task_id: TaskId,
+    pub field: DateField,
+    /// First day of the month currently shown in the calendar grid.
+    pub view_month: SimpleDate,
+    pub position: Point<Pixels>,
+}
+
+/// Right-click context menu anchored at cursor position for a task row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TaskContextMenu {
+    pub task_id: TaskId,
+    pub position: Point<Pixels>,
+}
+
+/// Payload carried during a GPUI task row drag-and-drop reorder operation.
+#[derive(Debug, Clone)]
+pub(crate) struct DraggedTask {
+    pub task_id: TaskId,
+    pub title: SharedString,
+}
+
+/// Payload carried during a GPUI project card drag-and-drop reorder operation.
+#[derive(Debug, Clone)]
+pub(crate) struct DraggedProject {
+    pub project_id: ProjectId,
+    pub name: SharedString,
+    pub color_hex: u32,
+}
+
+/// Confirmation state shown when creating a task whose title duplicates an existing task.
+#[derive(Debug, Clone)]
+pub(crate) struct DuplicateTaskPrompt {
+    pub project_id: ProjectId,
+    pub payload: NewTask,
+    pub existing_task_id: TaskId,
+    pub existing_title: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColumnResizeState {
+    pub col_index: usize,
+    pub start_x: f32,
+    pub start_width: f32,
+}
+
+/// Root workspace view combining the left project sidebar and right spreadsheet-Gantt chart.
+pub struct WorkspaceView {
+    project_repo: ProjectRepository,
+    task_repo: TaskRepository,
+    paths: AppPaths,
+    state: AppState,
+    pub(crate) projects: Vec<Project>,
+    pub(crate) project_summaries: HashMap<ProjectId, ProjectTaskSummary>,
+    pub(crate) selected_project_id: Option<ProjectId>,
+    pub(crate) tasks: Vec<GanttTask>,
+    pub(crate) selected_task_id: Option<TaskId>,
+    pub(crate) sidebar_visible: bool,
+    pub(crate) sidebar_width: f32,
+    pub(crate) resizing_sidebar: Option<(f32, f32)>,
+    pub(crate) table_pane_width: f32,
+    pub(crate) resizing_split: Option<(f32, f32)>,
+    pub(crate) table_h_scroll: ScrollHandle,
+    pub(crate) task_v_scroll: ScrollHandle,
+    pub(crate) dragging_table_scrollbar: Option<(f32, f32)>,
+    pub(crate) timeline_h_scroll: ScrollHandle,
+    pub(crate) panning_timeline: Option<(f32, f32)>,
+    pub(crate) dragging_timeline_scrollbar: Option<(f32, f32)>,
+    pub(crate) hovered_timeline_task: Option<TaskId>,
+    pub(crate) last_mouse_pos: Point<Pixels>,
+    pub(crate) col_widths: [f32; 9],
+    pub(crate) col_visible: [bool; 9],
+    pub(crate) column_picker_open: Option<Point<Pixels>>,
+    pub(crate) resizing_col: Option<ColumnResizeState>,
+    pub(crate) project_form: Option<ProjectFormState>,
+    pub(crate) active_cell_edit: Option<ActiveCellEdit>,
+    pub(crate) active_dropdown: Option<ActiveDropdown>,
+    pub(crate) active_date_picker: Option<ActiveDatePicker>,
+    pub(crate) context_menu: Option<TaskContextMenu>,
+    pub(crate) duplicate_prompt: Option<DuplicateTaskPrompt>,
+    pub(crate) status_message: Option<String>,
+}
+
+impl WorkspaceView {
+    /// Creates the workspace view and triggers asynchronous initial loading from SQLite.
+    pub fn new(db: Database, paths: AppPaths, state: AppState, cx: &mut Context<'_, Self>) -> Self {
+        let view = Self {
+            project_repo: ProjectRepository::new(db.clone()),
+            task_repo: TaskRepository::new(db),
+            paths,
+            state,
+            projects: Vec::new(),
+            project_summaries: HashMap::new(),
+            selected_project_id: None,
+            tasks: Vec::new(),
+            selected_task_id: None,
+            sidebar_visible: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            resizing_sidebar: None,
+            table_pane_width: DEFAULT_COL_WIDTHS
+                .iter()
+                .zip(DEFAULT_COL_VISIBLE.iter())
+                .filter_map(|(&w, &visible)| visible.then_some(w))
+                .sum(),
+            resizing_split: None,
+            table_h_scroll: ScrollHandle::new(),
+            task_v_scroll: ScrollHandle::new(),
+            dragging_table_scrollbar: None,
+            timeline_h_scroll: ScrollHandle::new(),
+            panning_timeline: None,
+            dragging_timeline_scrollbar: None,
+            hovered_timeline_task: None,
+            last_mouse_pos: Point::default(),
+            col_widths: DEFAULT_COL_WIDTHS,
+            col_visible: DEFAULT_COL_VISIBLE,
+            column_picker_open: None,
+            resizing_col: None,
+            project_form: None,
+            active_cell_edit: None,
+            active_dropdown: None,
+            active_date_picker: None,
+            context_menu: None,
+            duplicate_prompt: None,
+            status_message: None,
+        };
+        view.bootstrap_data(cx);
+        view
+    }
+
+    /// Returns the currently selected project, if any.
+    pub(crate) fn active_project(&self) -> Option<&Project> {
+        let id = self.selected_project_id?;
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    fn bootstrap_data(&self, cx: &mut Context<'_, Self>) {
+        let project_repo = self.project_repo.clone();
+        let task_repo = self.task_repo.clone();
+        let preferred_id = self.state.last_project_id.map(ProjectId);
+
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let projects = project_repo.list()?;
+                    let summaries = project_repo.list_task_summaries()?;
+                    let selected_id = preferred_id
+                        .filter(|id| projects.iter().any(|p| p.id == *id))
+                        .or_else(|| projects.first().map(|p| p.id));
+                    let tasks = match selected_id {
+                        Some(id) => task_repo.list_by_project(id)?,
+                        None => Vec::new(),
+                    };
+                    Ok::<_, flux_storage::StorageError>((projects, summaries, selected_id, tasks))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match loaded {
+                    Ok((projects, summaries, selected_id, tasks)) => {
+                        this.projects = projects;
+                        this.project_summaries = summaries;
+                        this.selected_project_id = selected_id;
+                        this.tasks = tasks;
+                        this.status_message = None;
+                        this.scroll_timeline_to_default();
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to load projects from sqlite");
+                        this.status_message = Some(format!("加载数据失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn selected_project(&self) -> Option<&Project> {
+        let id = self.selected_project_id?;
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    pub(crate) fn select_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
+        if self.selected_project_id == Some(project_id) {
+            return;
+        }
+        self.selected_project_id = Some(project_id);
+        self.selected_task_id = None;
+        self.hovered_timeline_task = None;
+        self.duplicate_prompt = None;
+        self.clear_all_popovers();
+        self.active_cell_edit = None;
+        self.status_message = None;
+        self.persist_selected_project(project_id, cx);
+        self.reload_tasks_for(project_id, cx);
+        cx.notify();
+    }
+
+    fn clear_all_popovers(&mut self) {
+        self.active_dropdown = None;
+        self.active_date_picker = None;
+        self.context_menu = None;
+        self.column_picker_open = None;
+    }
+
+    pub(crate) fn toggle_column_picker(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.active_dropdown = None;
+        self.active_date_picker = None;
+        self.context_menu = None;
+        if self.column_picker_open.is_some() {
+            self.column_picker_open = None;
+        } else {
+            self.column_picker_open = Some(position);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_column_visibility(
+        &mut self,
+        col_index: usize,
+        cx: &mut Context<'_, Self>,
+    ) {
+        // Column 0 (`任务名称`) is always kept visible.
+        if col_index == 0 || col_index >= self.col_visible.len() {
+            return;
+        }
+        let was_visible = self.col_visible[col_index];
+        self.col_visible[col_index] = !was_visible;
+        let col_w = self.col_widths[col_index];
+        let total = self.total_table_columns_width();
+        if was_visible {
+            self.table_pane_width = self.table_pane_width.min(total).max(MIN_TABLE_PANE_WIDTH);
+        } else {
+            self.table_pane_width = (self.table_pane_width + col_w)
+                .min(total)
+                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+        }
+        let max_scroll = (total - self.table_pane_width).max(0.0);
+        let cur_scroll = (-f32::from(self.table_h_scroll.offset().x)).clamp(0.0, max_scroll);
+        self.table_h_scroll
+            .set_offset(point(px(-cur_scroll), px(0.0)));
+        cx.notify();
+    }
+
+    fn reload_tasks_for(&self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { task_repo.list_by_project(project_id) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.tasks = tasks;
+                        this.status_message = None;
+                        this.scroll_timeline_to_default();
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to load tasks for project");
+                        this.status_message = Some(format!("加载任务失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn persist_selected_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
+        self.state.last_project_id = Some(project_id.as_i64());
+        let state_snapshot = self.state.clone();
+        let state_path = self.paths.state_file();
+
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = state_snapshot.save(&state_path) {
+                    error!(error = %err, "failed to persist state.json");
+                }
+            })
+            .detach();
+    }
+
+    pub(crate) fn open_create_project_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let color = PROJECT_COLORS[self.projects.len() % PROJECT_COLORS.len()];
+        self.open_project_form(
+            ProjectFormMode::Create,
+            "",
+            "",
+            "",
+            "",
+            None,
+            color,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_edit_project_form(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned() else {
+            return;
+        };
+        self.open_project_form(
+            ProjectFormMode::Edit(project_id),
+            &project.name,
+            &project.description,
+            &project.current_version,
+            &project.next_version,
+            project.next_release_date,
+            project.color_hex,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_project_form(
+        &mut self,
+        mode: ProjectFormMode,
+        name: &str,
+        description: &str,
+        current_version: &str,
+        next_version: &str,
+        next_release_date: Option<SimpleDate>,
+        color_hex: u32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let name_input = cx.new(|cx| {
+            let mut input = TextInput::new("输入项目名称...", cx);
+            input.set_value(name, cx);
+            input
+        });
+        let desc_input = cx.new(|cx| {
+            let mut input = TextInput::new("项目简介（可选）", cx);
+            input.set_value(description, cx);
+            input
+        });
+        let current_version_input = cx.new(|cx| {
+            let mut input = TextInput::new("当前版本号（如 v1.0.0）", cx);
+            input.set_value(current_version, cx);
+            input
+        });
+        let next_version_input = cx.new(|cx| {
+            let mut input = TextInput::new("下个版本号（如 v1.1.0）", cx);
+            input.set_value(next_version, cx);
+            input
+        });
+
+        let subs =
+            vec![
+                cx.subscribe_in(
+                    &name_input,
+                    window,
+                    |this, _, event, window, cx| match event {
+                        TextInputEvent::Submit => this.submit_project_form(cx),
+                        TextInputEvent::Cancel => this.close_project_form(cx),
+                        TextInputEvent::NextField => this.focus_project_form_field(1, window, cx),
+                        TextInputEvent::PrevField => this.focus_project_form_field(3, window, cx),
+                    },
+                ),
+                cx.subscribe_in(
+                    &desc_input,
+                    window,
+                    |this, _, event, window, cx| match event {
+                        TextInputEvent::Submit => this.submit_project_form(cx),
+                        TextInputEvent::Cancel => this.close_project_form(cx),
+                        TextInputEvent::NextField => this.focus_project_form_field(2, window, cx),
+                        TextInputEvent::PrevField => this.focus_project_form_field(0, window, cx),
+                    },
+                ),
+                cx.subscribe_in(
+                    &current_version_input,
+                    window,
+                    |this, _, event, window, cx| match event {
+                        TextInputEvent::Submit => this.submit_project_form(cx),
+                        TextInputEvent::Cancel => this.close_project_form(cx),
+                        TextInputEvent::NextField => this.focus_project_form_field(3, window, cx),
+                        TextInputEvent::PrevField => this.focus_project_form_field(1, window, cx),
+                    },
+                ),
+                cx.subscribe_in(&next_version_input, window, |this, _, event, window, cx| {
+                    match event {
+                        TextInputEvent::Submit => this.submit_project_form(cx),
+                        TextInputEvent::Cancel => this.close_project_form(cx),
+                        TextInputEvent::NextField => this.focus_project_form_field(0, window, cx),
+                        TextInputEvent::PrevField => this.focus_project_form_field(2, window, cx),
+                    }
+                }),
+            ];
+
+        let focus_handle = name_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        self.project_form = Some(ProjectFormState {
+            mode,
+            name_input,
+            desc_input,
+            current_version_input,
+            next_version_input,
+            next_release_date,
+            release_picker_month: None,
+            color_hex,
+            _subscriptions: subs,
+        });
+        cx.notify();
+    }
+
+    fn focus_project_form_field(
+        &self,
+        field_index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(form) = &self.project_form else {
+            return;
+        };
+        let target = match field_index {
+            0 => &form.name_input,
+            1 => &form.desc_input,
+            2 => &form.current_version_input,
+            _ => &form.next_version_input,
+        };
+        let handle = target.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    pub(crate) fn toggle_project_release_picker(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(form) = &mut self.project_form {
+            if form.release_picker_month.is_some() {
+                form.release_picker_month = None;
+            } else {
+                let base = form
+                    .next_release_date
+                    .unwrap_or_else(SimpleDate::today)
+                    .first_of_month();
+                form.release_picker_month = Some(base);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn shift_project_release_month(&mut self, delta: i32, cx: &mut Context<'_, Self>) {
+        if let Some(form) = &mut self.project_form
+            && let Some(month) = &mut form.release_picker_month
+        {
+            *month = month.add_months(delta).first_of_month();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pick_project_release_date(
+        &mut self,
+        date: Option<SimpleDate>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(form) = &mut self.project_form {
+            form.next_release_date = date;
+            form.release_picker_month = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_project_form_color(&mut self, color_hex: u32, cx: &mut Context<'_, Self>) {
+        if let Some(form) = &mut self.project_form {
+            form.color_hex = color_hex;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_project_form(&mut self, cx: &mut Context<'_, Self>) {
+        self.project_form = None;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_project_form(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(form) = &self.project_form else {
+            return;
+        };
+
+        let name = form.name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.status_message = Some("项目名称不能为空".into());
+            cx.notify();
+            return;
+        }
+        let description = form.desc_input.read(cx).value().trim().to_string();
+        let current_version = form
+            .current_version_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let next_version = form.next_version_input.read(cx).value().trim().to_string();
+        let next_release_date = form.next_release_date;
+        let color_hex = form.color_hex;
+        let project_repo = self.project_repo.clone();
+
+        match form.mode {
+            ProjectFormMode::Create => {
+                let payload = NewProject {
+                    name,
+                    description,
+                    color_hex,
+                    current_version,
+                    next_version,
+                    next_release_date,
+                };
+                self.project_form = None;
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let created = project_repo.create(&payload)?;
+                            let list = project_repo.list()?;
+                            Ok::<_, flux_storage::StorageError>((created, list))
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok((created, list)) => {
+                                this.projects = list;
+                                this.selected_project_id = Some(created.id);
+                                this.tasks = Vec::new();
+                                this.status_message = None;
+                                this.persist_selected_project(created.id, cx);
+                            }
+                            Err(err) => {
+                                error!(error = %err, "failed to create project");
+                                this.status_message = Some(format!("创建项目失败: {err}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ProjectFormMode::Edit(project_id) => {
+                let payload = UpdateProject {
+                    name,
+                    description,
+                    color_hex,
+                    current_version,
+                    next_version,
+                    next_release_date,
+                };
+                self.project_form = None;
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            project_repo.update(project_id, &payload)?;
+                            project_repo.list()
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok(list) => {
+                                this.projects = list;
+                                this.status_message = None;
+                            }
+                            Err(err) => {
+                                error!(error = %err, "failed to update project");
+                                this.status_message = Some(format!("更新项目失败: {err}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn delete_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
+        self.project_form = None;
+        let project_repo = self.project_repo.clone();
+        let task_repo = self.task_repo.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    project_repo.delete(project_id)?;
+                    let list = project_repo.list()?;
+                    let next_id = list.first().map(|p| p.id);
+                    let tasks = match next_id {
+                        Some(id) => task_repo.list_by_project(id)?,
+                        None => Vec::new(),
+                    };
+                    Ok::<_, flux_storage::StorageError>((list, next_id, tasks))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((list, next_id, tasks)) => {
+                        this.projects = list;
+                        this.selected_project_id = next_id;
+                        this.selected_task_id = None;
+                        this.tasks = tasks;
+                        this.clear_all_popovers();
+                        this.active_cell_edit = None;
+                        this.status_message = None;
+                        if let Some(id) = next_id {
+                            this.persist_selected_project(id, cx);
+                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to delete project");
+                        this.status_message = Some(format!("删除项目失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn reorder_project(
+        &mut self,
+        source_id: ProjectId,
+        target_id: ProjectId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if source_id == target_id {
+            return;
+        }
+        let Some(from_idx) = self.projects.iter().position(|p| p.id == source_id) else {
+            return;
+        };
+        let Some(to_idx) = self.projects.iter().position(|p| p.id == target_id) else {
+            return;
+        };
+
+        let moved = self.projects.remove(from_idx);
+        self.projects.insert(to_idx, moved);
+
+        let ordered_ids: Vec<ProjectId> = self.projects.iter().map(|p| p.id).collect();
+        let project_repo = self.project_repo.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { project_repo.reorder(&ordered_ids) })
+                .await;
+
+            if let Err(err) = result {
+                error!(error = %err, "failed to persist project order");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some(format!("保存排序失败: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<'_, Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        cx.notify();
+    }
+
+    pub(crate) fn select_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
+        if self.selected_task_id != Some(task_id) {
+            self.selected_task_id = Some(task_id);
+            cx.notify();
+        }
+    }
+
+    /// Starts inline editing directly inside an existing task cell.
+    pub(crate) fn begin_task_cell_edit(
+        &mut self,
+        task_id: TaskId,
+        field: EditableField,
+        anchor_pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+
+        let Some(task) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+            return;
+        };
+
+        let (initial, placeholder) = match field {
+            EditableField::Title => (task.title, "任务名称"),
+            EditableField::Assignees => (task.assignees.join(", "), ""),
+            EditableField::Dependencies => (task.dependencies.join(", "), ""),
+        };
+
+        self.activate_cell_input(
+            CellEditTarget::Existing(task_id, field),
+            &initial,
+            placeholder,
+            anchor_pos,
+            window,
+            cx,
+        );
+    }
+
+    /// Starts inline editing directly inside a clicked blank row's title cell.
+    pub(crate) fn begin_blank_row_edit(
+        &mut self,
+        blank_row_index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let committing_new_row = self.active_cell_edit.as_ref().is_some_and(|edit| {
+            matches!(edit.target, CellEditTarget::NewRowTitle(_))
+                && !edit.input.read(cx).value().trim().is_empty()
+        });
+
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.selected_task_id = None;
+
+        // Committing a non-empty blank row inserts a task above the blank rows,
+        // shifting all subsequent blank row indices down by 1.
+        let target_index = if committing_new_row {
+            blank_row_index.saturating_sub(1)
+        } else {
+            blank_row_index
+        };
+
+        self.activate_cell_input(
+            CellEditTarget::NewRowTitle(target_index),
+            "",
+            "",
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn activate_cell_input(
+        &mut self,
+        target: CellEditTarget,
+        initial: &str,
+        placeholder: &'static str,
+        anchor_pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let is_multi_tag = matches!(
+            target,
+            CellEditTarget::Existing(_, field) if field.is_multi_tag()
+        );
+        let input = cx.new(|cx| {
+            let mut field = TextInput::new_in_cell(placeholder, cx);
+            field.set_dedup_delimited(is_multi_tag);
+            field.set_value(initial, cx);
+            field
+        });
+        let subscription =
+            cx.subscribe_in(
+                &input,
+                window,
+                move |this, _, event, window, cx| match event {
+                    TextInputEvent::Submit => {
+                        if is_multi_tag {
+                            this.submit_multi_tag_entry(cx);
+                        } else {
+                            this.commit_cell_edit(cx);
+                        }
+                    }
+                    TextInputEvent::Cancel => this.cancel_cell_edit(cx),
+                    TextInputEvent::NextField => this.advance_cell_edit(true, window, cx),
+                    TextInputEvent::PrevField => this.advance_cell_edit(false, window, cx),
+                },
+            );
+        let focus_handle = input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+
+        self.active_cell_edit = Some(ActiveCellEdit {
+            target,
+            input,
+            anchor_pos,
+            _subscription: subscription,
+        });
+        self.status_message = None;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_cell_edit(&mut self, cx: &mut Context<'_, Self>) {
+        self.active_cell_edit = None;
+        self.status_message = None;
+        cx.notify();
+    }
+
+    /// Commits the current cell edit and moves focus to the next/previous editable cell via Tab/Shift+Tab.
+    fn advance_cell_edit(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(current_target) = self.active_cell_edit.as_ref().map(|e| e.target) else {
+            return;
+        };
+
+        match current_target {
+            CellEditTarget::NewRowTitle(blank_idx) => {
+                let raw_value = self
+                    .active_cell_edit
+                    .as_ref()
+                    .map_or_default(|e| e.input.read(cx).value().trim().to_string());
+
+                if raw_value.is_empty() {
+                    self.active_cell_edit = None;
+                    if forward {
+                        self.begin_blank_row_edit(blank_idx + 1, window, cx);
+                    } else if let Some(last) = self.tasks.last().map(|t| t.id) {
+                        self.begin_task_cell_edit(
+                            last,
+                            EditableField::Dependencies,
+                            None,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                // Commit the new task and, if Tab was pressed forward, jump into its Assignees cell.
+                self.active_cell_edit = None;
+                let Some(project_id) = self.selected_project_id else {
+                    cx.notify();
+                    return;
+                };
+                let payload = self.build_default_new_task(project_id, raw_value.clone());
+
+                if let Some(existing) = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.title.trim().eq_ignore_ascii_case(&raw_value))
+                {
+                    self.duplicate_prompt = Some(DuplicateTaskPrompt {
+                        project_id,
+                        payload,
+                        existing_task_id: existing.id,
+                        existing_title: existing.title.clone(),
+                    });
+                    cx.notify();
+                    return;
+                }
+
+                self.create_task_and_maybe_focus_next(project_id, payload, forward, window, cx);
+            }
+            CellEditTarget::Existing(task_id, field) => {
+                self.commit_cell_edit(cx);
+                let Some(row_idx) = self.tasks.iter().position(|t| t.id == task_id) else {
+                    return;
+                };
+
+                if forward {
+                    match field {
+                        EditableField::Title => {
+                            if self.col_visible[2] {
+                                self.begin_task_cell_edit(
+                                    task_id,
+                                    EditableField::Assignees,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else if self.col_visible[8] {
+                                self.begin_task_cell_edit(
+                                    task_id,
+                                    EditableField::Dependencies,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else if let Some(next_task) = self.tasks.get(row_idx + 1) {
+                                self.begin_task_cell_edit(
+                                    next_task.id,
+                                    EditableField::Title,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                self.begin_blank_row_edit(0, window, cx);
+                            }
+                        }
+                        EditableField::Assignees => {
+                            if self.col_visible[8] {
+                                self.begin_task_cell_edit(
+                                    task_id,
+                                    EditableField::Dependencies,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else if let Some(next_task) = self.tasks.get(row_idx + 1) {
+                                self.begin_task_cell_edit(
+                                    next_task.id,
+                                    EditableField::Title,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                self.begin_blank_row_edit(0, window, cx);
+                            }
+                        }
+                        EditableField::Dependencies => {
+                            if let Some(next_task) = self.tasks.get(row_idx + 1) {
+                                self.begin_task_cell_edit(
+                                    next_task.id,
+                                    EditableField::Title,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                self.begin_blank_row_edit(0, window, cx);
+                            }
+                        }
+                    }
+                } else {
+                    match field {
+                        EditableField::Dependencies => {
+                            if self.col_visible[2] {
+                                self.begin_task_cell_edit(
+                                    task_id,
+                                    EditableField::Assignees,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                self.begin_task_cell_edit(
+                                    task_id,
+                                    EditableField::Title,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                        EditableField::Assignees => {
+                            self.begin_task_cell_edit(
+                                task_id,
+                                EditableField::Title,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        EditableField::Title => {
+                            if row_idx > 0
+                                && let Some(prev_task) = self.tasks.get(row_idx - 1)
+                            {
+                                let prev_field = if self.col_visible[8] {
+                                    EditableField::Dependencies
+                                } else if self.col_visible[2] {
+                                    EditableField::Assignees
+                                } else {
+                                    EditableField::Title
+                                };
+                                self.begin_task_cell_edit(
+                                    prev_task.id,
+                                    prev_field,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_default_new_task(&self, project_id: ProjectId, title: String) -> NewTask {
+        let today = SimpleDate::today();
+        let default_launch = self.selected_project().and_then(|p| p.next_release_date);
+        NewTask {
+            project_id,
+            title,
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            dependencies: Vec::new(),
+            expected_launch_date: default_launch,
+            start_date: today,
+            test_submit_date: None,
+            end_date: today.add_days(3),
+            status: TaskStatus::Pending,
+        }
+    }
+
+    fn create_task_and_maybe_focus_next(
+        &mut self,
+        project_id: ProjectId,
+        payload: NewTask,
+        focus_assignees: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let task_repo = self.task_repo.clone();
+        self.status_message = None;
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let created = task_repo.create(&payload)?;
+                    let tasks = task_repo.list_by_project(project_id)?;
+                    Ok::<_, flux_storage::StorageError>((created.id, tasks))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok((created_id, tasks)) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                        if focus_assignees {
+                            this.begin_task_cell_edit(
+                                created_id,
+                                EditableField::Assignees,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to create task");
+                        this.status_message = Some(format!("创建任务失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Handles pressing Enter inside a multi-tag cell (`负责人` / `外部依赖`):
+    /// persists the entered items and appends `, ` in place so the user can keep typing.
+    pub(crate) fn submit_multi_tag_entry(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(edit) = &self.active_cell_edit else {
+            return;
+        };
+        let CellEditTarget::Existing(task_id, field) = edit.target else {
+            return;
+        };
+        if !field.is_multi_tag() {
+            return;
+        }
+
+        let raw_value = edit.input.read(cx).value().trim().to_string();
+        let parsed = parse_assignees(&raw_value);
+        if parsed.is_empty() {
+            return;
+        }
+
+        let formatted_with_comma = format!("{}, ", parsed.join(", "));
+        let input_entity = edit.input.clone();
+        input_entity.update(cx, |input, cx| {
+            input.set_value(formatted_with_comma, cx);
+        });
+
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
+            return;
+        };
+        let list = match field {
+            EditableField::Assignees => &mut task.assignees,
+            EditableField::Dependencies => &mut task.dependencies,
+            EditableField::Title => return,
+        };
+        if *list == parsed {
+            cx.notify();
+            return;
+        }
+        *list = parsed;
+        let payload = update_payload_from(task);
+        self.update_task_async(task_id, payload, cx);
+    }
+
+    /// Removes a single tag from `负责人` or `外部依赖` and persists immediately.
+    pub(crate) fn remove_task_tag(
+        &mut self,
+        task_id: TaskId,
+        field: EditableField,
+        index: usize,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
+            return;
+        };
+        let list = match field {
+            EditableField::Assignees => &mut task.assignees,
+            EditableField::Dependencies => &mut task.dependencies,
+            EditableField::Title => return,
+        };
+        if index >= list.len() {
+            return;
+        }
+        list.remove(index);
+        let updated_text = list.join(", ");
+        let payload = update_payload_from(task);
+        if let Some(edit) = &self.active_cell_edit
+            && edit.target == CellEditTarget::Existing(task_id, field)
+        {
+            let input_entity = edit.input.clone();
+            input_entity.update(cx, |input, cx| {
+                input.set_value(updated_text, cx);
+            });
+        }
+        self.update_task_async(task_id, payload, cx);
+    }
+
+    /// Auto-fits all 9 data columns to the optimal width for their headers and cell contents.
+    pub(crate) fn auto_fit_column_widths(&mut self, cx: &mut Context<'_, Self>) {
+        let headers = [
+            "任务名称",
+            "优先级",
+            "负责人",
+            "状态",
+            "预计上线",
+            "开始日期",
+            "提测日期",
+            "结束日期",
+            "外部依赖",
+        ];
+        let mut fitted = [0.0_f32; 9];
+        for (idx, header) in headers.iter().enumerate() {
+            fitted[idx] = (estimate_text_width(header) + 26.0).max(MIN_COL_WIDTHS[idx]);
+        }
+
+        for task in &self.tasks {
+            fitted[0] = fitted[0].max(estimate_text_width(&task.title) + 42.0);
+            fitted[1] = fitted[1].max(68.0);
+            let assignees_str = format_assignees(&task.assignees);
+            fitted[2] = fitted[2].max(estimate_text_width(&assignees_str) + 26.0);
+            fitted[3] = fitted[3].max(estimate_text_width(task.status.label()) + 44.0);
+            let launch_extra = if task.is_launch_at_risk() { 20.0 } else { 0.0 };
+            fitted[4] = fitted[4].max(106.0 + launch_extra);
+            fitted[5] = fitted[5].max(104.0);
+            fitted[6] = fitted[6].max(104.0);
+            fitted[7] = fitted[7].max(104.0);
+            let deps_str = format_assignees(&task.dependencies);
+            fitted[8] = fitted[8].max(estimate_text_width(&deps_str) + 26.0);
+        }
+
+        for (idx, w) in fitted.iter_mut().enumerate() {
+            *w = w.clamp(MIN_COL_WIDTHS[idx], MAX_COL_WIDTH);
+        }
+
+        self.col_widths = fitted;
+        let total = self.total_table_columns_width();
+        self.table_pane_width = total.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+        self.table_h_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub(crate) fn commit_cell_edit(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(edit) = self.active_cell_edit.take() else {
+            return;
+        };
+        let raw_value = edit.input.read(cx).value().trim().to_string();
+
+        match edit.target {
+            CellEditTarget::NewRowTitle(_) => {
+                if raw_value.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                let Some(project_id) = self.selected_project_id else {
+                    cx.notify();
+                    return;
+                };
+                let payload = self.build_default_new_task(project_id, raw_value.clone());
+
+                if let Some(existing) = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.title.trim().eq_ignore_ascii_case(&raw_value))
+                {
+                    self.duplicate_prompt = Some(DuplicateTaskPrompt {
+                        project_id,
+                        payload,
+                        existing_task_id: existing.id,
+                        existing_title: existing.title.clone(),
+                    });
+                    cx.notify();
+                    return;
+                }
+
+                self.create_task_async(project_id, payload, cx);
+            }
+            CellEditTarget::Existing(task_id, field) => {
+                let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+                    cx.notify();
+                    return;
+                };
+
+                let mut payload = update_payload_from(&existing);
+
+                match field {
+                    EditableField::Title => {
+                        if raw_value.is_empty() {
+                            self.status_message = Some("任务名称不能为空".into());
+                            cx.notify();
+                            return;
+                        }
+                        payload.title = raw_value;
+                    }
+                    EditableField::Assignees => {
+                        payload.assignees = parse_assignees(&raw_value);
+                    }
+                    EditableField::Dependencies => {
+                        payload.dependencies = parse_assignees(&raw_value);
+                    }
+                }
+
+                self.update_task_async(task_id, payload, cx);
+            }
+        }
+    }
+
+    /// Confirms adding a duplicate-named task anyway.
+    pub(crate) fn confirm_duplicate_task(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(prompt) = self.duplicate_prompt.take() else {
+            return;
+        };
+        self.create_task_async(prompt.project_id, prompt.payload, cx);
+    }
+
+    /// Cancels adding a duplicate task and locates + highlights the existing task.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn cancel_duplicate_and_locate(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(prompt) = self.duplicate_prompt.take() else {
+            return;
+        };
+        self.selected_task_id = Some(prompt.existing_task_id);
+
+        if let Some((idx, task)) = self
+            .tasks
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.id == prompt.existing_task_id)
+        {
+            let row_y = (idx as f32) * 40.0;
+            self.task_v_scroll.set_offset(point(px(0.0), px(-row_y)));
+
+            let (timeline_start, _) = self.compute_timeline_window();
+            let focus_date = task.start_date.add_days(-1);
+            let offset_days = timeline_start.days_between(focus_date).max(0);
+            let scroll_x = (offset_days as f32) * DAY_COLUMN_WIDTH;
+            self.timeline_h_scroll
+                .set_offset(point(px(-scroll_x), px(0.0)));
+        }
+
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_dropdown(
+        &mut self,
+        task_id: TaskId,
+        kind: DropdownKind,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.active_date_picker = None;
+        self.context_menu = None;
+        self.selected_task_id = Some(task_id);
+
+        if self
+            .active_dropdown
+            .is_some_and(|d| d.task_id == task_id && d.kind == kind)
+        {
+            self.active_dropdown = None;
+        } else {
+            self.active_dropdown = Some(ActiveDropdown {
+                task_id,
+                kind,
+                position,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_date_picker(
+        &mut self,
+        task_id: TaskId,
+        field: DateField,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.active_dropdown = None;
+        self.context_menu = None;
+        self.selected_task_id = Some(task_id);
+
+        if self
+            .active_date_picker
+            .is_some_and(|p| p.task_id == task_id && p.field == field)
+        {
+            self.active_date_picker = None;
+            cx.notify();
+            return;
+        }
+
+        let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
+            return;
+        };
+        let initial_date = match field {
+            DateField::ExpectedLaunch => task.expected_launch_date.unwrap_or(task.end_date),
+            DateField::StartDate => task.start_date,
+            DateField::TestSubmit => task.test_submit_date.unwrap_or(task.end_date),
+            DateField::EndDate => task.end_date,
+        };
+
+        self.active_date_picker = Some(ActiveDatePicker {
+            task_id,
+            field,
+            view_month: initial_date.first_of_month(),
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn shift_date_picker_month(&mut self, delta: i32, cx: &mut Context<'_, Self>) {
+        if let Some(picker) = &mut self.active_date_picker {
+            picker.view_month = picker.view_month.add_months(delta).first_of_month();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pick_task_date(
+        &mut self,
+        task_id: TaskId,
+        field: DateField,
+        chosen: Option<SimpleDate>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_date_picker = None;
+        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+            cx.notify();
+            return;
+        };
+
+        let mut payload = update_payload_from(&existing);
+
+        match field {
+            DateField::ExpectedLaunch => {
+                payload.expected_launch_date = chosen;
+            }
+            DateField::StartDate => {
+                let Some(date) = chosen else {
+                    cx.notify();
+                    return;
+                };
+                payload.start_date = date;
+                if payload.end_date < date {
+                    payload.end_date = date;
+                }
+            }
+            DateField::TestSubmit => {
+                payload.test_submit_date = chosen;
+            }
+            DateField::EndDate => {
+                let Some(date) = chosen else {
+                    cx.notify();
+                    return;
+                };
+                if date < payload.start_date {
+                    self.status_message = Some("结束日期不能早于开始日期".into());
+                    cx.notify();
+                    return;
+                }
+                payload.end_date = date;
+            }
+        }
+
+        self.update_task_async(task_id, payload, cx);
+    }
+
+    pub(crate) fn open_task_context_menu(
+        &mut self,
+        task_id: TaskId,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.active_dropdown = None;
+        self.active_date_picker = None;
+        self.selected_task_id = Some(task_id);
+        self.context_menu = Some(TaskContextMenu { task_id, position });
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_overlays(&mut self, cx: &mut Context<'_, Self>) {
+        let mut changed = false;
+        if self.active_dropdown.is_some()
+            || self.active_date_picker.is_some()
+            || self.context_menu.is_some()
+            || self.column_picker_open.is_some()
+        {
+            self.clear_all_popovers();
+            changed = true;
+        }
+        if self.project_form.take().is_some() {
+            changed = true;
+        }
+        if self.selected_task_id.take().is_some() {
+            changed = true;
+        }
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_task_priority(
+        &mut self,
+        task_id: TaskId,
+        priority: TaskPriority,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_dropdown = None;
+        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+            cx.notify();
+            return;
+        };
+        let mut payload = update_payload_from(&existing);
+        payload.priority = priority;
+        self.update_task_async(task_id, payload, cx);
+    }
+
+    pub(crate) fn select_task_status(
+        &mut self,
+        task_id: TaskId,
+        status: TaskStatus,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_dropdown = None;
+        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+            cx.notify();
+            return;
+        };
+        let mut payload = update_payload_from(&existing);
+        payload.status = status;
+        self.update_task_async(task_id, payload, cx);
+    }
+
+    /// Reorders `source_id` to the position of `target_id` and persists via SQLite.
+    pub(crate) fn reorder_task(
+        &mut self,
+        source_id: TaskId,
+        target_id: TaskId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if source_id == target_id {
+            return;
+        }
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some(from_idx) = self.tasks.iter().position(|t| t.id == source_id) else {
+            return;
+        };
+        let Some(to_idx) = self.tasks.iter().position(|t| t.id == target_id) else {
+            return;
+        };
+
+        let moved = self.tasks.remove(from_idx);
+        self.tasks.insert(to_idx, moved);
+
+        let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
+        let task_repo = self.task_repo.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
+                .await;
+
+            if let Err(err) = result {
+                error!(error = %err, "failed to persist task order");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some(format!("保存任务排序失败: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn create_task_async(
+        &mut self,
+        project_id: ProjectId,
+        payload: NewTask,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let task_repo = self.task_repo.clone();
+        self.status_message = None;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.create(&payload)?;
+                    task_repo.list_by_project(project_id)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to create task");
+                        this.status_message = Some(format!("创建任务失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn update_task_async(
+        &mut self,
+        task_id: TaskId,
+        payload: UpdateTask,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let task_repo = self.task_repo.clone();
+        self.status_message = None;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.update(task_id, &payload)?;
+                    task_repo.list_by_project(project_id)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to update task");
+                        this.status_message = Some(format!("更新任务失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn delete_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        self.clear_all_popovers();
+        self.active_cell_edit = None;
+        if self.selected_task_id == Some(task_id) {
+            self.selected_task_id = None;
+        }
+        let task_repo = self.task_repo.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.delete(task_id)?;
+                    task_repo.list_by_project(project_id)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to delete task");
+                        this.status_message = Some(format!("删除任务失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn start_sidebar_resize(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        if !SIDEBAR_RESIZABLE {
+            return;
+        }
+        self.resizing_sidebar = Some((start_x, self.sidebar_width));
+        cx.notify();
+    }
+
+    pub(crate) fn start_split_resize(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        self.resizing_split = Some((start_x, self.table_pane_width));
+        cx.notify();
+    }
+
+    pub(crate) fn start_table_scrollbar_drag(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        let current_scroll: f32 = (-f32::from(self.table_h_scroll.offset().x)).max(0.0);
+        self.dragging_table_scrollbar = Some((start_x, current_scroll));
+        cx.notify();
+    }
+
+    pub(crate) fn total_table_columns_width(&self) -> f32 {
+        self.col_widths
+            .iter()
+            .zip(self.col_visible.iter())
+            .filter_map(|(&w, &visible)| visible.then_some(w))
+            .sum()
+    }
+
+    /// Computes an adaptive timeline range and default viewport anchor:
+    /// - If `earliest > today` (or no tasks): default left edge is `today - 1`.
+    /// - If `earliest <= today` and `today - earliest <= 4`: default left edge is `earliest - 1`.
+    /// - If `earliest < today` and `today - earliest > 4`: default left edge is `today - 4`
+    ///   (while still allowing scrolling left to `earliest - 1`).
+    pub(crate) fn compute_timeline_window(&self) -> (SimpleDate, usize) {
+        let today = SimpleDate::today();
+        let earliest_start = self.tasks.iter().map(|t| t.start_date).min();
+        let default_left = compute_default_left_date(today, earliest_start);
+        let min_date = earliest_start.map_or(default_left, |earliest| {
+            default_left.min(earliest.add_days(-1))
+        });
+
+        let project_release = self.selected_project().and_then(|p| p.next_release_date);
+        let latest_tail = self
+            .tasks
+            .iter()
+            .map(|t| {
+                t.expected_launch_date
+                    .map_or(t.end_date, |launch| t.end_date.max(launch))
+            })
+            .chain(project_release)
+            .max();
+        let max_date = latest_tail
+            .map_or(today.add_days(25), |tail| tail.add_days(7))
+            .max(default_left.add_days(30))
+            .max(today.add_days(20));
+
+        let span = (min_date.days_between(max_date) + 1).clamp(31, 730);
+        let total_days = usize::try_from(span).unwrap_or(31);
+        (min_date, total_days)
+    }
+
+    /// Replaces `self.tasks`, refreshes the active project's sidebar summary,
+    /// and adapts the horizontal scroll offset cleanly.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn apply_tasks_and_adapt_timeline(&mut self, new_tasks: Vec<GanttTask>) {
+        let (old_start, _) = self.compute_timeline_window();
+        let old_scroll_x = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
+        let viewed_days = (old_scroll_x / DAY_COLUMN_WIDTH).round() as i64;
+        let viewed_date = old_start.add_days(viewed_days);
+
+        self.tasks = new_tasks;
+        if let Some(project_id) = self.selected_project_id {
+            self.project_summaries
+                .insert(project_id, summarize_tasks(&self.tasks));
+        }
+
+        let (new_start, new_total_days) = self.compute_timeline_window();
+        let new_offset_days = new_start.days_between(viewed_date).max(0);
+        let new_total_w = (new_total_days as f32) * DAY_COLUMN_WIDTH;
+        let max_scroll = (new_total_w - 240.0).max(0.0);
+        let next_scroll = ((new_offset_days as f32) * DAY_COLUMN_WIDTH).clamp(0.0, max_scroll);
+        self.timeline_h_scroll
+            .set_offset(point(px(-next_scroll), px(0.0)));
+    }
+
+    pub(crate) fn set_hovered_timeline_task(
+        &mut self,
+        task_id: TaskId,
+        hovered: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            if self.hovered_timeline_task != Some(task_id) {
+                self.hovered_timeline_task = Some(task_id);
+                cx.notify();
+            }
+        } else if self.hovered_timeline_task == Some(task_id) {
+            self.hovered_timeline_task = None;
+            cx.notify();
+        }
+    }
+
+    /// Positions the timeline viewport at the adaptive default left date.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn scroll_timeline_to_default(&self) {
+        let today = SimpleDate::today();
+        let earliest_start = self.tasks.iter().map(|t| t.start_date).min();
+        let default_left = compute_default_left_date(today, earliest_start);
+        let (timeline_start, _) = self.compute_timeline_window();
+        let offset_days = timeline_start.days_between(default_left).max(0);
+        let scroll_x = (offset_days as f32) * DAY_COLUMN_WIDTH;
+        self.timeline_h_scroll
+            .set_offset(point(px(-scroll_x), px(0.0)));
+    }
+
+    pub(crate) fn start_timeline_pan(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        let current_scroll = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
+        self.panning_timeline = Some((start_x, current_scroll));
+        cx.notify();
+    }
+
+    pub(crate) fn start_timeline_scrollbar_drag(
+        &mut self,
+        start_x: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let current_scroll = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
+        self.dragging_timeline_scrollbar = Some((start_x, current_scroll));
+        cx.notify();
+    }
+
+    pub(crate) fn jump_timeline_to_today(&mut self, cx: &mut Context<'_, Self>) {
+        self.scroll_timeline_to_default();
+        cx.notify();
+    }
+
+    pub(crate) fn start_column_resize(
+        &mut self,
+        col_index: usize,
+        start_x: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if col_index >= self.col_widths.len() {
+            return;
+        }
+        self.resizing_col = Some(ColumnResizeState {
+            col_index,
+            start_x,
+            start_width: self.col_widths[col_index],
+        });
+        cx.notify();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.last_mouse_pos = event.position;
+        let current_x: f32 = event.position.x.into();
+        if let Some((start_x, start_width)) = self.resizing_sidebar {
+            self.sidebar_width =
+                (start_width + (current_x - start_x)).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+            cx.notify();
+            return;
+        }
+        if let Some((start_x, start_width)) = self.resizing_split {
+            let max_w = self
+                .total_table_columns_width()
+                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            self.table_pane_width =
+                (start_width + (current_x - start_x)).clamp(MIN_TABLE_PANE_WIDTH, max_w);
+            let max_scroll = (self.total_table_columns_width() - self.table_pane_width).max(0.0);
+            let cur_scroll = (-f32::from(self.table_h_scroll.offset().x)).clamp(0.0, max_scroll);
+            self.table_h_scroll
+                .set_offset(point(px(-cur_scroll), px(0.0)));
+            cx.notify();
+            return;
+        }
+        if let Some((start_x, start_scroll)) = self.dragging_table_scrollbar {
+            let total_w = self.total_table_columns_width();
+            let pane_w = self.table_pane_width.min(total_w);
+            let max_scroll = (total_w - pane_w).max(0.0);
+            if max_scroll > 0.0 {
+                let track_w = (pane_w - 8.0).max(40.0);
+                let thumb_w = ((pane_w / total_w) * track_w).clamp(32.0, track_w);
+                let movable = (track_w - thumb_w).max(1.0);
+                let delta_scroll = ((current_x - start_x) / movable) * max_scroll;
+                let next_scroll = (start_scroll + delta_scroll).clamp(0.0, max_scroll);
+                self.table_h_scroll
+                    .set_offset(point(px(-next_scroll), px(0.0)));
+                cx.notify();
+            }
+            return;
+        }
+        if let Some((start_x, start_scroll)) = self.panning_timeline {
+            let max_scroll = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
+            let next_scroll = (start_scroll - (current_x - start_x)).clamp(0.0, max_scroll);
+            self.timeline_h_scroll
+                .set_offset(point(px(-next_scroll), px(0.0)));
+            cx.notify();
+            return;
+        }
+        if let Some((start_x, start_scroll)) = self.dragging_timeline_scrollbar {
+            let max_scroll = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
+            if max_scroll > 0.0 {
+                let (_, total_days) = self.compute_timeline_window();
+                #[allow(clippy::cast_precision_loss)]
+                let total_w = (total_days as f32) * DAY_COLUMN_WIDTH;
+                let viewport_w = (total_w - max_scroll).max(120.0);
+                let track_w = (viewport_w - 64.0).max(80.0);
+                let thumb_w = ((viewport_w / total_w) * track_w).clamp(36.0, track_w);
+                let movable = (track_w - thumb_w).max(1.0);
+                let delta_scroll = ((current_x - start_x) / movable) * max_scroll;
+                let next_scroll = (start_scroll + delta_scroll).clamp(0.0, max_scroll);
+                self.timeline_h_scroll
+                    .set_offset(point(px(-next_scroll), px(0.0)));
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(resize) = self.resizing_col {
+            let delta = current_x - resize.start_x;
+            let min_w = MIN_COL_WIDTHS[resize.col_index];
+            self.col_widths[resize.col_index] =
+                (resize.start_width + delta).clamp(min_w, MAX_COL_WIDTH);
+            cx.notify();
+            return;
+        }
+        if self.hovered_timeline_task.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut changed = false;
+        if self.resizing_sidebar.take().is_some() {
+            changed = true;
+        }
+        if self.resizing_split.take().is_some() {
+            changed = true;
+        }
+        if self.dragging_table_scrollbar.take().is_some() {
+            changed = true;
+        }
+        if self.panning_timeline.take().is_some() {
+            changed = true;
+        }
+        if self.dragging_timeline_scrollbar.take().is_some() {
+            changed = true;
+        }
+        if self.resizing_col.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .overflow_hidden()
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.dismiss_overlays(cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &NewProjectAction, window, cx| {
+                this.sidebar_visible = true;
+                this.open_create_project_form(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewTaskAction, window, cx| {
+                if this.selected_project_id.is_some() {
+                    this.begin_blank_row_edit(0, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .when(self.sidebar_visible, |el| {
+                el.child(render_sidebar(self, cx))
+            })
+            .child(render_gantt(self, cx))
+    }
+}
+
+fn update_payload_from(task: &GanttTask) -> UpdateTask {
+    UpdateTask {
+        title: task.title.clone(),
+        priority: task.priority,
+        assignees: task.assignees.clone(),
+        dependencies: task.dependencies.clone(),
+        expected_launch_date: task.expected_launch_date,
+        start_date: task.start_date,
+        test_submit_date: task.test_submit_date,
+        end_date: task.end_date,
+        status: task.status,
+    }
+}
+
+fn compute_default_left_date(today: SimpleDate, earliest_start: Option<SimpleDate>) -> SimpleDate {
+    let Some(earliest) = earliest_start else {
+        return today.add_days(-1);
+    };
+    if earliest > today {
+        today.add_days(-1)
+    } else if earliest.days_between(today) <= 4 {
+        earliest.add_days(-1)
+    } else {
+        today.add_days(-4)
+    }
+}
+
+fn summarize_tasks(tasks: &[GanttTask]) -> ProjectTaskSummary {
+    let total_tasks = tasks.len();
+    let done_tasks = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Done)
+        .count();
+    let open_p0_tasks = tasks
+        .iter()
+        .filter(|t| t.priority == TaskPriority::P0 && t.status != TaskStatus::Done)
+        .count();
+    ProjectTaskSummary {
+        total_tasks,
+        done_tasks,
+        open_p0_tasks,
+    }
+}
+
+fn estimate_text_width(text: &str) -> f32 {
+    let mut width = 0.0_f32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            width += 7.6;
+        } else {
+            width += 13.0;
+        }
+    }
+    width
+}
+
+#[cfg(test)]
+mod tests {
+    use flux_core::SimpleDate;
+
+    use super::compute_default_left_date;
+
+    #[test]
+    fn default_left_date_rules() -> Result<(), Box<dyn std::error::Error>> {
+        let today = SimpleDate::parse_iso("2026-12-14").ok_or("valid today")?;
+
+        // No tasks -> today - 1
+        assert_eq!(
+            compute_default_left_date(today, None).format_iso(),
+            "2026-12-13"
+        );
+        // Earliest > today -> today - 1
+        let future = SimpleDate::parse_iso("2026-12-20").ok_or("valid future")?;
+        assert_eq!(
+            compute_default_left_date(today, Some(future)).format_iso(),
+            "2026-12-13"
+        );
+        // Earliest <= today and diff <= 4 -> earliest - 1
+        let recent = SimpleDate::parse_iso("2026-12-12").ok_or("valid recent")?;
+        assert_eq!(
+            compute_default_left_date(today, Some(recent)).format_iso(),
+            "2026-12-11"
+        );
+        // Earliest < today and diff > 4 -> today - 4
+        let old = SimpleDate::parse_iso("2026-12-01").ok_or("valid old")?;
+        assert_eq!(
+            compute_default_left_date(today, Some(old)).format_iso(),
+            "2026-12-10"
+        );
+        Ok(())
+    }
+}

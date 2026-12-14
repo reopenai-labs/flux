@@ -1,0 +1,16 @@
+[package]
+name = "flux_ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flux_config.workspace = true
+flux_core.workspace = true
+flux_storage.workspace = true
+gpui.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

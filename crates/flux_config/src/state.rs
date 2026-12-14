@@ -1,0 +1,85 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ConfigError;
+use crate::atomic::write_atomic;
+
+/// Persisted window dimensions in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for WindowGeometry {
+    fn default() -> Self {
+        Self {
+            width: 1120.0,
+            height: 740.0,
+        }
+    }
+}
+
+/// Non-critical UI runtime state persisted in `~/.config/flux/state.json`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    pub window: WindowGeometry,
+    pub last_project_id: Option<i64>,
+}
+
+impl AppState {
+    /// Loads `state.json` from `path`, returning defaults when the file does not yet exist.
+    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+
+        let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+        serde_json::from_str(&raw).map_err(|source| ConfigError::Json {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Atomically persists UI state as formatted JSON.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let serialized = serde_json::to_vec_pretty(self).map_err(|source| ConfigError::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        write_atomic(path, &serialized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppState, WindowGeometry};
+
+    #[test]
+    fn round_trip_state_file() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("state.json");
+
+        assert_eq!(AppState::load_or_default(&path)?, AppState::default());
+
+        let state = AppState {
+            window: WindowGeometry {
+                width: 1280.0,
+                height: 820.0,
+            },
+            last_project_id: Some(42),
+        };
+        state.save(&path)?;
+
+        let loaded = AppState::load_or_default(&path)?;
+        assert_eq!(loaded, state);
+        Ok(())
+    }
+}

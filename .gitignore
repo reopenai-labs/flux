@@ -1,0 +1,11 @@
+/target
+/dist
+.DS_Store
+*.swp
+*.swo
+.env
+
+# Local AI agent instructions & Cargo mirror config
+AGENTS.md
+.agents/
+.cargo/

@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/flux_app",
+    "crates/flux_assets",
+    "crates/flux_config",
+    "crates/flux_core",
+    "crates/flux_storage",
+    "crates/flux_ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+flux_assets = { path = "crates/flux_assets" }
+flux_config = { path = "crates/flux_config" }
+flux_core = { path = "crates/flux_core" }
+flux_storage = { path = "crates/flux_storage" }
+flux_ui = { path = "crates/flux_ui" }
+
+# UI
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
+rust-embed = "8"
+
+# Storage
+rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }
+rusqlite_migration = "2.9"
+
+# Config & Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Error handling & Logging
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Testing
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
