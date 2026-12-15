@@ -14,6 +14,9 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/007_delivery_pipeline.sql")),
         M::up(include_str!("migrations/008_stage_wait_anchor_sync.sql")),
         M::up(include_str!("migrations/009_simplify_wait_reason.sql")),
+        M::up(include_str!(
+            "migrations/010_stage_assignees_and_task_groups.sql"
+        )),
     ])
 }
 

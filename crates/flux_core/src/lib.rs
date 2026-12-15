@@ -8,8 +8,8 @@ pub mod project;
 pub use date::SimpleDate;
 pub use error::CoreError;
 pub use gantt::{
-    GanttTask, NewTask, TaskId, TaskPriority, TaskStatus, UpdateTask, format_assignees,
-    parse_assignees,
+    GROUP_COLORS, GanttTask, NewTask, TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStatus,
+    UpdateTask, format_assignees, parse_assignees,
 };
 pub use paths::AppPaths;
 pub use pipeline::{

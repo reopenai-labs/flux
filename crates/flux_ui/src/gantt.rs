@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use flux_core::{
-    ExpectedDeliveryStatus, GanttTask, Project, SimpleDate, StageKey, StageState, TaskId,
-    TaskPriority, format_assignees,
+    ExpectedDeliveryStatus, GROUP_COLORS, GanttTask, Project, SimpleDate, StageKey, StageState,
+    TaskGroup, TaskId, TaskPriority, format_assignees,
 };
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString,
@@ -13,14 +13,18 @@ use gpui::{
 
 use crate::Theme;
 use crate::workspace::{
-    ActiveDatePicker, ActiveDropdown, BarDragMode, CellEditTarget, ConfirmDialog, DateCellMenu,
-    DateField, DraggedTask, DropdownKind, DuplicateTaskPrompt, EditableField, StageAdjustPrompt,
-    StageEditState, StageEditorDateField, StageWaitEditState, TaskContextMenu, TimelineScale,
-    WaitReasonPrompt, WorkspaceView,
+    ActiveDatePicker, ActiveDropdown, BarDragMode, CellEditTarget, ColumnHeaderContextMenu,
+    ConfirmDialog, DateCellMenu, DateField, DraggedColumn, DraggedGroup, DraggedTask, DropdownKind,
+    DuplicateTaskPrompt, EditableField, GroupContextMenu, StageAdjustPrompt, StageEditState,
+    StageEditorDateField, StageWaitEditState, TaskContextMenu, TimelineScale, WaitReasonPrompt,
+    WorkspaceView,
 };
 
 const HEADER_HEIGHT: f32 = 46.0;
 const ROW_HEIGHT: f32 = 40.0;
+const GROUP_HEADER_HEIGHT: f32 = 28.0;
+const GROUP_MARGIN_Y: f32 = 5.0;
+const GROUP_BOTTOM_PAD: f32 = 0.0;
 const MILESTONE_TRACK_HEIGHT: f32 = 20.0;
 
 fn header_height_with_track(has_track: bool) -> f32 {
@@ -77,6 +81,118 @@ impl Render for DragTaskPreview {
             .text_color(theme.text_primary)
             .child(self.title.clone())
     }
+}
+
+struct DragGroupPreview {
+    name: SharedString,
+    color_hex: u32,
+}
+
+impl Render for DragGroupPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        let accent: Hsla = rgb(self.color_hex).into();
+        let label: SharedString = if self.name.trim().is_empty() {
+            "未命名需求组".into()
+        } else {
+            self.name.clone()
+        };
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(px(8.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(accent)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(div().size(px(8.0)).rounded_full().bg(accent))
+            .child(
+                div()
+                    .text_size(theme.font_px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(label),
+            )
+    }
+}
+
+struct DragColumnPreview {
+    label: SharedString,
+}
+
+impl Render for DragColumnPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        div()
+            .px_2p5()
+            .py_1()
+            .rounded(px(7.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.accent)
+            .shadow_md()
+            .text_size(theme.font_px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_primary)
+            .child(self.label.clone())
+    }
+}
+
+enum VisualBlock<'a> {
+    Solo(&'a GanttTask),
+    Group {
+        group: &'a TaskGroup,
+        tasks: Vec<&'a GanttTask>,
+    },
+}
+
+fn build_visual_blocks<'a>(
+    tasks: &[&'a GanttTask],
+    groups: &'a [TaskGroup],
+) -> Vec<VisualBlock<'a>> {
+    let mut blocks: Vec<VisualBlock<'a>> = Vec::new();
+    for &task in tasks {
+        if let Some(gid) = task.group_id
+            && let Some(group) = groups.iter().find(|g| g.id == gid)
+        {
+            if let Some(VisualBlock::Group {
+                group: existing,
+                tasks: group_tasks,
+            }) = blocks.last_mut()
+                && existing.id == gid
+            {
+                group_tasks.push(task);
+                continue;
+            }
+            blocks.push(VisualBlock::Group {
+                group,
+                tasks: vec![task],
+            });
+            continue;
+        }
+        blocks.push(VisualBlock::Solo(task));
+    }
+    blocks
+}
+
+fn group_box_height(task_count: usize) -> f32 {
+    GROUP_HEADER_HEIGHT + f32_from_usize(task_count) * ROW_HEIGHT + GROUP_BOTTOM_PAD
+}
+
+fn blocks_total_height(blocks: &[VisualBlock<'_>], blank_rows: usize) -> f32 {
+    let content: f32 = blocks
+        .iter()
+        .map(|block| match block {
+            VisualBlock::Solo(_) => ROW_HEIGHT,
+            VisualBlock::Group { tasks, .. } => {
+                group_box_height(tasks.len()) + GROUP_MARGIN_Y * 2.0
+            }
+        })
+        .sum();
+    content + f32_from_usize(blank_rows) * ROW_HEIGHT
 }
 
 /// Renders the right-hand Excel-like spreadsheet and Gantt chart workspace.
@@ -188,6 +304,12 @@ pub(crate) fn render_gantt(
         .when_some(view.context_menu, |el, menu| {
             el.child(render_task_context_menu(view, menu, theme, window, cx))
         })
+        .when_some(view.group_context_menu, |el, menu| {
+            el.child(render_group_context_menu(view, menu, theme, cx))
+        })
+        .when_some(view.header_context_menu, |el, menu| {
+            el.child(render_header_context_menu(menu, theme, cx))
+        })
         .when_some(view.column_picker_open, |el, pos| {
             el.child(render_column_picker_popover(
                 pos,
@@ -225,6 +347,9 @@ pub(crate) fn render_gantt(
                 view.tasks.iter().find(|t| t.id == hovered_id)
             }),
             |el, task| {
+                let hovered_stage = view
+                    .hovered_stage
+                    .and_then(|(task_id, stage_id)| (task_id == task.id).then_some(stage_id));
                 let hovered_wait = view
                     .hovered_wait_stage
                     .and_then(|(task_id, stage_id)| (task_id == task.id).then_some(stage_id));
@@ -234,6 +359,7 @@ pub(crate) fn render_gantt(
                 el.child(render_timeline_hover_card(
                     task,
                     view.hover_anchor,
+                    hovered_stage,
                     hovered_wait,
                     hovered_expected,
                     theme,
@@ -250,6 +376,9 @@ fn timeline_hover_busy(view: &WorkspaceView) -> bool {
         || view.stage_adjust_prompt.is_some()
         || view.active_date_picker.is_some()
         || view.context_menu.is_some()
+        || view.group_context_menu.is_some()
+        || view.header_context_menu.is_some()
+        || view.group_name_edit.is_some()
         || view.column_picker_open.is_some()
         || view.filter_menu_open.is_some()
         || view.confirm_dialog.is_some()
@@ -732,14 +861,14 @@ fn render_gantt_body(
     let today = SimpleDate::today();
     let total_timeline_width = f32_from_usize(total_days) * day_width;
     let visible_tasks = view.visible_tasks();
+    let visual_blocks = build_visual_blocks(&visible_tasks, &view.task_groups);
     let filters_active = view.filters_active();
     let blank_rows = if filters_active {
         0
     } else {
         10_usize.saturating_sub(visible_tasks.len()).max(4)
     };
-    let row_count = visible_tasks.len() + blank_rows;
-    let rows_height = f32_from_usize(row_count) * ROW_HEIGHT;
+    let rows_height = blocks_total_height(&visual_blocks, blank_rows);
     let release_milestone = view.selected_project().and_then(|project| {
         let date = project.next_release_date?;
         let ver = project.next_version.trim();
@@ -764,7 +893,7 @@ fn render_gantt_body(
         .when(!view.calendar_only, |el| {
             el.child(render_task_table_columns(
                 view,
-                &visible_tasks,
+                &visual_blocks,
                 blank_rows,
                 has_release_track,
                 theme,
@@ -851,18 +980,36 @@ fn render_gantt_body(
                                     .w(px(total_timeline_width))
                                     .h(px(rows_height))
                                 })
-                                .children(visible_tasks.iter().map(|task| {
-                                    render_timeline_row(
-                                        view,
-                                        task,
-                                        timeline_start,
-                                        total_days,
-                                        day_width,
-                                        today,
-                                        release_milestone.as_ref().map(|m| m.date),
-                                        theme,
-                                        cx,
-                                    )
+                                .children(visual_blocks.iter().map(|block| {
+                                    match block {
+                                        VisualBlock::Solo(task) => render_timeline_row(
+                                            view,
+                                            task,
+                                            timeline_start,
+                                            total_days,
+                                            day_width,
+                                            today,
+                                            release_milestone.as_ref().map(|m| m.date),
+                                            theme,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                        VisualBlock::Group { group, tasks } => {
+                                            render_timeline_group_box(
+                                                view,
+                                                group,
+                                                tasks,
+                                                timeline_start,
+                                                total_days,
+                                                day_width,
+                                                today,
+                                                release_milestone.as_ref().map(|m| m.date),
+                                                theme,
+                                                cx,
+                                            )
+                                            .into_any_element()
+                                        }
+                                    }
                                 }))
                                 .children((0..blank_rows).map(|_| {
                                     render_empty_timeline_row(
@@ -946,7 +1093,7 @@ fn render_gantt_body(
 
 fn render_task_table_columns(
     view: &WorkspaceView,
-    tasks: &[&GanttTask],
+    blocks: &[VisualBlock<'_>],
     blank_rows: usize,
     has_release_track: bool,
     theme: Theme,
@@ -988,7 +1135,12 @@ fn render_task_table_columns(
                         .w(px(total_cols_width))
                         .h(px(header_h))
                         .child(render_table_header_row(
-                            widths, visible, header_h, theme, cx,
+                            widths,
+                            visible,
+                            view.col_order,
+                            header_h,
+                            theme,
+                            cx,
                         )),
                 ),
         )
@@ -1021,8 +1173,19 @@ fn render_task_table_columns(
                                 }))
                                 .flex()
                                 .flex_col()
-                                .children(tasks.iter().map(|task| {
-                                    render_task_table_row(view, task, widths, visible, theme, cx)
+                                .children(blocks.iter().map(|block| {
+                                    match block {
+                                        VisualBlock::Solo(task) => render_task_table_row(
+                                            view, task, widths, visible, false, theme, cx,
+                                        )
+                                        .into_any_element(),
+                                        VisualBlock::Group { group, tasks } => {
+                                            render_table_group_box(
+                                                view, group, tasks, widths, visible, theme, cx,
+                                            )
+                                            .into_any_element()
+                                        }
+                                    }
                                 }))
                                 .children((0..blank_rows).map(|blank_idx| {
                                     render_blank_table_row(
@@ -1112,6 +1275,7 @@ fn render_table_horizontal_scrollbar(
 fn render_table_header_row(
     widths: [f32; 8],
     visible: [bool; 8],
+    order: [usize; 8],
     header_height: f32,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
@@ -1122,12 +1286,17 @@ fn render_table_header_row(
         .items_center()
         .bg(theme.surface)
         .children(
-            COLUMN_HEADERS
-                .iter()
-                .enumerate()
-                .filter(|(col_idx, _)| visible[*col_idx])
-                .map(|(col_idx, label)| {
+            order
+                .into_iter()
+                .filter(|&col_idx| visible[col_idx])
+                .map(|col_idx| {
+                    let label = COLUMN_HEADERS[col_idx];
+                    let drag_payload = DraggedColumn {
+                        col_index: col_idx,
+                        label: label.into(),
+                    };
                     div()
+                        .id(("col-header", col_idx))
                         .relative()
                         .w(px(widths[col_idx]))
                         .h_full()
@@ -1136,6 +1305,31 @@ fn render_table_header_row(
                         .items_center()
                         .border_r_1()
                         .border_color(theme.grid_line)
+                        .cursor_grab()
+                        .hover(move |s| s.bg(theme.surface_hover.opacity(0.6)))
+                        .on_drag(drag_payload, |payload, _offset, _window, cx| {
+                            cx.new(|_| DragColumnPreview {
+                                label: payload.label.clone(),
+                            })
+                        })
+                        .drag_over::<DraggedColumn>(move |style, _, _, _| {
+                            style
+                                .border_l_2()
+                                .border_color(theme.accent)
+                                .bg(theme.accent.opacity(0.08))
+                        })
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedColumn, _window, cx| {
+                                this.reorder_column(dragged.col_index, col_idx, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_header_context_menu(col_idx, event.position, cx);
+                            }),
+                        )
                         .child(
                             div()
                                 .w_full()
@@ -1145,7 +1339,7 @@ fn render_table_header_row(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .truncate()
-                                .child(*label),
+                                .child(label),
                         )
                         .child(
                             div()
@@ -1162,8 +1356,12 @@ fn render_table_header_row(
                                     cx.listener(
                                         move |this, event: &gpui::MouseDownEvent, _window, cx| {
                                             cx.stop_propagation();
-                                            let start_x: f32 = event.position.x.into();
-                                            this.start_column_resize(col_idx, start_x, cx);
+                                            if event.click_count >= 2 {
+                                                this.auto_fit_single_column(col_idx, cx);
+                                            } else {
+                                                let start_x: f32 = event.position.x.into();
+                                                this.start_column_resize(col_idx, start_x, cx);
+                                            }
                                         },
                                     ),
                                 ),
@@ -1172,11 +1370,286 @@ fn render_table_header_row(
         )
 }
 
+fn render_table_group_box(
+    view: &WorkspaceView,
+    group: &TaskGroup,
+    tasks: &[&GanttTask],
+    widths: [f32; 8],
+    visible: [bool; 8],
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let group_id = group.id;
+    let raw_gid = u64::try_from(group_id.as_i64()).unwrap_or(0);
+    let group_color: Hsla = rgb(group.color_hex).into();
+    let box_height = group_box_height(tasks.len());
+    let first_task_id = tasks.first().map(|t| t.id);
+    let is_editing = view
+        .group_name_edit
+        .as_ref()
+        .is_some_and(|edit| edit.group_id == group_id);
+    let display_name: SharedString = if group.name.trim().is_empty() {
+        "点击命名需求…".into()
+    } else {
+        group.name.clone().into()
+    };
+    let is_unnamed = group.name.trim().is_empty();
+    let drag_payload = DraggedGroup {
+        group_id,
+        name: group.name.clone().into(),
+        color_hex: group.color_hex,
+    };
+
+    let header_bar = div()
+        .id(("group-header-bar", raw_gid))
+        .h(px(GROUP_HEADER_HEIGHT))
+        .w_full()
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .bg(group_color.opacity(0.055))
+        .border_b_1()
+        .border_color(group_color.opacity(0.14))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                this.select_group_tasks(group_id, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.open_group_context_menu(group_id, event.position, cx);
+            }),
+        )
+        .when_some(first_task_id, |el, target_tid| {
+            el.drag_over::<DraggedGroup>(move |style, _, _, _| {
+                style.border_t_2().border_color(group_color)
+            })
+            .drag_over::<DraggedTask>(move |style, _, _, _| {
+                style.border_t_2().border_color(group_color)
+            })
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                    this.reorder_group(dragged.group_id, target_tid, false, cx);
+                }),
+            )
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                    this.move_tasks_to_target(&dragged.task_ids, target_tid, false, cx);
+                }),
+            )
+        })
+        .child(if is_editing {
+            if let Some(edit) = view.group_name_edit.as_ref() {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .size(px(8.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(group_color),
+                    )
+                    .child(div().w(px(176.0)).child(edit.input.clone()))
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            }
+        } else {
+            div()
+                .id(("group-label-pill", raw_gid))
+                .h(px(20.0))
+                .px_2()
+                .rounded_full()
+                .bg(group_color.opacity(0.14))
+                .border_1()
+                .border_color(group_color.opacity(0.32))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .max_w(px(260.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(group_color.opacity(0.22)))
+                .on_drag(drag_payload, |payload, _offset, _window, cx| {
+                    cx.new(|_| DragGroupPreview {
+                        name: payload.name.clone(),
+                        color_hex: payload.color_hex,
+                    })
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if event.click_count >= 2 {
+                            this.begin_rename_group(group_id, window, cx);
+                        } else {
+                            this.select_group_tasks(group_id, cx);
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.open_group_context_menu(group_id, event.position, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(group_color),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.font_px(11.5))
+                        .font_weight(if is_unnamed {
+                            FontWeight::NORMAL
+                        } else {
+                            FontWeight::SEMIBOLD
+                        })
+                        .text_color(if is_unnamed {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(display_name),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .rounded_full()
+                        .bg(group_color.opacity(0.2))
+                        .text_size(theme.font_px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(group_color)
+                        .child(format!("{}", tasks.len())),
+                )
+                .into_any_element()
+        });
+
+    div()
+        .my(px(GROUP_MARGIN_Y))
+        .h(px(box_height))
+        .w_full()
+        .relative()
+        .rounded_l(px(4.0))
+        .overflow_hidden()
+        .bg(group_color.opacity(0.018))
+        .border_t_1()
+        .border_b_1()
+        .border_l_1()
+        .border_color(group_color.opacity(0.35))
+        .flex()
+        .flex_col()
+        .child(
+            // Left accent rail for crisp visual grouping without shifting column widths.
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(2.5))
+                .bg(group_color),
+        )
+        .child(header_bar)
+        .children(tasks.iter().enumerate().map(|(idx, task)| {
+            let is_last = idx + 1 == tasks.len();
+            render_task_table_row(view, task, widths, visible, is_last, theme, cx)
+        }))
+}
+
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn render_timeline_group_box(
+    view: &WorkspaceView,
+    group: &TaskGroup,
+    tasks: &[&GanttTask],
+    timeline_start: SimpleDate,
+    total_days: usize,
+    day_width: f32,
+    today: SimpleDate,
+    project_release_date: Option<SimpleDate>,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let group_id = group.id;
+    let group_color: Hsla = rgb(group.color_hex).into();
+    let box_height = group_box_height(tasks.len());
+    let total_width = f32_from_usize(total_days) * day_width;
+
+    // Clean, hollow-frame group band across the timeline so weekend shading
+    // and stage capsules stay crisp and unobstructed.
+    let header_strip = div()
+        .relative()
+        .h(px(GROUP_HEADER_HEIGHT))
+        .w(px(total_width))
+        .bg(group_color.opacity(0.055))
+        .border_b_1()
+        .border_color(group_color.opacity(0.14))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                this.select_group_tasks(group_id, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.open_group_context_menu(group_id, event.position, cx);
+            }),
+        );
+
+    div()
+        .my(px(GROUP_MARGIN_Y))
+        .h(px(box_height))
+        .w(px(total_width))
+        .border_t_1()
+        .border_b_1()
+        .border_color(group_color.opacity(0.35))
+        .flex()
+        .flex_col()
+        .child(header_strip)
+        .children(tasks.iter().map(|task| {
+            render_timeline_row(
+                view,
+                task,
+                timeline_start,
+                total_days,
+                day_width,
+                today,
+                project_release_date,
+                theme,
+                cx,
+            )
+        }))
+}
+
 fn render_task_table_row(
     view: &WorkspaceView,
     task: &GanttTask,
     widths: [f32; 8],
     visible: [bool; 8],
+    hide_bottom_border: bool,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
@@ -1186,28 +1659,59 @@ fn render_task_table_row(
     let at_risk = task.is_launch_at_risk();
 
     let title_text: SharedString = task.title.clone().into();
+    let is_selected = view.is_task_selected(task_id);
+    let is_multi_selected = view.selected_task_ids.len() > 1 && is_selected;
 
-    let drag_payload = DraggedTask {
-        task_id,
-        title: title_text.clone(),
+    let drag_payload = if is_multi_selected {
+        let task_ids: Vec<TaskId> = view
+            .tasks
+            .iter()
+            .filter(|t| view.selected_task_ids.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
+        let count = task_ids.len();
+        DraggedTask {
+            task_ids,
+            title: format!("拖动 {count} 个任务").into(),
+        }
+    } else {
+        DraggedTask {
+            task_ids: vec![task_id],
+            title: title_text.clone(),
+        }
     };
-    let is_selected = view.selected_task_id == Some(task_id);
+
+    let is_dragging = cx.has_active_drag();
 
     div()
         .id(("task-row-container", raw_id))
+        .relative()
         .h(px(ROW_HEIGHT))
         .flex()
         .items_center()
-        .border_b_1()
-        .border_color(if is_selected {
-            theme.accent.opacity(0.4)
-        } else {
-            theme.grid_line
+        .when(!hide_bottom_border, |el| {
+            el.border_b_1().border_color(if is_selected {
+                theme.accent.opacity(0.4)
+            } else {
+                theme.grid_line
+            })
         })
         .when(is_selected, |el| {
             el.bg(theme.surface_selected.opacity(0.75))
                 .border_t_1()
                 .border_color(theme.accent.opacity(0.4))
+        })
+        .when(is_multi_selected, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(3.0))
+                    .bottom(px(3.0))
+                    .left(px(3.0))
+                    .w(px(3.0))
+                    .rounded_full()
+                    .bg(theme.accent),
+            )
         })
         .hover(move |s| {
             if is_selected {
@@ -1216,19 +1720,10 @@ fn render_task_table_row(
                 s.bg(theme.surface_hover.opacity(0.45))
             }
         })
-        .drag_over::<DraggedTask>(move |style, _, _, _| {
-            style.border_t_2().border_color(theme.accent)
-        })
-        .on_drop(
-            cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
-                this.reorder_task(dragged.task_id, task_id, cx);
-            }),
-        )
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _event, _window, cx| {
-                this.dismiss_overlays(cx);
-                this.select_task(task_id, cx);
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                this.click_task_row(task_id, event.modifiers.platform, event.modifiers.shift, cx);
                 cx.stop_propagation();
             }),
         )
@@ -1236,91 +1731,145 @@ fn render_task_table_row(
             MouseButton::Right,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
-                this.open_task_context_menu(task_id, task_start_date, event.position, cx);
+                this.open_table_task_context_menu(task_id, task_start_date, event.position, cx);
             }),
         )
-        .child(render_title_cell_with_drag_handle(
-            view,
-            task_id,
-            widths[0],
-            title_text,
-            drag_payload,
-            theme,
-            cx,
-        ))
-        .when(visible[1], |el| {
-            el.child(render_priority_dropdown_cell(
-                view,
-                task_id,
-                task.priority,
-                widths[1],
-                theme,
-                cx,
-            ))
-        })
-        .when(visible[2], |el| {
-            el.child(render_multi_tag_cell(
-                view,
-                task_id,
-                EditableField::Assignees,
-                &task.assignees,
-                widths[2],
-                theme,
-                cx,
-            ))
-        })
-        .when(visible[3], |el| {
-            el.child(render_stage_dropdown_cell(view, task, widths[3], theme, cx))
-        })
-        .when(visible[4], |el| {
-            el.child(render_date_picker_cell(
-                view,
-                task_id,
-                DateField::ExpectedLaunch,
-                task.expected_launch_date,
-                None,
-                at_risk,
-                widths[4],
-                theme,
-                cx,
-            ))
-        })
-        .when(visible[5], |el| {
-            el.child(render_date_picker_cell(
-                view,
-                task_id,
-                DateField::StartDate,
-                Some(task.start_date),
-                None,
-                false,
-                widths[5],
-                theme,
-                cx,
-            ))
-        })
-        .when(visible[6], |el| {
-            el.child(render_date_picker_cell(
-                view,
-                task_id,
-                DateField::EndDate,
-                Some(task.end_date),
-                Some(task.start_date),
-                false,
-                widths[6],
-                theme,
-                cx,
-            ))
-        })
-        .when(visible[7], |el| {
-            el.child(render_multi_tag_cell(
-                view,
-                task_id,
-                EditableField::Dependencies,
-                &task.dependencies,
-                widths[7],
-                theme,
-                cx,
-            ))
+        .children(
+            view.col_order
+                .into_iter()
+                .filter(|&col_idx| visible[col_idx])
+                .map(|col_idx| match col_idx {
+                    0 => render_title_cell_with_drag_handle(
+                        view,
+                        task_id,
+                        widths[0],
+                        title_text.clone(),
+                        drag_payload.clone(),
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                    1 => render_priority_dropdown_cell(
+                        view,
+                        task_id,
+                        task.priority,
+                        widths[1],
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                    2 => render_multi_tag_cell(
+                        view,
+                        task_id,
+                        EditableField::Assignees,
+                        &task.assignees,
+                        widths[2],
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                    3 => render_stage_dropdown_cell(view, task, widths[3], theme, cx)
+                        .into_any_element(),
+                    4 => render_date_picker_cell(
+                        view,
+                        task_id,
+                        DateField::ExpectedLaunch,
+                        task.expected_launch_date,
+                        None,
+                        at_risk,
+                        widths[4],
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                    5 => render_date_picker_cell(
+                        view,
+                        task_id,
+                        DateField::StartDate,
+                        Some(task.start_date),
+                        None,
+                        false,
+                        widths[5],
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                    6 => render_date_picker_cell(
+                        view,
+                        task_id,
+                        DateField::EndDate,
+                        Some(task.end_date),
+                        Some(task.start_date),
+                        false,
+                        widths[6],
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                    _ => render_multi_tag_cell(
+                        view,
+                        task_id,
+                        EditableField::Dependencies,
+                        &task.dependencies,
+                        widths[7],
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                }),
+        )
+        .when(is_dragging, |el| {
+            let half_h = ROW_HEIGHT * 0.5;
+            el.child(
+                div()
+                    .id(("task-drop-before", raw_id))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(half_h))
+                    .drag_over::<DraggedTask>(move |style, _, _, _| {
+                        style.border_t_2().border_color(theme.accent)
+                    })
+                    .drag_over::<DraggedGroup>(move |style, _, _, _| {
+                        style.border_t_2().border_color(theme.accent)
+                    })
+                    .on_drop(
+                        cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                            this.move_tasks_to_target(&dragged.task_ids, task_id, false, cx);
+                        }),
+                    )
+                    .on_drop(
+                        cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                            this.reorder_group(dragged.group_id, task_id, false, cx);
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("task-drop-after", raw_id))
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(half_h))
+                    .drag_over::<DraggedTask>(move |style, _, _, _| {
+                        style.border_b_2().border_color(theme.accent)
+                    })
+                    .drag_over::<DraggedGroup>(move |style, _, _, _| {
+                        style.border_b_2().border_color(theme.accent)
+                    })
+                    .on_drop(
+                        cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                            this.move_tasks_to_target(&dragged.task_ids, task_id, true, cx);
+                        }),
+                    )
+                    .on_drop(
+                        cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                            this.reorder_group(dragged.group_id, task_id, true, cx);
+                        }),
+                    ),
+            )
         })
 }
 
@@ -1354,6 +1903,21 @@ fn render_title_cell_with_drag_handle(
         .text_size(theme.font_px(11.0))
         .text_color(theme.text_muted)
         .hover(move |s| s.text_color(theme.text_primary))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                let cmd = event.modifiers.platform;
+                let shift = event.modifiers.shift;
+                if cmd || shift {
+                    this.click_task_row(task_id, cmd, shift, cx);
+                } else if !(this.selected_task_ids.len() >= 2
+                    && this.selected_task_ids.contains(&task_id))
+                {
+                    this.click_task_row(task_id, false, false, cx);
+                }
+            }),
+        )
         .on_drag(drag_payload, |dragged, _, _, cx| {
             let title = dragged.title.clone();
             cx.new(|_| DragTaskPreview { title })
@@ -1384,9 +1948,18 @@ fn render_title_cell_with_drag_handle(
             .hover(move |s| s.bg(theme.surface_hover))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _event, window, cx| {
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.begin_task_cell_edit(task_id, EditableField::Title, None, window, cx);
+                    if event.modifiers.platform || event.modifiers.shift {
+                        this.click_task_row(
+                            task_id,
+                            event.modifiers.platform,
+                            event.modifiers.shift,
+                            cx,
+                        );
+                    } else {
+                        this.begin_task_cell_edit(task_id, EditableField::Title, None, window, cx);
+                    }
                 }),
             )
             .child(
@@ -1541,8 +2114,17 @@ fn render_multi_tag_cell(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    let pos = point(event.position.x - px(24.0), event.position.y + px(16.0));
-                    this.begin_task_cell_edit(task_id, field, Some(pos), window, cx);
+                    if event.modifiers.platform || event.modifiers.shift {
+                        this.click_task_row(
+                            task_id,
+                            event.modifiers.platform,
+                            event.modifiers.shift,
+                            cx,
+                        );
+                    } else {
+                        let pos = point(event.position.x - px(24.0), event.position.y + px(16.0));
+                        this.begin_task_cell_edit(task_id, field, Some(pos), window, cx);
+                    }
                 }),
             )
             .child(
@@ -1616,8 +2198,17 @@ fn render_date_picker_cell(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
-                let pos = point(event.position.x - px(24.0), event.position.y + px(14.0));
-                this.open_date_picker(task_id, field, pos, cx);
+                if event.modifiers.platform || event.modifiers.shift {
+                    this.click_task_row(
+                        task_id,
+                        event.modifiers.platform,
+                        event.modifiers.shift,
+                        cx,
+                    );
+                } else {
+                    let pos = point(event.position.x - px(24.0), event.position.y + px(14.0));
+                    this.open_date_picker(task_id, field, pos, cx);
+                }
             }),
         )
         .child(
@@ -1935,8 +2526,17 @@ fn render_priority_dropdown_cell(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
-                let pos = point(event.position.x - px(24.0), event.position.y + px(14.0));
-                this.toggle_dropdown(task_id, DropdownKind::Priority, pos, cx);
+                if event.modifiers.platform || event.modifiers.shift {
+                    this.click_task_row(
+                        task_id,
+                        event.modifiers.platform,
+                        event.modifiers.shift,
+                        cx,
+                    );
+                } else {
+                    let pos = point(event.position.x - px(24.0), event.position.y + px(14.0));
+                    this.toggle_dropdown(task_id, DropdownKind::Priority, pos, cx);
+                }
             }),
         )
         .child(
@@ -2057,8 +2657,17 @@ fn render_stage_dropdown_cell(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
-                let pos = point(event.position.x - px(36.0), event.position.y + px(14.0));
-                this.toggle_dropdown(task_id, DropdownKind::Stage, pos, cx);
+                if event.modifiers.platform || event.modifiers.shift {
+                    this.click_task_row(
+                        task_id,
+                        event.modifiers.platform,
+                        event.modifiers.shift,
+                        cx,
+                    );
+                } else {
+                    let pos = point(event.position.x - px(36.0), event.position.y + px(14.0));
+                    this.toggle_dropdown(task_id, DropdownKind::Stage, pos, cx);
+                }
             }),
         )
         .child(
@@ -2694,6 +3303,7 @@ fn render_blank_table_row(
             )
     };
 
+    let mut title_cell_opt = Some(title_cell);
     div()
         .id(("blank-row", blank_idx))
         .h(px(ROW_HEIGHT))
@@ -2701,6 +3311,22 @@ fn render_blank_table_row(
         .items_center()
         .border_b_1()
         .border_color(theme.grid_line)
+        .drag_over::<DraggedTask>(move |style, _, _, _| {
+            style.border_t_2().border_color(theme.accent)
+        })
+        .drag_over::<DraggedGroup>(move |style, _, _, _| {
+            style.border_t_2().border_color(theme.accent)
+        })
+        .on_drop(
+            cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                this.move_tasks_out_to_end(&dragged.task_ids, cx);
+            }),
+        )
+        .on_drop(
+            cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                this.move_group_to_end(dragged.group_id, cx);
+            }),
+        )
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _event, window, cx| {
@@ -2708,15 +3334,100 @@ fn render_blank_table_row(
                 this.begin_blank_row_edit(blank_idx, window, cx);
             }),
         )
-        .child(title_cell)
         .children(
-            widths
+            view.col_order
                 .into_iter()
-                .enumerate()
-                .skip(1)
-                .filter(|(idx, _)| visible[*idx])
-                .map(|(_, w)| empty_cell(w, theme)),
+                .filter(|&col_idx| visible[col_idx])
+                .map(|col_idx| {
+                    if col_idx == 0 {
+                        title_cell_opt.take().map_or_else(
+                            || empty_cell(widths[0], theme).into_any_element(),
+                            IntoElement::into_any_element,
+                        )
+                    } else {
+                        empty_cell(widths[col_idx], theme).into_any_element()
+                    }
+                }),
         )
+}
+
+fn render_header_context_menu(
+    menu: ColumnHeaderContextMenu,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let col_idx = menu.col_index;
+    let label = COLUMN_HEADERS.get(col_idx).copied().unwrap_or("列");
+    let can_hide = col_idx != 0;
+
+    let panel = div()
+        .w(px(184.0))
+        .p_1()
+        .rounded(px(10.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .px_2()
+                .py_1()
+                .text_size(theme.font_px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_muted)
+                .child(label),
+        )
+        .child(context_menu_action(
+            "hdr-ctx-auto-fit-one",
+            "自动适应本列宽度".into(),
+            theme.text_primary,
+            theme,
+            cx,
+            move |this, _window, cx| {
+                this.auto_fit_single_column(col_idx, cx);
+            },
+        ))
+        .child(context_menu_action(
+            "hdr-ctx-auto-fit-all",
+            "自动适应所有列宽".into(),
+            theme.text_primary,
+            theme,
+            cx,
+            |this, _window, cx| {
+                this.auto_fit_column_widths(cx);
+            },
+        ))
+        .when(can_hide, |el| {
+            el.child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
+                .child(context_menu_action(
+                    "hdr-ctx-hide-col",
+                    "隐藏此列".into(),
+                    theme.text_secondary,
+                    theme,
+                    cx,
+                    move |this, _window, cx| {
+                        this.header_context_menu = None;
+                        this.toggle_column_visibility(col_idx, cx);
+                    },
+                ))
+        });
+
+    deferred(
+        anchored()
+            .position(menu.position)
+            .snap_to_window_with_margin(px(8.0))
+            .child(panel),
+    )
+    .with_priority(3)
 }
 
 fn render_column_picker_popover(
@@ -2802,29 +3513,6 @@ fn render_column_picker_popover(
                                             .child("✓"),
                                     )
                             }),
-                    )
-                    .child(div().h(px(1.0)).mx_1().my_1().bg(theme.grid_line))
-                    .child(
-                        div()
-                            .id("auto-fit-columns-btn")
-                            .h(px(28.0))
-                            .px_2()
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .text_size(theme.font_px(13.0))
-                            .text_color(theme.text_primary)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.surface_hover))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.column_picker_open = None;
-                                    this.auto_fit_column_widths(cx);
-                                }),
-                            )
-                            .child("自适应列宽"),
                     ),
             ),
     )
@@ -3018,33 +3706,162 @@ fn render_task_context_menu(
     let date = menu.date;
     let position = menu.position;
     let task = view.tasks.iter().find(|task| task.id == task_id);
-    let title = task.map_or_default(|task| task.title.clone());
+    let multi_count = if !menu.from_timeline
+        && view.selected_task_ids.len() >= 2
+        && view.selected_task_ids.contains(&task_id)
+    {
+        view.selected_task_ids.len()
+    } else {
+        0
+    };
+    let _ = window;
+
+    // Multi-selection context menu in the data table:
+    // - All selected tasks are the entire membership of one group -> dissolve only.
+    // - All selected tasks belong to one group with other members remaining -> leave group only.
+    // - Otherwise -> combine into a new group.
+    if multi_count >= 2 {
+        let selected_tasks: Vec<&GanttTask> = view
+            .tasks
+            .iter()
+            .filter(|t| view.selected_task_ids.contains(&t.id))
+            .collect();
+        let shared_group_id = selected_tasks
+            .first()
+            .and_then(|first| first.group_id)
+            .filter(|gid| selected_tasks.iter().all(|t| t.group_id == Some(*gid)));
+        let group_total_count = shared_group_id.map_or(0, |gid| {
+            view.tasks
+                .iter()
+                .filter(|t| t.group_id == Some(gid))
+                .count()
+        });
+
+        let mut panel = div()
+            .w(px(196.0))
+            .p_1()
+            .rounded(px(10.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme.font_px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child(format!("已选中 {multi_count} 个任务")),
+            );
+
+        if let Some(gid) = shared_group_id {
+            if group_total_count <= multi_count {
+                panel = panel.child(context_menu_action(
+                    "ctx-multi-dissolve-group",
+                    "解散分组".into(),
+                    theme.danger,
+                    theme,
+                    cx,
+                    move |this, _window, cx| {
+                        this.selected_task_ids.clear();
+                        this.dissolve_group(gid, cx);
+                    },
+                ));
+            } else {
+                panel = panel.child(context_menu_action(
+                    "ctx-multi-leave-group",
+                    format!("退出该组 ({multi_count})").into(),
+                    theme.text_primary,
+                    theme,
+                    cx,
+                    |this, _window, cx| {
+                        this.remove_selected_tasks_from_group(cx);
+                    },
+                ));
+            }
+        } else {
+            let next_group_color: Hsla = rgb(view.next_group_color()).into();
+            panel = panel.child(
+                div()
+                    .id("ctx-group-selected-tasks")
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(theme.font_px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.group_selected_tasks(window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .size(px(8.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(next_group_color),
+                    )
+                    .child(format!("组合为需求组 ({multi_count})")),
+            );
+        }
+
+        return deferred(
+            anchored()
+                .position(position)
+                .snap_to_window_with_margin(px(8.0))
+                .child(panel),
+        )
+        .with_priority(2);
+    }
+
+    let task_group_id = task.and_then(|t| t.group_id);
+    let title: SharedString = task.map_or_default(|task| task.title.clone()).into();
     let clicked_stage = menu.clicked_stage_id.and_then(|sid| {
         task.and_then(|t| t.stages.iter().find(|s| s.id == sid))
             .map(|s| (s.id, s.stage_key.label()))
     });
-    let wait_targets: Vec<(flux_core::StageId, &'static str)> =
-        if let Some(wait_sid) = menu.clicked_wait_stage_id {
-            task.and_then(|t| t.stages.iter().find(|s| s.id == wait_sid))
-                .map_or_default(|s| vec![(s.id, s.stage_key.label())])
-        } else if let Some(stage_sid) = menu.clicked_stage_id {
-            task.and_then(|t| t.stages.iter().find(|s| s.id == stage_sid))
-                .filter(|s| s.ready_date().is_some())
-                .map_or_default(|s| vec![(s.id, s.stage_key.label())])
-        } else {
-            task.map_or_default(|t| {
-                t.stages
-                    .iter()
-                    .rev()
-                    .filter(|s| !s.skipped && s.ready_date().is_some())
-                    .map(|s| (s.id, s.stage_key.label()))
-                    .collect()
-            })
-        };
-    let _ = window;
+    let wait_targets: Vec<(flux_core::StageId, &'static str)> = if !menu.from_timeline {
+        Vec::new()
+    } else if let Some(wait_sid) = menu.clicked_wait_stage_id {
+        task.and_then(|t| t.stages.iter().find(|s| s.id == wait_sid))
+            .map_or_default(|s| vec![(s.id, s.stage_key.label())])
+    } else if let Some(stage_sid) = menu.clicked_stage_id {
+        task.and_then(|t| t.stages.iter().find(|s| s.id == stage_sid))
+            .filter(|s| s.ready_date().is_some())
+            .map_or_default(|s| vec![(s.id, s.stage_key.label())])
+    } else {
+        task.map_or_default(|t| {
+            t.stages
+                .iter()
+                .rev()
+                .filter(|s| !s.skipped && s.ready_date().is_some())
+                .map(|s| (s.id, s.stage_key.label()))
+                .collect()
+        })
+    };
 
     let mut panel = div()
-        .w(px(196.0))
+        .w(px(204.0))
         .p_1()
         .rounded(px(10.0))
         .bg(theme.surface_elevated)
@@ -3113,46 +3930,58 @@ fn render_task_context_menu(
     }
 
     panel = panel
-        .child(context_menu_action(
-            "ctx-stage-actions",
-            "阶段操作…".into(),
-            theme.text_primary,
-            theme,
-            cx,
-            move |this, _window, cx| {
-                this.select_task(task_id, cx);
-                this.active_dropdown = Some(ActiveDropdown {
-                    task_id,
-                    kind: DropdownKind::Stage,
-                    position: point(position.x + px(196.0), position.y),
-                });
-            },
-        ))
-        .child(context_menu_action(
-            "ctx-set-delivery",
-            "在此日期设置期望交付…".into(),
-            theme.text_primary,
-            theme,
-            cx,
-            move |this, _window, cx| {
-                this.open_date_cell_menu(
-                    task_id,
-                    date,
-                    point(position.x + px(196.0), position.y),
-                    cx,
-                );
-            },
-        ))
-        .child(context_menu_action(
-            "ctx-duplicate-task",
-            "复制任务".into(),
-            theme.text_primary,
-            theme,
-            cx,
-            move |this, _window, cx| {
-                this.duplicate_task(task_id, cx);
-            },
-        ))
+        .when(menu.from_timeline, |el| {
+            el.child(context_menu_action(
+                "ctx-set-delivery",
+                format!("在 {} 设置期望交付…", date.format_short()).into(),
+                theme.text_primary,
+                theme,
+                cx,
+                move |this, _window, cx| {
+                    this.open_date_cell_menu(
+                        task_id,
+                        date,
+                        point(position.x + px(204.0), position.y),
+                        cx,
+                    );
+                },
+            ))
+        })
+        .when(!menu.from_timeline, |el| {
+            el.child(context_menu_action(
+                "ctx-duplicate-task",
+                "复制任务".into(),
+                theme.text_primary,
+                theme,
+                cx,
+                move |this, _window, cx| {
+                    this.duplicate_task(task_id, cx);
+                },
+            ))
+            .when_some(task_group_id, |el, gid| {
+                el.child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
+                    .child(context_menu_action(
+                        "ctx-remove-from-group",
+                        "退出该组".into(),
+                        theme.text_primary,
+                        theme,
+                        cx,
+                        move |this, _window, cx| {
+                            this.remove_task_from_group(task_id, cx);
+                        },
+                    ))
+                    .child(context_menu_action(
+                        "ctx-dissolve-group-from-task",
+                        "解散所在分组".into(),
+                        theme.text_secondary,
+                        theme,
+                        cx,
+                        move |this, _window, cx| {
+                            this.dissolve_group(gid, cx);
+                        },
+                    ))
+            })
+        })
         .child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
         .child(context_menu_action(
             "ctx-delete-task",
@@ -3162,6 +3991,128 @@ fn render_task_context_menu(
             cx,
             move |this, window, cx| {
                 this.request_delete_task(task_id, window, cx);
+            },
+        ));
+
+    deferred(
+        anchored()
+            .position(position)
+            .snap_to_window_with_margin(px(8.0))
+            .child(panel),
+    )
+    .with_priority(2)
+}
+
+fn render_group_context_menu(
+    view: &WorkspaceView,
+    menu: GroupContextMenu,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let group_id = menu.group_id;
+    let position = menu.position;
+    let group = view.task_groups.iter().find(|g| g.id == group_id);
+    let title: SharedString = group
+        .map(|g| g.name.trim())
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| "未命名需求组".into(), |name| name.to_string().into());
+    let current_color = group.map_or(GROUP_COLORS[0], |g| g.color_hex);
+
+    let panel = div()
+        .w(px(208.0))
+        .p_1p5()
+        .rounded(px(10.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .px_2()
+                .py_0p5()
+                .min_w_0()
+                .truncate()
+                .text_size(theme.font_px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_muted)
+                .child(title),
+        )
+        .child(context_menu_action(
+            "group-ctx-rename",
+            "重命名需求组…".into(),
+            theme.text_primary,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.begin_rename_group(group_id, window, cx);
+            },
+        ))
+        .child(div().h(px(1.0)).mx_1().bg(theme.grid_line))
+        .child(
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(theme.font_px(10.5))
+                        .text_color(theme.text_muted)
+                        .child("分组颜色"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .children(GROUP_COLORS.iter().enumerate().map(|(idx, &hex)| {
+                            let swatch: Hsla = rgb(hex).into();
+                            let active = hex == current_color;
+                            div()
+                                .id(("group-color-swatch", idx))
+                                .size(px(18.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .border_2()
+                                .border_color(if active {
+                                    swatch
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.set_group_color(group_id, hex, cx);
+                                    }),
+                                )
+                                .child(div().size(px(11.0)).rounded_full().bg(swatch))
+                        })),
+                ),
+        )
+        .child(div().h(px(1.0)).mx_1().bg(theme.grid_line))
+        .child(context_menu_action(
+            "group-ctx-dissolve",
+            "解散分组（保留任务）".into(),
+            theme.danger,
+            theme,
+            cx,
+            move |this, _window, cx| {
+                this.dissolve_group(group_id, cx);
             },
         ));
 
@@ -3850,7 +4801,7 @@ fn render_timeline_row(
 ) -> Stateful<Div> {
     let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
-    let is_selected = view.selected_task_id == Some(task_id);
+    let is_selected = view.is_task_selected(task_id);
     let highlighted_cell_date = view
         .date_cell_menu
         .filter(|menu| menu.task_id == task_id)
@@ -4799,6 +5750,9 @@ fn build_pipeline_fills(
                 .flex()
                 .items_center()
                 .when(is_active, gpui::Styled::cursor_grab)
+                .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                    this.set_hovered_stage(task_id, stage_id, *hovered, window, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -5315,15 +6269,16 @@ fn render_stage_editor(
                                     .text_size(theme.font_px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
-                                    .child("编辑阶段"),
+                                    .child(format!("编辑「{}」阶段", editor.stage_label)),
                             )
                             .child(
                                 div()
                                     .text_size(theme.font_px(11.0))
                                     .text_color(theme.text_muted)
-                                    .child("可调整实际起止日期、备注与等待信息"),
+                                    .child("可指定该阶段负责人，或调整起止日期、等待与备注"),
                             ),
                     )
+                    .child(render_stage_editor_assignees_section(editor, theme, cx))
                     .child(render_stage_editor_date_field(
                         editor,
                         StageEditorDateField::Start,
@@ -5446,6 +6401,121 @@ fn render_stage_editor(
             ),
     )
     .with_priority(4)
+}
+
+fn render_stage_editor_assignees_section(
+    editor: &StageEditState,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let selected_assignees = flux_core::parse_assignees(editor.assignees_input.read(cx).value());
+    let has_chips = !editor.task_assignees.is_empty();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child("阶段负责人（选填）"),
+                )
+                .when(!selected_assignees.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id("stage-editor-clear-assignees")
+                            .text_size(theme.font_px(11.0))
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(theme.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(ed) = this.stage_editor.as_ref() {
+                                        let input = ed.assignees_input.clone();
+                                        input.update(cx, |ti, cx| ti.set_value("", cx));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("清空"),
+                    )
+                }),
+        )
+        .child(editor.assignees_input.clone())
+        .when(has_chips, |el| {
+            el.child(
+                div()
+                    .pt_0p5()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(theme.font_px(10.5))
+                            .text_color(theme.text_muted)
+                            .child("快捷选择:"),
+                    )
+                    .children(editor.task_assignees.iter().enumerate().map(|(idx, name)| {
+                        let is_picked = selected_assignees
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(name));
+                        let name_owned = name.clone();
+                        div()
+                            .id(("stage-assignee-chip", idx))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if is_picked {
+                                theme.accent.opacity(0.6)
+                            } else {
+                                theme.border
+                            })
+                            .bg(if is_picked {
+                                theme.accent.opacity(0.14)
+                            } else {
+                                theme.surface
+                            })
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(if is_picked {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_picked {
+                                theme.accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(if is_picked {
+                                    theme.accent.opacity(0.22)
+                                } else {
+                                    theme.surface_hover
+                                })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_stage_editor_assignee(name_owned.clone(), cx);
+                                }),
+                            )
+                            .child(name.clone())
+                    })),
+            )
+        })
 }
 
 fn render_stage_editor_wait_section(
@@ -5819,6 +6889,7 @@ fn render_duplicate_task_dialog(
 fn render_timeline_hover_card(
     task: &GanttTask,
     cursor: gpui::Point<gpui::Pixels>,
+    hovered_stage: Option<flux_core::StageId>,
     hovered_wait_stage: Option<flux_core::StageId>,
     hovered_expected_stage: Option<flux_core::StageId>,
     theme: Theme,
@@ -5826,8 +6897,26 @@ fn render_timeline_hover_card(
     let today = SimpleDate::today();
     let pos = point(cursor.x + px(14.0), cursor.y + px(16.0));
 
-    // Mode 1: Focused card explaining an expected-delivery milestone pin.
-    if let Some(stage_id) = hovered_expected_stage
+    let format_stage_owner = |stage: &flux_core::TaskStage| -> (SharedString, Hsla) {
+        if !stage.assignees.is_empty() {
+            (
+                format_assignees(&stage.assignees).into(),
+                theme.text_primary,
+            )
+        } else if !task.assignees.is_empty() {
+            (
+                format!("{}（沿用任务）", format_assignees(&task.assignees)).into(),
+                theme.text_muted,
+            )
+        } else {
+            ("未分配".into(), theme.text_muted)
+        }
+    };
+
+    // Optional top highlighted focus block matching the exact hovered region
+    // (expected pin, wait segment, or stage block), using one unified visual style.
+    let (top_focus, footer_hint): (Option<Div>, &'static str) = if let Some(stage_id) =
+        hovered_expected_stage
         && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
         && let Some(planned) = stage.planned_end
     {
@@ -5835,100 +6924,91 @@ fn render_timeline_hover_card(
         let stage_color = theme.stage_pair(stage.stage_key).text;
         let (status_color, _) = expected_status_color_and_glow(status, stage_color, theme);
         let status_text = expected_status_text(stage, today).unwrap_or_default();
-        let completed_line = stage
-            .completed_date()
-            .map(|d| format!("实际完成：{}", d.format_iso()));
+        let (stage_owner, stage_owner_color) = format_stage_owner(stage);
+        let completed_text = stage.completed_date().map(SimpleDate::format_iso);
 
-        return deferred(
-            anchored()
-                .position(pos)
-                .snap_to_window_with_margin(px(12.0))
-                .child(
-                    div()
-                        .w(px(264.0))
-                        .p_3()
-                        .rounded(px(10.0))
-                        .bg(theme.surface_elevated)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
+        let focus_box = div()
+            .p_2p5()
+            .rounded(px(8.0))
+            .bg(status_color.opacity(0.08))
+            .border_1()
+            .border_color(status_color.opacity(0.24))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(8.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(status_color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .truncate()
+                                    .child(format!("{} · 期望交付", stage.stage_key.label())),
+                            ),
+                    )
+                    .when(!status_text.is_empty(), |el| {
+                        el.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .size(px(8.0))
-                                                .rounded_full()
-                                                .flex_shrink_0()
-                                                .bg(status_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme.font_px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_primary)
-                                                .truncate()
-                                                .child(format!(
-                                                    "{} · 期望交付",
-                                                    stage.stage_key.label()
-                                                )),
-                                        ),
-                                )
-                                .when(!status_text.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(px(4.0))
-                                            .flex_shrink_0()
-                                            .bg(status_color.opacity(0.15))
-                                            .text_size(theme.font_px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(status_color)
-                                            .child(status_text),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .text_size(theme.font_px(12.0))
-                                .text_color(theme.text_secondary)
-                                .child(format!("目标日期：{}", planned.format_iso()))
-                                .when_some(completed_line, gpui::ParentElement::child),
-                        )
-                        .child(
-                            div()
-                                .pt_1p5()
-                                .border_t_1()
-                                .border_color(theme.grid_line)
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .flex_shrink_0()
+                                .bg(status_color.opacity(0.16))
                                 .text_size(theme.font_px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("左右拖拽可调整日期 · 右键打开菜单"),
-                        ),
-                ),
-        )
-        .with_priority(3);
-    }
-
-    // Mode 2: Focused card explaining a wait/blocked segment.
-    if let Some(stage_id) = hovered_wait_stage
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(status_color)
+                                .child(status_text),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().child(render_detail_field(
+                        "目标日期",
+                        planned.format_iso().into(),
+                        theme.text_primary,
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(render_detail_field(
+                        "阶段负责人",
+                        stage_owner,
+                        stage_owner_color,
+                        theme,
+                    ))),
+            )
+            .when_some(completed_text, |el, done| {
+                el.child(render_detail_field(
+                    "实际完成",
+                    done.into(),
+                    theme.text_secondary,
+                    theme,
+                ))
+            });
+        (Some(focus_box), "左右拖拽可调整期望日期 · 右键打开菜单")
+    } else if let Some(stage_id) = hovered_wait_stage
         && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
     {
+        let wait_color = theme.warning.text;
         let days = stage.wait_days(today);
         let reason_text: SharedString = stage
             .wait_reason
@@ -5939,85 +7019,173 @@ fn render_timeline_hover_card(
             .wait_reason
             .as_ref()
             .is_some_and(|r| !r.trim().is_empty());
+        let (stage_owner, stage_owner_color) = format_stage_owner(stage);
+        let ready_range: SharedString = match (stage.ready_date(), stage.started_date()) {
+            (Some(r), Some(s)) => format!("{} → {}", r.format_short(), s.format_short()).into(),
+            (Some(r), None) => format!("{} 起等待", r.format_short()).into(),
+            _ => "等待中".into(),
+        };
 
-        return deferred(
-            anchored()
-                .position(pos)
-                .snap_to_window_with_margin(px(12.0))
-                .child(
-                    div()
-                        .w(px(264.0))
-                        .p_3()
-                        .rounded(px(10.0))
-                        .bg(theme.surface_elevated)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .size(px(8.0))
-                                                .rounded_full()
-                                                .bg(theme.warning.text),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme.font_px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_primary)
-                                                .child(format!("等待{}", stage.stage_key.label())),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(4.0))
-                                        .bg(theme.warning.fill.opacity(0.16))
-                                        .text_size(theme.font_px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.warning.text)
-                                        .child(format!("已等待 {days} 天")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.font_px(12.0))
-                                .text_color(if has_reason {
-                                    theme.warning.text
-                                } else {
-                                    theme.text_muted
-                                })
-                                .child(reason_text),
-                        )
-                        .child(
-                            div()
-                                .pt_1p5()
-                                .border_t_1()
-                                .border_color(theme.grid_line)
-                                .text_size(theme.font_px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("双击可编辑等待原因 · 右键打开菜单"),
-                        ),
-                ),
-        )
-        .with_priority(3);
-    }
+        let focus_box = div()
+            .p_2p5()
+            .rounded(px(8.0))
+            .bg(wait_color.opacity(0.08))
+            .border_1()
+            .border_color(wait_color.opacity(0.24))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(8.0)).rounded_full().bg(wait_color))
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(format!("等待{}", stage.stage_key.label())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .bg(wait_color.opacity(0.16))
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(wait_color)
+                            .child(format!("已等待 {days} 天")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().child(render_detail_field(
+                        "阶段负责人",
+                        stage_owner,
+                        stage_owner_color,
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(render_detail_field(
+                        "等待周期",
+                        ready_range,
+                        theme.text_primary,
+                        theme,
+                    ))),
+            )
+            .child(render_detail_field(
+                "等待原因",
+                reason_text,
+                if has_reason {
+                    wait_color
+                } else {
+                    theme.text_muted
+                },
+                theme,
+            ));
+        (Some(focus_box), "双击可编辑等待原因 · 右键打开菜单")
+    } else if let Some(stage_id) = hovered_stage
+        && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
+    {
+        let stage_color = theme.stage_pair(stage.stage_key).text;
+        let state_label = stage.state().label();
+        let span_days = stage.active_span_days(today);
+        let date_range: SharedString = match (stage.started_date(), stage.completed_date()) {
+            (Some(s), Some(e)) => format!(
+                "{} → {} ({span_days}天)",
+                s.format_short(),
+                e.format_short()
+            )
+            .into(),
+            (Some(s), None) => format!("{} → 进行中 ({span_days}天)", s.format_short()).into(),
+            _ => "未开始".into(),
+        };
+        let (stage_owner, stage_owner_color) = format_stage_owner(stage);
+        let stage_note = stage.note.clone().filter(|n| !n.trim().is_empty());
 
-    // Mode 3: Full contextual Task Detail floating card on task bar / stage hover.
+        let focus_box = div()
+            .p_2p5()
+            .rounded(px(8.0))
+            .bg(stage_color.opacity(0.08))
+            .border_1()
+            .border_color(stage_color.opacity(0.24))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(8.0)).rounded_full().bg(stage_color))
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{}阶段", stage.stage_key.label())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .bg(stage_color.opacity(0.16))
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(stage_color)
+                            .child(state_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().child(render_detail_field(
+                        "阶段负责人",
+                        stage_owner,
+                        stage_owner_color,
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(render_detail_field(
+                        "阶段周期",
+                        date_range,
+                        theme.text_primary,
+                        theme,
+                    ))),
+            )
+            .when_some(stage_note, |el, note| {
+                el.child(render_detail_field(
+                    "阶段备注",
+                    note.into(),
+                    theme.text_secondary,
+                    theme,
+                ))
+            });
+        (Some(focus_box), "双击编辑阶段 · 右键打开菜单")
+    } else {
+        (None, "双击阶段块可编辑 · 右键打开更多操作")
+    };
+
+    // Full Task Detail section (always shown below any hovered region focus block).
     let color_idx = usize::try_from(task.id.as_i64().rem_euclid(6)).unwrap_or(0);
     let accent: Hsla = theme.gantt_bar_color(color_idx);
     let priority_color = theme.priority_pair(task.priority).text;
@@ -6039,12 +7207,6 @@ fn render_timeline_hover_card(
         Some(date) => date.format_iso().into(),
         None => "未设置".into(),
     };
-    let wait_reason = task.stages.iter().rev().find_map(|stage| {
-        stage
-            .wait_reason
-            .clone()
-            .filter(|text| !text.trim().is_empty())
-    });
     let note = task
         .stages
         .iter()
@@ -6052,7 +7214,7 @@ fn render_timeline_hover_card(
         .find_map(|stage| stage.note.clone().filter(|text| !text.trim().is_empty()));
 
     let mut card = div()
-        .w(px(312.0))
+        .w(px(316.0))
         .p_3()
         .rounded(px(10.0))
         .bg(theme.surface_elevated)
@@ -6062,6 +7224,7 @@ fn render_timeline_hover_card(
         .flex()
         .flex_col()
         .gap_2p5()
+        .when_some(top_focus, gpui::ParentElement::child)
         .child(
             div()
                 .flex()
@@ -6168,7 +7331,11 @@ fn render_timeline_hover_card(
                 .pt_2()
                 .border_t_1()
                 .border_color(theme.grid_line)
-                .child(render_stage_summary_section(task, None, theme)),
+                .child(render_stage_summary_section(
+                    task,
+                    hovered_wait_stage,
+                    theme,
+                )),
         );
     }
     if let Some(section) = render_expected_delivery_section(task, today, theme) {
@@ -6178,20 +7345,6 @@ fn render_timeline_hover_card(
                 .border_t_1()
                 .border_color(theme.grid_line)
                 .child(section),
-        );
-    }
-    if let Some(reason) = wait_reason {
-        card = card.child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .child(render_detail_field(
-                    "等待原因",
-                    reason.into(),
-                    theme.warning.text,
-                    theme,
-                )),
         );
     }
     if let Some(note) = note {
@@ -6215,7 +7368,7 @@ fn render_timeline_hover_card(
             .border_color(theme.grid_line)
             .text_size(theme.font_px(11.0))
             .text_color(theme.text_muted)
-            .child("双击阶段块可编辑 · 右键打开更多操作"),
+            .child(footer_hint),
     );
 
     deferred(
@@ -6455,7 +7608,16 @@ fn render_stage_summary_section(
                                 .truncate()
                                 .text_size(theme.font_px(11.0))
                                 .text_color(label_color)
-                                .child(stage.stage_key.label()),
+                                .child(if stage.assignees.is_empty() {
+                                    SharedString::from(stage.stage_key.label())
+                                } else {
+                                    format!(
+                                        "{} · {}",
+                                        stage.stage_key.label(),
+                                        format_assignees(&stage.assignees)
+                                    )
+                                    .into()
+                                }),
                         ),
                 )
                 .child(stage_table_cell(start_text, 38.0, theme.text_muted, false))
@@ -6699,6 +7861,7 @@ mod tests {
             skipped: false,
             wait_reason: None,
             note: None,
+            assignees: Vec::new(),
         }
     }
 
@@ -6716,6 +7879,7 @@ mod tests {
             end_date: day(10),
             status: TaskStatus::InProgress,
             sort_order: 0,
+            group_id: None,
             stages,
             milestones: Vec::new(),
         }

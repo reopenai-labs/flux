@@ -1,5 +1,37 @@
 use crate::{ProjectId, SimpleDate, TaskMilestone, TaskStage};
 
+/// Strongly typed identifier for a `TaskGroup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskGroupId(pub i64);
+
+impl TaskGroupId {
+    /// Returns the underlying integer value.
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+}
+
+/// Curated harmonious palette for task groups (RGB hex values).
+pub const GROUP_COLORS: [u32; 8] = [
+    0x0063_66F1, // Indigo
+    0x000D_9488, // Teal
+    0x00D9_7706, // Amber
+    0x00E1_1D48, // Rose
+    0x007C_3AED, // Violet
+    0x0002_84C7, // Sky
+    0x0005_9669, // Emerald
+    0x00EA_580C, // Orange
+];
+
+/// A visual grouping of related Gantt tasks (e.g., Web/App/Backend tasks for one feature).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskGroup {
+    pub id: TaskGroupId,
+    pub project_id: ProjectId,
+    pub name: String,
+    pub color_hex: u32,
+}
+
 /// Strongly typed identifier for a `GanttTask`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId(pub i64);
@@ -167,6 +199,7 @@ pub struct GanttTask {
     pub end_date: SimpleDate,
     pub status: TaskStatus,
     pub sort_order: i64,
+    pub group_id: Option<TaskGroupId>,
     /// Delivery pipeline stages ordered by `sort_order`.
     pub stages: Vec<TaskStage>,
     /// Planned/actual milestone dates for this task.

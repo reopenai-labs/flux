@@ -33,6 +33,7 @@ pub struct AppState {
     pub table_pane_width: Option<f32>,
     pub col_widths: Option<[f32; 8]>,
     pub col_visible: Option<[bool; 8]>,
+    pub col_order: Option<[usize; 8]>,
     pub timeline_scale: Option<String>,
     pub calendar_only: Option<bool>,
 }

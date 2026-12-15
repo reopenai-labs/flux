@@ -2,19 +2,19 @@ use std::collections::HashMap;
 
 use flux_core::{
     GanttTask, MilestoneKey, NewTask, ProjectId, SimpleDate, StageAction, StageId, StageKey,
-    StageState, TaskId, TaskMilestone, TaskPriority, TaskStage, TaskStatus, UpdateStage,
-    UpdateStagePlan, UpdateStageWait, UpdateTask,
+    StageState, TaskGroup, TaskGroupId, TaskId, TaskMilestone, TaskPriority, TaskStage, TaskStatus,
+    UpdateStage, UpdateStagePlan, UpdateStageWait, UpdateTask,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{Database, StorageError};
 
 const TASK_SELECT_COLUMNS: &str = "id, project_id, title, priority, assignees_json,
-     dependencies_json, expected_launch_date, start_date, test_submit_date, end_date, status, sort_order";
+     dependencies_json, expected_launch_date, start_date, test_submit_date, end_date, status, sort_order, group_id";
 
 const STAGE_SELECT_COLUMNS: &str = "id, task_id, stage_key, round, sort_order,
      planned_start, planned_end, ready_at, started_at, completed_at, skipped,
-     wait_reason, note";
+     wait_reason, note, assignees_json";
 
 const MILESTONE_SELECT_COLUMNS: &str = "task_id, key, planned_date, actual_at";
 
@@ -163,9 +163,16 @@ impl TaskRepository {
         })
     }
 
-    /// Deletes a task by ID.
+    /// Deletes a task by ID and removes any group that becomes empty.
     pub fn delete(&self, id: TaskId) -> Result<(), StorageError> {
         self.db.with_transaction(|tx| {
+            let project_id: Option<i64> = tx
+                .query_row(
+                    "SELECT project_id FROM gantt_tasks WHERE id = ?1",
+                    params![id.as_i64()],
+                    |row| row.get(0),
+                )
+                .optional()?;
             let affected = tx.execute(
                 "DELETE FROM gantt_tasks WHERE id = ?1",
                 params![id.as_i64()],
@@ -173,8 +180,230 @@ impl TaskRepository {
             if affected == 0 {
                 return Err(StorageError::NotFound(format!("task {}", id.as_i64())));
             }
+            if let Some(pid) = project_id {
+                prune_empty_groups(tx, ProjectId(pid))?;
+            }
             Ok(())
         })
+    }
+
+    /// Lists all task groups belonging to `project_id`, ordered by creation ID.
+    pub fn list_groups_by_project(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<TaskGroup>, StorageError> {
+        self.db.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, name, color_hex
+                 FROM task_groups
+                 WHERE project_id = ?1
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![project_id.as_i64()], map_group_row)?;
+            let mut groups = Vec::new();
+            for row in rows {
+                groups.push(row?);
+            }
+            Ok(groups)
+        })
+    }
+
+    /// Atomically creates a new task group, assigns `member_ids` to it, updates
+    /// project task order, and prunes any groups left empty.
+    pub fn create_group(
+        &self,
+        project_id: ProjectId,
+        name: &str,
+        color_hex: u32,
+        member_ids: &[TaskId],
+        ordered_task_ids: &[TaskId],
+    ) -> Result<TaskGroup, StorageError> {
+        if member_ids.is_empty() {
+            return Err(StorageError::InvalidData(
+                "task group requires at least one task".into(),
+            ));
+        }
+        let trimmed_name = name.trim();
+        self.db.with_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO task_groups (project_id, name, color_hex)
+                 VALUES (?1, ?2, ?3)",
+                params![project_id.as_i64(), trimmed_name, i64::from(color_hex)],
+            )?;
+            let group_id = TaskGroupId(tx.last_insert_rowid());
+
+            let mut assign_stmt = tx.prepare(
+                "UPDATE gantt_tasks
+                 SET group_id = ?1, updated_at = unixepoch()
+                 WHERE id = ?2 AND project_id = ?3",
+            )?;
+            for task_id in member_ids {
+                assign_stmt.execute(params![
+                    group_id.as_i64(),
+                    task_id.as_i64(),
+                    project_id.as_i64()
+                ])?;
+            }
+            drop(assign_stmt);
+
+            apply_task_order(tx, project_id, ordered_task_ids)?;
+            prune_empty_groups(tx, project_id)?;
+
+            Ok(TaskGroup {
+                id: group_id,
+                project_id,
+                name: trimmed_name.to_string(),
+                color_hex,
+            })
+        })
+    }
+
+    /// Renames an existing task group.
+    pub fn rename_group(
+        &self,
+        group_id: TaskGroupId,
+        name: &str,
+    ) -> Result<TaskGroup, StorageError> {
+        let trimmed = name.trim();
+        self.db.with_transaction(|tx| {
+            let affected = tx.execute(
+                "UPDATE task_groups
+                 SET name = ?1, updated_at = unixepoch()
+                 WHERE id = ?2",
+                params![trimmed, group_id.as_i64()],
+            )?;
+            if affected == 0 {
+                return Err(StorageError::NotFound(format!(
+                    "task group {}",
+                    group_id.as_i64()
+                )));
+            }
+            tx.query_row(
+                "SELECT id, project_id, name, color_hex FROM task_groups WHERE id = ?1",
+                params![group_id.as_i64()],
+                map_group_row,
+            )
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Updates a task group's accent color.
+    pub fn update_group_color(
+        &self,
+        group_id: TaskGroupId,
+        color_hex: u32,
+    ) -> Result<TaskGroup, StorageError> {
+        self.db.with_transaction(|tx| {
+            let affected = tx.execute(
+                "UPDATE task_groups
+                 SET color_hex = ?1, updated_at = unixepoch()
+                 WHERE id = ?2",
+                params![i64::from(color_hex), group_id.as_i64()],
+            )?;
+            if affected == 0 {
+                return Err(StorageError::NotFound(format!(
+                    "task group {}",
+                    group_id.as_i64()
+                )));
+            }
+            tx.query_row(
+                "SELECT id, project_id, name, color_hex FROM task_groups WHERE id = ?1",
+                params![group_id.as_i64()],
+                map_group_row,
+            )
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Dissolves a task group while preserving all of its tasks as ungrouped rows.
+    pub fn dissolve_group(&self, group_id: TaskGroupId) -> Result<(), StorageError> {
+        self.db.with_transaction(|tx| {
+            tx.execute(
+                "UPDATE gantt_tasks SET group_id = NULL, updated_at = unixepoch()
+                 WHERE group_id = ?1",
+                params![group_id.as_i64()],
+            )?;
+            let affected = tx.execute(
+                "DELETE FROM task_groups WHERE id = ?1",
+                params![group_id.as_i64()],
+            )?;
+            if affected == 0 {
+                return Err(StorageError::NotFound(format!(
+                    "task group {}",
+                    group_id.as_i64()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// Updates a task's group membership (or clears it) alongside the full task
+    /// display order, pruning any groups that become empty.
+    pub fn set_task_group_and_reorder(
+        &self,
+        project_id: ProjectId,
+        task_id: TaskId,
+        group_id: Option<TaskGroupId>,
+        ordered_task_ids: &[TaskId],
+    ) -> Result<(), StorageError> {
+        self.db.with_transaction(|tx| {
+            let affected = tx.execute(
+                "UPDATE gantt_tasks
+                 SET group_id = ?1, updated_at = unixepoch()
+                 WHERE id = ?2 AND project_id = ?3",
+                params![
+                    group_id.map(TaskGroupId::as_i64),
+                    task_id.as_i64(),
+                    project_id.as_i64()
+                ],
+            )?;
+            if affected == 0 {
+                return Err(StorageError::NotFound(format!("task {}", task_id.as_i64())));
+            }
+            apply_task_order(tx, project_id, ordered_task_ids)?;
+            prune_empty_groups(tx, project_id)?;
+            Ok(())
+        })
+    }
+
+    /// Updates group membership for one or more tasks atomically alongside the
+    /// full display order, dissolving any groups left with fewer than 2 tasks.
+    pub fn move_tasks_group_and_reorder(
+        &self,
+        project_id: ProjectId,
+        task_ids: &[TaskId],
+        group_id: Option<TaskGroupId>,
+        ordered_task_ids: &[TaskId],
+    ) -> Result<(), StorageError> {
+        self.db.with_transaction(|tx| {
+            let mut stmt = tx.prepare(
+                "UPDATE gantt_tasks
+                 SET group_id = ?1, updated_at = unixepoch()
+                 WHERE id = ?2 AND project_id = ?3",
+            )?;
+            for task_id in task_ids {
+                stmt.execute(params![
+                    group_id.map(TaskGroupId::as_i64),
+                    task_id.as_i64(),
+                    project_id.as_i64()
+                ])?;
+            }
+            drop(stmt);
+            apply_task_order(tx, project_id, ordered_task_ids)?;
+            prune_empty_groups(tx, project_id)?;
+            Ok(())
+        })
+    }
+
+    /// Removes multiple tasks from their groups atomically, persists the updated
+    /// display order, and dissolves any groups left with fewer than 2 tasks.
+    pub fn remove_tasks_from_group(
+        &self,
+        project_id: ProjectId,
+        task_ids: &[TaskId],
+        ordered_task_ids: &[TaskId],
+    ) -> Result<(), StorageError> {
+        self.move_tasks_group_and_reorder(project_id, task_ids, None, ordered_task_ids)
     }
 
     /// Persists the exact display order of tasks within a project atomically.
@@ -264,14 +493,16 @@ impl TaskRepository {
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
+            let assignees_json = serialize_string_list(&input.assignees, "stage_assignees")?;
             tx.execute(
                 "UPDATE task_stages
-                 SET started_at = ?1, completed_at = ?2, note = ?3
-                 WHERE id = ?4 AND task_id = ?5",
+                 SET started_at = ?1, completed_at = ?2, note = ?3, assignees_json = ?4
+                 WHERE id = ?5 AND task_id = ?6",
                 params![
                     input.started_at,
                     input.completed_at,
                     note,
+                    assignees_json,
                     stage.id.as_i64(),
                     task_id.as_i64(),
                 ],
@@ -725,6 +956,8 @@ fn map_task_row(row: &Row<'_>) -> rusqlite::Result<GanttTask> {
     let status_raw: String = row.get(10)?;
     let status = TaskStatus::parse(&status_raw).unwrap_or_default();
 
+    let group_id_raw: Option<i64> = row.get(12)?;
+
     Ok(GanttTask {
         id: TaskId(row.get(0)?),
         project_id: ProjectId(row.get(1)?),
@@ -738,9 +971,63 @@ fn map_task_row(row: &Row<'_>) -> rusqlite::Result<GanttTask> {
         end_date,
         status,
         sort_order: row.get(11)?,
+        group_id: group_id_raw.map(TaskGroupId),
         stages: Vec::new(),
         milestones: Vec::new(),
     })
+}
+
+fn map_group_row(row: &Row<'_>) -> rusqlite::Result<TaskGroup> {
+    let color_raw: i64 = row.get(3)?;
+    let color_hex = u32::try_from(color_raw).unwrap_or(flux_core::GROUP_COLORS[0]);
+    Ok(TaskGroup {
+        id: TaskGroupId(row.get(0)?),
+        project_id: ProjectId(row.get(1)?),
+        name: row.get(2)?,
+        color_hex,
+    })
+}
+
+fn apply_task_order(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: ProjectId,
+    ordered_ids: &[TaskId],
+) -> Result<(), StorageError> {
+    let mut stmt = tx.prepare(
+        "UPDATE gantt_tasks
+         SET sort_order = ?1, updated_at = unixepoch()
+         WHERE id = ?2 AND project_id = ?3",
+    )?;
+    for (index, id) in ordered_ids.iter().enumerate() {
+        let order = i64::try_from(index).unwrap_or(i64::MAX);
+        stmt.execute(params![order, id.as_i64(), project_id.as_i64()])?;
+    }
+    Ok(())
+}
+
+fn prune_empty_groups(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: ProjectId,
+) -> Result<(), StorageError> {
+    // Any group left with fewer than 2 tasks is automatically dissolved.
+    tx.execute(
+        "UPDATE gantt_tasks
+         SET group_id = NULL, updated_at = unixepoch()
+         WHERE project_id = ?1
+           AND group_id IN (
+               SELECT g.id FROM task_groups g
+               WHERE g.project_id = ?1
+                 AND (SELECT COUNT(*) FROM gantt_tasks t WHERE t.group_id = g.id) < 2
+           )",
+        params![project_id.as_i64()],
+    )?;
+    tx.execute(
+        "DELETE FROM task_groups
+         WHERE project_id = ?1
+           AND (SELECT COUNT(*) FROM gantt_tasks t WHERE t.group_id = task_groups.id) < 2",
+        params![project_id.as_i64()],
+    )?;
+    Ok(())
 }
 
 fn map_stage_row(row: &Row<'_>) -> rusqlite::Result<TaskStage> {
@@ -755,6 +1042,8 @@ fn map_stage_row(row: &Row<'_>) -> rusqlite::Result<TaskStage> {
     let wait_reason: Option<String> = row.get(11)?;
 
     let skipped_raw: i64 = row.get(10)?;
+    let assignees_json: String = row.get(13)?;
+    let assignees: Vec<String> = serde_json::from_str(&assignees_json).unwrap_or_default();
 
     Ok(TaskStage {
         id: StageId(row.get(0)?),
@@ -770,6 +1059,7 @@ fn map_stage_row(row: &Row<'_>) -> rusqlite::Result<TaskStage> {
         skipped: skipped_raw != 0,
         wait_reason,
         note: row.get(12)?,
+        assignees,
     })
 }
 
@@ -793,7 +1083,7 @@ fn query_stages_for_project(
 ) -> Result<HashMap<TaskId, Vec<TaskStage>>, StorageError> {
     let sql = "SELECT s.id, s.task_id, s.stage_key, s.round, s.sort_order,
                 s.planned_start, s.planned_end, s.ready_at, s.started_at, s.completed_at,
-                s.skipped, s.wait_reason, s.note
+                s.skipped, s.wait_reason, s.note, s.assignees_json
          FROM task_stages s
          JOIN gantt_tasks t ON t.id = s.task_id
          WHERE t.project_id = ?1
@@ -1807,6 +2097,7 @@ mod tests {
                 started_at: Some(noon(2)),
                 completed_at: Some(noon(5)),
                 note: Some("延后两天".into()),
+                assignees: vec!["张三".into(), "李四".into()],
             },
             day_ts(6),
         )?;
@@ -1818,6 +2109,7 @@ mod tests {
         assert_eq!(dev_stage.started_at, Some(noon(2)));
         assert_eq!(dev_stage.completed_at, Some(noon(5)));
         assert_eq!(dev_stage.note.as_deref(), Some("延后两天"));
+        assert_eq!(dev_stage.assignees, vec!["张三", "李四"]);
         assert_eq!(
             edited
                 .milestone(MilestoneKey::TestSubmit)
@@ -1833,6 +2125,7 @@ mod tests {
                 started_at: Some(noon(2)),
                 completed_at: None,
                 note: None,
+                assignees: Vec::new(),
             },
             day_ts(7),
         )?;
@@ -1912,6 +2205,7 @@ mod tests {
                 started_at: Some(noon(1)),
                 completed_at: Some(noon(3)),
                 note: None,
+                assignees: Vec::new(),
             },
             day_ts(4),
         )?;
@@ -1931,6 +2225,7 @@ mod tests {
                 started_at: Some(noon(1)),
                 completed_at: None,
                 note: None,
+                assignees: Vec::new(),
             },
             day_ts(4),
         )?;
@@ -1951,6 +2246,7 @@ mod tests {
                 started_at: Some(noon(1)),
                 completed_at: Some(noon(3)),
                 note: None,
+                assignees: Vec::new(),
             },
             day_ts(4),
         )?;
@@ -1962,6 +2258,7 @@ mod tests {
                 started_at: Some(noon(1)),
                 completed_at: Some(noon(4)),
                 note: None,
+                assignees: Vec::new(),
             },
             day_ts(5),
         )?;
@@ -1980,6 +2277,7 @@ mod tests {
                 started_at: Some(noon(1)),
                 completed_at: Some(noon(3)),
                 note: None,
+                assignees: Vec::new(),
             },
             day_ts(5),
         )?;
@@ -2199,6 +2497,88 @@ mod tests {
             day_ts(1),
         );
         assert!(missing.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn task_groups_crud_reorder_and_auto_prune() -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let project_repo = ProjectRepository::new(db.clone());
+        let task_repo = TaskRepository::new(db);
+
+        let project = project_repo.create(&NewProject {
+            name: "Groups".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[0],
+            current_version: String::new(),
+            next_version: String::new(),
+            next_release_date: None,
+        })?;
+        let make_task = |title: &str| {
+            task_repo.create(&NewTask {
+                project_id: project.id,
+                title: title.into(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                dependencies: Vec::new(),
+                expected_launch_date: None,
+                start_date: day(0),
+                test_submit_date: None,
+                end_date: day(3),
+                status: TaskStatus::Pending,
+            })
+        };
+        let web = make_task("Web 端")?;
+        let solo = make_task("独立任务")?;
+        let app = make_task("App 端")?;
+
+        let group = task_repo.create_group(
+            project.id,
+            "支付改版",
+            flux_core::GROUP_COLORS[1],
+            &[web.id, app.id],
+            &[web.id, app.id, solo.id],
+        )?;
+        assert_eq!(group.name, "支付改版");
+        assert_eq!(group.color_hex, flux_core::GROUP_COLORS[1]);
+
+        let tasks = task_repo.list_by_project(project.id)?;
+        assert_eq!(tasks[0].id, web.id);
+        assert_eq!(tasks[0].group_id, Some(group.id));
+        assert_eq!(tasks[1].id, app.id);
+        assert_eq!(tasks[1].group_id, Some(group.id));
+        assert_eq!(tasks[2].id, solo.id);
+        assert_eq!(tasks[2].group_id, None);
+
+        let renamed = task_repo.rename_group(group.id, "订单支付 2.0")?;
+        assert_eq!(renamed.name, "订单支付 2.0");
+        let recolored = task_repo.update_group_color(group.id, flux_core::GROUP_COLORS[3])?;
+        assert_eq!(recolored.color_hex, flux_core::GROUP_COLORS[3]);
+
+        // Removing one task from a 2-task group leaves < 2 tasks and dissolves the group.
+        task_repo.set_task_group_and_reorder(
+            project.id,
+            web.id,
+            None,
+            &[web.id, app.id, solo.id],
+        )?;
+        assert_eq!(task_repo.list_groups_by_project(project.id)?.len(), 0);
+        let after_auto_dissolve = task_repo.list_by_project(project.id)?;
+        assert!(after_auto_dissolve.iter().all(|t| t.group_id.is_none()));
+
+        // Creating and dissolving a group keeps all tasks intact.
+        let group2 = task_repo.create_group(
+            project.id,
+            "搜索优化",
+            flux_core::GROUP_COLORS[0],
+            &[web.id, solo.id],
+            &[web.id, solo.id, app.id],
+        )?;
+        task_repo.dissolve_group(group2.id)?;
+        assert_eq!(task_repo.list_groups_by_project(project.id)?.len(), 0);
+        let after_dissolve = task_repo.list_by_project(project.id)?;
+        assert_eq!(after_dissolve.len(), 3);
+        assert!(after_dissolve.iter().all(|t| t.group_id.is_none()));
         Ok(())
     }
 }

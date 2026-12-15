@@ -193,6 +193,8 @@ pub struct TaskStage {
     /// Free-form text describing why this stage waited (similar to a note).
     pub wait_reason: Option<String>,
     pub note: Option<String>,
+    /// Optional stage-specific assignees (empty means inherited from the task).
+    pub assignees: Vec<String>,
 }
 
 /// Delivery status of a stage compared against its expected delivery date.
@@ -334,6 +336,8 @@ pub struct UpdateStage {
     pub completed_at: Option<i64>,
     /// Free-form note.
     pub note: Option<String>,
+    /// Optional stage-specific assignees (empty clears stage-level override).
+    pub assignees: Vec<String>,
 }
 
 /// Editable wait metadata attached to a stage that has a wait record.
@@ -503,6 +507,7 @@ mod tests {
             skipped: false,
             wait_reason: None,
             note: None,
+            assignees: Vec::new(),
         }
     }
 
@@ -520,6 +525,7 @@ mod tests {
             end_date: SimpleDate::from_epoch_days(5),
             status: TaskStatus::Pending,
             sort_order: 0,
+            group_id: None,
             stages,
             milestones,
         }

@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use flux_config::{AppConfig, AppState, FontSizePreset, ThemeMode, WindowGeometry};
 use flux_core::{
-    AppPaths, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
-    ProjectTaskSummary, SimpleDate, StageAction, StageId, StageKey, StageState, TaskId,
-    TaskPriority, TaskStatus, UpdateProject, UpdateStage, UpdateStagePlan, UpdateStageWait,
-    UpdateTask, format_assignees, now_unix_seconds, parse_assignees, unix_day_start,
+    AppPaths, GROUP_COLORS, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
+    ProjectTaskSummary, SimpleDate, StageAction, StageId, StageKey, StageState, TaskGroup,
+    TaskGroupId, TaskId, TaskPriority, TaskStatus, UpdateProject, UpdateStage, UpdateStagePlan,
+    UpdateStageWait, UpdateTask, format_assignees, now_unix_seconds, parse_assignees,
+    unix_day_start,
 };
 use flux_storage::{Database, ProjectRepository, TaskRepository};
 use gpui::{
@@ -39,6 +40,23 @@ pub(crate) const MIN_COL_WIDTHS: [f32; 8] = [96.0, 56.0, 76.0, 84.0, 96.0, 96.0,
 
 /// Default visibility for the 8 Gantt table columns (`外部依赖` hidden by default).
 pub(crate) const DEFAULT_COL_VISIBLE: [bool; 8] = [true, true, true, true, true, true, true, false];
+
+/// Default display order for the 8 Gantt table columns.
+pub(crate) const DEFAULT_COL_ORDER: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+fn sanitize_col_order(raw: Option<[usize; 8]>) -> [usize; 8] {
+    let Some(order) = raw else {
+        return DEFAULT_COL_ORDER;
+    };
+    let mut seen = [false; 8];
+    for &idx in &order {
+        if idx >= 8 || seen[idx] {
+            return DEFAULT_COL_ORDER;
+        }
+        seen[idx] = true;
+    }
+    order
+}
 
 /// Feature switch controlling whether the left project sidebar can be resized by dragging.
 pub(crate) const SIDEBAR_RESIZABLE: bool = true;
@@ -161,6 +179,7 @@ pub(crate) enum StageEditorDateField {
 pub(crate) struct StageEditState {
     pub task_id: TaskId,
     pub stage_id: StageId,
+    pub stage_label: &'static str,
     pub start_date: Option<SimpleDate>,
     pub end_date: Option<SimpleDate>,
     pub ready_date: Option<SimpleDate>,
@@ -168,6 +187,8 @@ pub(crate) struct StageEditState {
     pub initial_wait_text: String,
     pub active_date_field: Option<StageEditorDateField>,
     pub picker_month: SimpleDate,
+    pub assignees_input: Entity<TextInput>,
+    pub task_assignees: Vec<String>,
     pub note_input: Entity<TextInput>,
     pub error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -222,12 +243,13 @@ pub(crate) struct ActiveDatePicker {
     pub position: Point<Pixels>,
 }
 
-/// Right-click context menu anchored at cursor position for a task row.
+/// Right-click context menu anchored at cursor position for a task row or timeline bar.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TaskContextMenu {
     pub task_id: TaskId,
     pub date: SimpleDate,
     pub position: Point<Pixels>,
+    pub from_timeline: bool,
     pub clicked_stage_id: Option<StageId>,
     pub clicked_wait_stage_id: Option<StageId>,
 }
@@ -251,10 +273,47 @@ pub(crate) struct ExpectedMarkerDrag {
 }
 
 /// Payload carried during a GPUI task row drag-and-drop reorder operation.
+/// Carries one or multiple task IDs when dragging from a multi-selection.
 #[derive(Debug, Clone)]
 pub(crate) struct DraggedTask {
-    pub task_id: TaskId,
+    pub task_ids: Vec<TaskId>,
     pub title: SharedString,
+}
+
+/// Payload carried during a GPUI task group drag-and-drop reorder operation.
+#[derive(Debug, Clone)]
+pub(crate) struct DraggedGroup {
+    pub group_id: TaskGroupId,
+    pub name: SharedString,
+    pub color_hex: u32,
+}
+
+/// Inline text edit state for renaming a task group's top-left label.
+pub(crate) struct GroupNameEditState {
+    pub group_id: TaskGroupId,
+    pub input: Entity<TextInput>,
+    _subscription: Subscription,
+}
+
+/// Context menu opened by right-clicking a task group's header pill or border.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroupContextMenu {
+    pub group_id: TaskGroupId,
+    pub position: Point<Pixels>,
+}
+
+/// Payload carried during a GPUI table column header drag-and-drop reorder operation.
+#[derive(Debug, Clone)]
+pub(crate) struct DraggedColumn {
+    pub col_index: usize,
+    pub label: SharedString,
+}
+
+/// Context menu opened by right-clicking a data-table column header.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColumnHeaderContextMenu {
+    pub col_index: usize,
+    pub position: Point<Pixels>,
 }
 
 /// Payload carried during a GPUI project card drag-and-drop reorder operation.
@@ -352,7 +411,11 @@ pub struct WorkspaceView {
     pub(crate) project_summaries: HashMap<ProjectId, ProjectTaskSummary>,
     pub(crate) selected_project_id: Option<ProjectId>,
     pub(crate) tasks: Vec<GanttTask>,
+    pub(crate) task_groups: Vec<TaskGroup>,
     pub(crate) selected_task_id: Option<TaskId>,
+    pub(crate) selected_task_ids: Vec<TaskId>,
+    pub(crate) group_name_edit: Option<GroupNameEditState>,
+    pub(crate) group_context_menu: Option<GroupContextMenu>,
     pub(crate) sidebar_visible: bool,
     pub(crate) sidebar_width: f32,
     pub(crate) resizing_sidebar: Option<(f32, f32)>,
@@ -366,12 +429,15 @@ pub struct WorkspaceView {
     pub(crate) dragging_timeline_scrollbar: Option<(f32, f32)>,
     pub(crate) hovered_timeline_task: Option<TaskId>,
     pub(crate) bar_hovered_task: Option<TaskId>,
+    pub(crate) hovered_stage: Option<(TaskId, StageId)>,
     pub(crate) hovered_wait_stage: Option<(TaskId, StageId)>,
     pub(crate) hovered_expected_stage: Option<(TaskId, StageId)>,
     pub(crate) last_mouse_pos: Point<Pixels>,
     pub(crate) col_widths: [f32; 8],
     pub(crate) col_visible: [bool; 8],
+    pub(crate) col_order: [usize; 8],
     pub(crate) column_picker_open: Option<Point<Pixels>>,
+    pub(crate) header_context_menu: Option<ColumnHeaderContextMenu>,
     pub(crate) resizing_col: Option<ColumnResizeState>,
     pub(crate) project_form: Option<ProjectFormState>,
     pub(crate) active_cell_edit: Option<ActiveCellEdit>,
@@ -434,6 +500,7 @@ impl WorkspaceView {
         }
         let mut col_visible = state.col_visible.unwrap_or(DEFAULT_COL_VISIBLE);
         col_visible[0] = true;
+        let col_order = sanitize_col_order(state.col_order);
         let default_pane_width: f32 = col_widths
             .iter()
             .zip(col_visible.iter())
@@ -475,7 +542,11 @@ impl WorkspaceView {
             project_summaries: HashMap::new(),
             selected_project_id: None,
             tasks: Vec::new(),
+            task_groups: Vec::new(),
             selected_task_id: None,
+            selected_task_ids: Vec::new(),
+            group_name_edit: None,
+            group_context_menu: None,
             sidebar_visible,
             sidebar_width,
             resizing_sidebar: None,
@@ -489,12 +560,15 @@ impl WorkspaceView {
             dragging_timeline_scrollbar: None,
             hovered_timeline_task: None,
             bar_hovered_task: None,
+            hovered_stage: None,
             hovered_wait_stage: None,
             hovered_expected_stage: None,
             last_mouse_pos: Point::default(),
             col_widths,
             col_visible,
+            col_order,
             column_picker_open: None,
+            header_context_menu: None,
             resizing_col: None,
             project_form: None,
             active_cell_edit: None,
@@ -570,10 +644,23 @@ impl WorkspaceView {
     fn task_matches_filters(&self, task: &GanttTask) -> bool {
         let query = self.search_query.trim().to_lowercase();
         if !query.is_empty() {
+            let stage_assignees: String = task
+                .stages
+                .iter()
+                .filter(|stage| !stage.skipped && !stage.assignees.is_empty())
+                .map(|stage| format_assignees(&stage.assignees))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let group_name = task
+                .group_id
+                .and_then(|gid| self.task_groups.iter().find(|g| g.id == gid))
+                .map_or("", |g| g.name.as_str());
             let haystack = format!(
-                "{} {}",
+                "{} {} {} {}",
                 task.title.to_lowercase(),
-                format_assignees(&task.assignees).to_lowercase()
+                format_assignees(&task.assignees).to_lowercase(),
+                stage_assignees.to_lowercase(),
+                group_name.to_lowercase(),
             );
             if !haystack.contains(&query) {
                 return false;
@@ -590,13 +677,21 @@ impl WorkspaceView {
                 return false;
             }
         }
-        if let Some(assignee) = &self.filter_assignee
-            && !task
+        if let Some(assignee) = &self.filter_assignee {
+            let matches_task = task
                 .assignees
                 .iter()
-                .any(|item| item.eq_ignore_ascii_case(assignee))
-        {
-            return false;
+                .any(|item| item.eq_ignore_ascii_case(assignee));
+            let matches_stage = task.stages.iter().any(|stage| {
+                !stage.skipped
+                    && stage
+                        .assignees
+                        .iter()
+                        .any(|item| item.eq_ignore_ascii_case(assignee))
+            });
+            if !matches_task && !matches_stage {
+                return false;
+            }
         }
         !self.filter_risky_only || task.is_launch_at_risk()
     }
@@ -608,6 +703,7 @@ impl WorkspaceView {
         self.state.table_pane_width = Some(self.table_pane_width);
         self.state.col_widths = Some(self.col_widths);
         self.state.col_visible = Some(self.col_visible);
+        self.state.col_order = Some(self.col_order);
         self.state.timeline_scale = Some(self.timeline_scale.as_str().to_string());
         self.state.calendar_only = Some(self.calendar_only);
         let state_snapshot = self.state.clone();
@@ -641,21 +737,32 @@ impl WorkspaceView {
                     let selected_id = preferred_id
                         .filter(|id| projects.iter().any(|p| p.id == *id))
                         .or_else(|| projects.first().map(|p| p.id));
-                    let tasks = match selected_id {
-                        Some(id) => task_repo.list_by_project(id)?,
-                        None => Vec::new(),
+                    let (tasks, groups) = match selected_id {
+                        Some(id) => (
+                            task_repo.list_by_project(id)?,
+                            task_repo.list_groups_by_project(id)?,
+                        ),
+                        None => (Vec::new(), Vec::new()),
                     };
-                    Ok::<_, flux_storage::StorageError>((projects, summaries, selected_id, tasks))
+                    Ok::<_, flux_storage::StorageError>((
+                        projects,
+                        summaries,
+                        selected_id,
+                        tasks,
+                        groups,
+                    ))
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 match loaded {
-                    Ok((projects, summaries, selected_id, tasks)) => {
+                    Ok((projects, summaries, selected_id, tasks, groups)) => {
                         this.projects = projects;
                         this.project_summaries = summaries;
                         this.selected_project_id = selected_id;
                         this.tasks = tasks;
+                        this.task_groups = groups;
+                        this.selected_task_ids.clear();
                         this.status_message = None;
                         this.scroll_timeline_to_default();
                     }
@@ -681,8 +788,12 @@ impl WorkspaceView {
         }
         self.selected_project_id = Some(project_id);
         self.selected_task_id = None;
+        self.selected_task_ids.clear();
+        self.group_name_edit = None;
+        self.group_context_menu = None;
         self.hovered_timeline_task = None;
         self.bar_hovered_task = None;
+        self.hovered_stage = None;
         self.hovered_wait_stage = None;
         self.hovered_expected_stage = None;
         self.stage_editor = None;
@@ -701,16 +812,22 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn clear_task_selection(&mut self) {
+        self.selected_task_id = None;
+        self.selected_task_ids.clear();
+    }
+
     fn clear_all_popovers(&mut self) {
         self.active_dropdown = None;
         self.wait_reason_prompt = None;
         self.stage_adjust_prompt = None;
         self.active_date_picker = None;
         self.context_menu = None;
+        self.group_context_menu = None;
+        self.header_context_menu = None;
         self.filter_menu_open = None;
         self.column_picker_open = None;
         self.date_cell_menu = None;
-        self.filter_menu_open = None;
     }
 
     pub(crate) fn toggle_column_picker(
@@ -721,15 +838,13 @@ impl WorkspaceView {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
-        self.active_dropdown = None;
-        self.wait_reason_prompt = None;
-        self.stage_adjust_prompt = None;
-        self.active_date_picker = None;
-        self.context_menu = None;
-        self.filter_menu_open = None;
-        if self.column_picker_open.is_some() {
-            self.column_picker_open = None;
-        } else {
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        self.clear_task_selection();
+        let was_open = self.column_picker_open.is_some();
+        self.clear_all_popovers();
+        if !was_open {
             self.column_picker_open = Some(position);
         }
         cx.notify();
@@ -768,7 +883,11 @@ impl WorkspaceView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { task_repo.list_by_project(project_id) })
+                .spawn(async move {
+                    let tasks = task_repo.list_by_project(project_id)?;
+                    let groups = task_repo.list_groups_by_project(project_id)?;
+                    Ok::<_, flux_storage::StorageError>((tasks, groups))
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -776,8 +895,10 @@ impl WorkspaceView {
                     return;
                 }
                 match result {
-                    Ok(tasks) => {
+                    Ok((tasks, groups)) => {
                         this.tasks = tasks;
+                        this.task_groups = groups;
+                        this.selected_task_ids.clear();
                         this.status_message = None;
                         this.scroll_timeline_to_default();
                     }
@@ -1120,21 +1241,26 @@ impl WorkspaceView {
                     project_repo.delete(project_id)?;
                     let list = project_repo.list()?;
                     let next_id = list.first().map(|p| p.id);
-                    let tasks = match next_id {
-                        Some(id) => task_repo.list_by_project(id)?,
-                        None => Vec::new(),
+                    let (tasks, groups) = match next_id {
+                        Some(id) => (
+                            task_repo.list_by_project(id)?,
+                            task_repo.list_groups_by_project(id)?,
+                        ),
+                        None => (Vec::new(), Vec::new()),
                     };
-                    Ok::<_, flux_storage::StorageError>((list, next_id, tasks))
+                    Ok::<_, flux_storage::StorageError>((list, next_id, tasks, groups))
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((list, next_id, tasks)) => {
+                    Ok((list, next_id, tasks, groups)) => {
                         this.projects = list;
                         this.selected_project_id = next_id;
                         this.selected_task_id = None;
+                        this.selected_task_ids.clear();
                         this.tasks = tasks;
+                        this.task_groups = groups;
                         this.clear_all_popovers();
                         this.active_cell_edit = None;
                         this.status_message = None;
@@ -1227,6 +1353,10 @@ impl WorkspaceView {
         position: Point<Pixels>,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        self.clear_task_selection();
         if self.filter_menu_open.is_some() {
             self.filter_menu_open = None;
         } else {
@@ -1255,6 +1385,16 @@ impl WorkspaceView {
                     names.push(assignee.clone());
                 }
             }
+            for stage in &task.stages {
+                if stage.skipped {
+                    continue;
+                }
+                for assignee in &stage.assignees {
+                    if !names.iter().any(|n| n.eq_ignore_ascii_case(assignee)) {
+                        names.push(assignee.clone());
+                    }
+                }
+            }
         }
         names.sort();
         names
@@ -1262,16 +1402,101 @@ impl WorkspaceView {
 
     pub(crate) fn close_inspector(&mut self, cx: &mut Context<'_, Self>) {
         self.selected_task_id = None;
+        self.selected_task_ids.clear();
         self.date_cell_menu = None;
         cx.notify();
     }
 
+    pub(crate) fn is_task_selected(&self, task_id: TaskId) -> bool {
+        self.selected_task_id == Some(task_id) || self.selected_task_ids.contains(&task_id)
+    }
+
     pub(crate) fn select_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
-        if self.selected_task_id != Some(task_id) {
+        if self.selected_task_id != Some(task_id)
+            || self.selected_task_ids.len() != 1
+            || self.selected_task_ids.first() != Some(&task_id)
+        {
             self.selected_task_id = Some(task_id);
+            self.selected_task_ids = vec![task_id];
             self.date_cell_menu = None;
             cx.notify();
         }
+    }
+
+    /// Selects all visible tasks belonging to `group_id`.
+    pub(crate) fn select_group_tasks(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        self.clear_all_popovers();
+        let ids: Vec<TaskId> = self
+            .visible_tasks()
+            .into_iter()
+            .filter(|t| t.group_id == Some(group_id))
+            .map(|t| t.id)
+            .collect();
+        self.selected_task_id = ids.last().copied();
+        self.selected_task_ids = ids;
+        cx.notify();
+    }
+
+    /// Handles a left-click on a task row with macOS selection semantics:
+    /// - `Cmd + Click`: toggle membership in the multi-selection.
+    /// - `Shift + Click`: select contiguous visible range from anchor to `task_id`.
+    /// - Plain click: select only `task_id`.
+    pub(crate) fn click_task_row(
+        &mut self,
+        task_id: TaskId,
+        cmd_held: bool,
+        shift_held: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.clear_all_popovers();
+
+        if shift_held {
+            let visible_ids: Vec<TaskId> = self.visible_tasks().iter().map(|t| t.id).collect();
+            if let Some(anchor) = self.selected_task_id
+                && let Some(a_idx) = visible_ids.iter().position(|id| *id == anchor)
+                && let Some(b_idx) = visible_ids.iter().position(|id| *id == task_id)
+            {
+                let (lo, hi) = if a_idx <= b_idx {
+                    (a_idx, b_idx)
+                } else {
+                    (b_idx, a_idx)
+                };
+                self.selected_task_ids = visible_ids[lo..=hi].to_vec();
+                self.selected_task_id = Some(task_id);
+                cx.notify();
+                return;
+            }
+        }
+
+        if cmd_held {
+            if let Some(pos) = self.selected_task_ids.iter().position(|id| *id == task_id) {
+                self.selected_task_ids.remove(pos);
+                if self.selected_task_id == Some(task_id) {
+                    self.selected_task_id = self.selected_task_ids.last().copied();
+                }
+            } else {
+                self.selected_task_ids.push(task_id);
+                self.selected_task_id = Some(task_id);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
+        cx.notify();
     }
 
     pub(crate) fn open_date_cell_menu(
@@ -1284,8 +1509,12 @@ impl WorkspaceView {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
         self.clear_all_popovers();
         self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
         self.date_cell_menu = Some(DateCellMenu {
             task_id,
             date,
@@ -1346,8 +1575,12 @@ impl WorkspaceView {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
         self.clear_all_popovers();
         self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
 
         let Some(task) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
             return;
@@ -1384,8 +1617,11 @@ impl WorkspaceView {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
         self.clear_all_popovers();
-        self.selected_task_id = None;
+        self.clear_task_selection();
 
         // Committing a non-empty blank row inserts a task above the blank rows,
         // shifting all subsequent blank row indices down by 1.
@@ -1792,8 +2028,7 @@ impl WorkspaceView {
         self.update_task_async(task_id, payload, cx);
     }
 
-    /// Auto-fits all 8 data columns to the optimal width for their headers and cell contents.
-    pub(crate) fn auto_fit_column_widths(&mut self, cx: &mut Context<'_, Self>) {
+    fn compute_fitted_column_widths(&self) -> [f32; 8] {
         let headers = [
             "任务名称",
             "优先级",
@@ -1826,13 +2061,85 @@ impl WorkspaceView {
         for (idx, w) in fitted.iter_mut().enumerate() {
             *w = w.clamp(MIN_COL_WIDTHS[idx], MAX_COL_WIDTH);
         }
+        fitted
+    }
 
-        self.col_widths = fitted;
+    /// Auto-fits all 8 data columns to the optimal width for their headers and cell contents.
+    pub(crate) fn auto_fit_column_widths(&mut self, cx: &mut Context<'_, Self>) {
+        self.clear_all_popovers();
+        self.col_widths = self.compute_fitted_column_widths();
         let total = self.total_table_columns_width();
         self.table_pane_width = total.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         self.table_h_scroll.set_offset(point(px(0.0), px(0.0)));
         self.persist_ui_state(cx);
         cx.notify();
+    }
+
+    /// Auto-fits a single column to the optimal width for its header and cell contents.
+    pub(crate) fn auto_fit_single_column(&mut self, col_index: usize, cx: &mut Context<'_, Self>) {
+        if col_index >= self.col_widths.len() {
+            return;
+        }
+        self.clear_all_popovers();
+        let fitted = self.compute_fitted_column_widths();
+        let old_w = self.col_widths[col_index];
+        let new_w = fitted[col_index];
+        self.col_widths[col_index] = new_w;
+        let delta = new_w - old_w;
+        let total = self.total_table_columns_width();
+        self.table_pane_width = (self.table_pane_width + delta)
+            .min(total)
+            .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+        self.persist_ui_state(cx);
+        cx.notify();
+    }
+
+    /// Opens the right-click context menu for a data-table column header.
+    pub(crate) fn open_header_context_menu(
+        &mut self,
+        col_index: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.clear_task_selection();
+        self.header_context_menu = Some(ColumnHeaderContextMenu {
+            col_index,
+            position,
+        });
+        cx.notify();
+    }
+
+    /// Reorders data-table columns by moving `source_col` to `target_col`'s slot.
+    pub(crate) fn reorder_column(
+        &mut self,
+        source_col: usize,
+        target_col: usize,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if source_col == target_col {
+            return;
+        }
+        let Some(from_pos) = self.col_order.iter().position(|&c| c == source_col) else {
+            return;
+        };
+        let Some(to_pos) = self.col_order.iter().position(|&c| c == target_col) else {
+            return;
+        };
+        let mut order: Vec<usize> = self.col_order.to_vec();
+        let moved = order.remove(from_pos);
+        order.insert(to_pos, moved);
+        if let Ok(arr) = <[usize; 8]>::try_from(order) {
+            self.col_order = arr;
+            self.persist_ui_state(cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn commit_cell_edit(&mut self, cx: &mut Context<'_, Self>) {
@@ -1948,16 +2255,17 @@ impl WorkspaceView {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
-        self.wait_reason_prompt = None;
-        self.stage_adjust_prompt = None;
-        self.active_date_picker = None;
-        self.context_menu = None;
-        self.selected_task_id = Some(task_id);
-
-        if self
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        let was_same = self
             .active_dropdown
-            .is_some_and(|d| d.task_id == task_id && d.kind == kind)
-        {
+            .is_some_and(|d| d.task_id == task_id && d.kind == kind);
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
+
+        if was_same {
             self.active_dropdown = None;
         } else {
             self.active_dropdown = Some(ActiveDropdown {
@@ -1979,16 +2287,17 @@ impl WorkspaceView {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
-        self.active_dropdown = None;
-        self.wait_reason_prompt = None;
-        self.stage_adjust_prompt = None;
-        self.context_menu = None;
-        self.selected_task_id = Some(task_id);
-
-        if self
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        let was_same = self
             .active_date_picker
-            .is_some_and(|p| p.task_id == task_id && p.field == field)
-        {
+            .is_some_and(|p| p.task_id == task_id && p.field == field);
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
+
+        if was_same {
             self.active_date_picker = None;
             cx.notify();
             return;
@@ -2065,6 +2374,16 @@ impl WorkspaceView {
         self.update_task_async(task_id, payload, cx);
     }
 
+    pub(crate) fn open_table_task_context_menu(
+        &mut self,
+        task_id: TaskId,
+        date: SimpleDate,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.open_context_menu_inner(task_id, date, position, false, None, None, cx);
+    }
+
     pub(crate) fn open_task_context_menu(
         &mut self,
         task_id: TaskId,
@@ -2072,7 +2391,7 @@ impl WorkspaceView {
         position: Point<Pixels>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.open_context_menu_inner(task_id, date, position, None, None, cx);
+        self.open_context_menu_inner(task_id, date, position, true, None, None, cx);
     }
 
     pub(crate) fn open_stage_context_menu(
@@ -2093,17 +2412,20 @@ impl WorkspaceView {
             task_id,
             date,
             position,
+            true,
             clicked_stage_id,
             clicked_wait_stage_id,
             cx,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_context_menu_inner(
         &mut self,
         task_id: TaskId,
         date: SimpleDate,
         position: Point<Pixels>,
+        from_timeline: bool,
         clicked_stage_id: Option<StageId>,
         clicked_wait_stage_id: Option<StageId>,
         cx: &mut Context<'_, Self>,
@@ -2111,15 +2433,40 @@ impl WorkspaceView {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
         self.clear_all_popovers();
+        if from_timeline || !self.selected_task_ids.contains(&task_id) {
+            self.selected_task_ids = vec![task_id];
+        }
         self.selected_task_id = Some(task_id);
         self.context_menu = Some(TaskContextMenu {
             task_id,
             date,
             position,
+            from_timeline,
             clicked_stage_id,
             clicked_wait_stage_id,
         });
+        cx.notify();
+    }
+
+    pub(crate) fn open_group_context_menu(
+        &mut self,
+        group_id: TaskGroupId,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.clear_task_selection();
+        self.group_context_menu = Some(GroupContextMenu { group_id, position });
         cx.notify();
     }
 
@@ -2130,11 +2477,17 @@ impl WorkspaceView {
             || self.stage_adjust_prompt.is_some()
             || self.active_date_picker.is_some()
             || self.context_menu.is_some()
+            || self.group_context_menu.is_some()
+            || self.header_context_menu.is_some()
             || self.column_picker_open.is_some()
             || self.filter_menu_open.is_some()
             || self.date_cell_menu.is_some()
         {
             self.clear_all_popovers();
+            changed = true;
+        }
+        if self.group_name_edit.is_some() {
+            self.commit_group_name_edit(cx);
             changed = true;
         }
         if self.project_form.is_some() {
@@ -2149,7 +2502,8 @@ impl WorkspaceView {
             self.submit_stage_wait_editor(cx);
             changed = true;
         }
-        if self.selected_task_id.take().is_some() {
+        if self.selected_task_id.take().is_some() || !self.selected_task_ids.is_empty() {
+            self.selected_task_ids.clear();
             changed = true;
         }
         if self.active_cell_edit.is_some() {
@@ -2246,6 +2600,12 @@ impl WorkspaceView {
             .unwrap_or_else(SimpleDate::today)
             .first_of_month();
         let note_value = stage.note.clone().unwrap_or_default();
+        let assignees_value = format_assignees(&stage.assignees);
+        let assignees_input = cx.new(|cx| {
+            let mut input = TextInput::new("留空则沿用任务负责人，多人用逗号分隔", cx);
+            input.set_value(&assignees_value, cx);
+            input
+        });
         let note_input = cx.new(|cx| {
             let mut input = TextInput::new("备注（可选）", cx);
             input.set_value(&note_value, cx);
@@ -2258,6 +2618,17 @@ impl WorkspaceView {
         });
 
         let subs = vec![
+            cx.subscribe_in(
+                &assignees_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    TextInputEvent::Submit => this.submit_stage_editor(cx),
+                    TextInputEvent::Cancel => this.close_stage_editor(cx),
+                    TextInputEvent::NextField | TextInputEvent::PrevField => {
+                        this.focus_stage_editor_input(false, window, cx);
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &note_input,
                 window,
@@ -2290,11 +2661,12 @@ impl WorkspaceView {
             ),
         ];
 
-        let focus_handle = note_input.read(cx).focus_handle(cx);
+        let focus_handle = assignees_input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         self.stage_editor = Some(StageEditState {
             task_id,
             stage_id,
+            stage_label: stage.stage_key.label(),
             start_date,
             end_date,
             ready_date,
@@ -2302,10 +2674,36 @@ impl WorkspaceView {
             initial_wait_text: wait_text,
             active_date_field: None,
             picker_month,
+            assignees_input,
+            task_assignees: task.assignees,
             note_input,
             error: None,
             _subscriptions: subs,
         });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_stage_editor_assignee(
+        &mut self,
+        name: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(editor) = self.stage_editor.as_ref() else {
+            return;
+        };
+        let input = editor.assignees_input.clone();
+        let current = parse_assignees(input.read(cx).value());
+        let mut updated = current;
+        if let Some(pos) = updated
+            .iter()
+            .position(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            updated.remove(pos);
+        } else {
+            updated.push(name);
+        }
+        let formatted = format_assignees(&updated);
+        input.update(cx, |ti, cx| ti.set_value(&formatted, cx));
         cx.notify();
     }
 
@@ -2411,6 +2809,7 @@ impl WorkspaceView {
         let start_date = editor.start_date;
         let end_date = editor.end_date;
         let note_raw = editor.note_input.read(cx).value().trim().to_string();
+        let assignees = parse_assignees(editor.assignees_input.read(cx).value());
         let wait_raw = editor.wait_input.read(cx).value().trim().to_string();
         let wait_update = if editor.ready_date.is_some() && wait_raw != editor.initial_wait_text {
             Some(UpdateStageWait {
@@ -2438,6 +2837,7 @@ impl WorkspaceView {
             } else {
                 Some(note_raw)
             },
+            assignees,
         };
         self.stage_editor = None;
         self.update_stage_async(task_id, stage_id, payload, wait_update, cx);
@@ -2889,28 +3289,424 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Reorders `source_id` to the position of `target_id` and persists via SQLite.
-    pub(crate) fn reorder_task(
+    /// Picks the next distinct group color for this project so adjacent groups
+    /// naturally receive different colors.
+    pub(crate) fn next_group_color(&self) -> u32 {
+        if let Some(&unused) = GROUP_COLORS
+            .iter()
+            .find(|&&hex| !self.task_groups.iter().any(|g| g.color_hex == hex))
+        {
+            return unused;
+        }
+        GROUP_COLORS[self.task_groups.len() % GROUP_COLORS.len()]
+    }
+
+    /// Groups the currently multi-selected tasks into a new color-coded group,
+    /// pulling them into a contiguous block at the earliest selected position
+    /// and immediately opening inline naming for the group's top-left label.
+    pub(crate) fn group_selected_tasks(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let member_ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|t| self.selected_task_ids.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
+        if member_ids.len() < 2 {
+            return;
+        }
+        self.clear_all_popovers();
+
+        let color_hex = self.next_group_color();
+        let insert_at = self
+            .tasks
+            .iter()
+            .position(|t| member_ids.contains(&t.id))
+            .unwrap_or(0);
+
+        let mut remaining = Vec::with_capacity(self.tasks.len());
+        let mut grouped = Vec::with_capacity(member_ids.len());
+        for task in self.tasks.drain(..) {
+            if member_ids.contains(&task.id) {
+                grouped.push(task);
+            } else {
+                remaining.push(task);
+            }
+        }
+        let clamped_pos = insert_at.min(remaining.len());
+        let mut new_tasks = Vec::with_capacity(remaining.len() + grouped.len());
+        new_tasks.extend(remaining.drain(..clamped_pos));
+        new_tasks.extend(grouped);
+        new_tasks.extend(remaining);
+        self.tasks = new_tasks;
+
+        let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
+        let task_repo = self.task_repo.clone();
+        let member_ids_bg = member_ids.clone();
+        self.selected_task_ids.clear();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let created = task_repo.create_group(
+                        project_id,
+                        "",
+                        color_hex,
+                        &member_ids_bg,
+                        &ordered_ids,
+                    )?;
+                    let tasks = task_repo.list_by_project(project_id)?;
+                    let groups = task_repo.list_groups_by_project(project_id)?;
+                    Ok::<_, flux_storage::StorageError>((created, tasks, groups))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok((created, tasks, groups)) => {
+                        this.tasks = tasks;
+                        this.task_groups = groups;
+                        this.status_message = None;
+                        this.begin_rename_group(created.id, window, cx);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to create task group");
+                        this.status_message = Some("创建任务分组失败，请重试".into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn begin_rename_group(
         &mut self,
-        source_id: TaskId,
-        target_id: TaskId,
+        group_id: TaskGroupId,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if source_id == target_id {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.clear_task_selection();
+        let current_name = self
+            .task_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map_or_default(|g| g.name.clone());
+        let input = cx.new(|cx| {
+            let mut ti = TextInput::new("输入需求名称…", cx);
+            ti.set_value(&current_name, cx);
+            ti
+        });
+        let focus_handle = input.read(cx).focus_handle(cx);
+        let sub = cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
+            TextInputEvent::Submit | TextInputEvent::NextField | TextInputEvent::PrevField => {
+                this.commit_group_name_edit(cx);
+            }
+            TextInputEvent::Cancel => {
+                this.cancel_group_name_edit(cx);
+            }
+        });
+        window.focus(&focus_handle, cx);
+        self.group_name_edit = Some(GroupNameEditState {
+            group_id,
+            input,
+            _subscription: sub,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_group_name_edit(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(edit) = self.group_name_edit.take() else {
+            return;
+        };
+        let group_id = edit.group_id;
+        let new_name = edit.input.read(cx).value().trim().to_string();
+        if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
+            if group.name == new_name {
+                cx.notify();
+                return;
+            }
+            group.name.clone_from(&new_name);
+        }
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { task_repo.rename_group(group_id, &new_name) })
+                .await;
+            if let Err(err) = result {
+                error!(error = %err, "failed to rename task group");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some("更新分组名称失败，请重试".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_group_name_edit(&mut self, cx: &mut Context<'_, Self>) {
+        if self.group_name_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_group_color(
+        &mut self,
+        group_id: TaskGroupId,
+        color_hex: u32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.clear_all_popovers();
+        if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
+            group.color_hex = color_hex;
+        }
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { task_repo.update_group_color(group_id, color_hex) })
+                .await;
+            if let Err(err) = result {
+                error!(error = %err, "failed to update task group color");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some("更新分组颜色失败，请重试".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn dissolve_group(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
+        self.clear_all_popovers();
+        if self
+            .group_name_edit
+            .as_ref()
+            .is_some_and(|e| e.group_id == group_id)
+        {
+            self.group_name_edit = None;
+        }
+        self.task_groups.retain(|g| g.id != group_id);
+        for task in &mut self.tasks {
+            if task.group_id == Some(group_id) {
+                task.group_id = None;
+            }
+        }
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { task_repo.dissolve_group(group_id) })
+                .await;
+            if let Err(err) = result {
+                error!(error = %err, "failed to dissolve task group");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some("解散分组失败，请重试".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Dissolves any in-memory task groups that have fewer than 2 remaining tasks.
+    fn prune_small_groups_in_memory(&mut self) {
+        let small_groups: Vec<TaskGroupId> = self
+            .task_groups
+            .iter()
+            .filter(|g| {
+                self.tasks
+                    .iter()
+                    .filter(|t| t.group_id == Some(g.id))
+                    .count()
+                    < 2
+            })
+            .map(|g| g.id)
+            .collect();
+        if small_groups.is_empty() {
+            return;
+        }
+        for task in &mut self.tasks {
+            if task.group_id.is_some_and(|gid| small_groups.contains(&gid)) {
+                task.group_id = None;
+            }
+        }
+        self.task_groups.retain(|g| !small_groups.contains(&g.id));
+    }
+
+    pub(crate) fn remove_selected_tasks_from_group(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let target_ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|t| self.selected_task_ids.contains(&t.id) && t.group_id.is_some())
+            .map(|t| t.id)
+            .collect();
+        if target_ids.is_empty() {
+            return;
+        }
+        let shared_group = self
+            .tasks
+            .iter()
+            .find(|t| target_ids.contains(&t.id))
+            .and_then(|t| t.group_id);
+        self.clear_all_popovers();
+
+        let mut remaining = Vec::with_capacity(self.tasks.len());
+        let mut removed = Vec::with_capacity(target_ids.len());
+        for mut task in self.tasks.drain(..) {
+            if target_ids.contains(&task.id) {
+                task.group_id = None;
+                removed.push(task);
+            } else {
+                remaining.push(task);
+            }
+        }
+        let insert_pos = shared_group
+            .and_then(|gid| remaining.iter().rposition(|t| t.group_id == Some(gid)))
+            .map_or(remaining.len(), |last| last + 1);
+        let mut rebuilt = Vec::with_capacity(remaining.len() + removed.len());
+        rebuilt.extend(remaining.drain(..insert_pos));
+        rebuilt.extend(removed);
+        rebuilt.extend(remaining);
+        self.tasks = rebuilt;
+
+        self.prune_small_groups_in_memory();
+        self.selected_task_ids.clear();
+
+        let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.remove_tasks_from_group(project_id, &target_ids, &ordered_ids)
+                })
+                .await;
+            if let Err(err) = result {
+                error!(error = %err, "failed to remove selected tasks from group");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some("退出分组失败，请重试".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn remove_task_from_group(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
+            return;
+        };
+        let Some(old_group_id) = self.tasks[idx].group_id else {
+            return;
+        };
+        self.clear_all_popovers();
+
+        // Move the task right after the last remaining task of its old group so the group stays contiguous.
+        let mut task = self.tasks.remove(idx);
+        task.group_id = None;
+        let insert_pos = self
+            .tasks
+            .iter()
+            .rposition(|t| t.group_id == Some(old_group_id))
+            .map_or(idx.min(self.tasks.len()), |last| last + 1);
+        self.tasks.insert(insert_pos, task);
+        self.prune_small_groups_in_memory();
+
+        let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.set_task_group_and_reorder(project_id, task_id, None, &ordered_ids)
+                })
+                .await;
+            if let Err(err) = result {
+                error!(error = %err, "failed to remove task from group");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some("移出分组失败，请重试".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Moves one or more dragged tasks before or after `target_id`, updating
+    /// their group membership to match `target_id` (joining its group or becoming
+    /// ungrouped) and dissolving any groups left with fewer than 2 tasks.
+    pub(crate) fn move_tasks_to_target(
+        &mut self,
+        source_ids: &[TaskId],
+        target_id: TaskId,
+        insert_after: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if source_ids.is_empty() || source_ids.contains(&target_id) {
             return;
         }
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let Some(from_idx) = self.tasks.iter().position(|t| t.id == source_id) else {
+        let Some(target_task) = self.tasks.iter().find(|t| t.id == target_id) else {
             return;
         };
-        let Some(to_idx) = self.tasks.iter().position(|t| t.id == target_id) else {
-            return;
-        };
+        let target_group_id = target_task.group_id;
 
-        let moved = self.tasks.remove(from_idx);
-        self.tasks.insert(to_idx, moved);
+        let mut moved = Vec::with_capacity(source_ids.len());
+        let mut remaining = Vec::with_capacity(self.tasks.len());
+        for mut task in self.tasks.drain(..) {
+            if source_ids.contains(&task.id) {
+                task.group_id = target_group_id;
+                moved.push(task);
+            } else {
+                remaining.push(task);
+            }
+        }
+        if moved.is_empty() {
+            self.tasks = remaining;
+            return;
+        }
+        let base_idx = remaining
+            .iter()
+            .position(|t| t.id == target_id)
+            .unwrap_or(remaining.len());
+        let insert_idx = if insert_after {
+            (base_idx + 1).min(remaining.len())
+        } else {
+            base_idx
+        };
+        let moved_ids: Vec<TaskId> = moved.iter().map(|t| t.id).collect();
+        let mut rebuilt = Vec::with_capacity(remaining.len() + moved.len());
+        rebuilt.extend(remaining.drain(..insert_idx));
+        rebuilt.extend(moved);
+        rebuilt.extend(remaining);
+        self.tasks = rebuilt;
+        self.prune_small_groups_in_memory();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
         let task_repo = self.task_repo.clone();
@@ -2918,13 +3714,199 @@ impl WorkspaceView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
+                .spawn(async move {
+                    task_repo.move_tasks_group_and_reorder(
+                        project_id,
+                        &moved_ids,
+                        target_group_id,
+                        &ordered_ids,
+                    )
+                })
                 .await;
 
             if let Err(err) = result {
-                error!(error = %err, "failed to persist task order");
+                error!(error = %err, "failed to persist task move");
                 let _ = this.update(cx, |this, cx| {
                     this.status_message = Some("保存任务排序失败，请重试".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Moves one or more dragged tasks out of any group to the end of the task list
+    /// (e.g. when dropped onto a blank row), dissolving groups left with < 2 tasks.
+    pub(crate) fn move_tasks_out_to_end(
+        &mut self,
+        source_ids: &[TaskId],
+        cx: &mut Context<'_, Self>,
+    ) {
+        if source_ids.is_empty() {
+            return;
+        }
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let mut moved = Vec::with_capacity(source_ids.len());
+        let mut remaining = Vec::with_capacity(self.tasks.len());
+        for mut task in self.tasks.drain(..) {
+            if source_ids.contains(&task.id) {
+                task.group_id = None;
+                moved.push(task);
+            } else {
+                remaining.push(task);
+            }
+        }
+        if moved.is_empty() {
+            self.tasks = remaining;
+            return;
+        }
+        let moved_ids: Vec<TaskId> = moved.iter().map(|t| t.id).collect();
+        remaining.extend(moved);
+        self.tasks = remaining;
+        self.prune_small_groups_in_memory();
+
+        let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.move_tasks_group_and_reorder(
+                        project_id,
+                        &moved_ids,
+                        None,
+                        &ordered_ids,
+                    )
+                })
+                .await;
+            if let Err(err) = result {
+                error!(error = %err, "failed to persist task ungroup drop");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some("移出分组失败，请重试".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Moves an entire task group to the end of the project's task list.
+    pub(crate) fn move_group_to_end(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let mut group_tasks = Vec::new();
+        let mut others = Vec::with_capacity(self.tasks.len());
+        for task in self.tasks.drain(..) {
+            if task.group_id == Some(group_id) {
+                group_tasks.push(task);
+            } else {
+                others.push(task);
+            }
+        }
+        if group_tasks.is_empty() {
+            self.tasks = others;
+            return;
+        }
+        others.extend(group_tasks);
+        self.tasks = others;
+
+        let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
+                .await;
+            if let Err(err) = result {
+                error!(error = %err, "failed to persist group move to end");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some("保存分组排序失败，请重试".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Moves an entire task group as a contiguous block before or after `target_task_id`.
+    pub(crate) fn reorder_group(
+        &mut self,
+        group_id: TaskGroupId,
+        target_task_id: TaskId,
+        insert_after: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        if self
+            .tasks
+            .iter()
+            .find(|t| t.id == target_task_id)
+            .is_none_or(|t| t.group_id == Some(group_id))
+        {
+            return;
+        }
+        let target_group = self
+            .tasks
+            .iter()
+            .find(|t| t.id == target_task_id)
+            .and_then(|t| t.group_id);
+
+        let mut group_tasks = Vec::new();
+        let mut others = Vec::with_capacity(self.tasks.len());
+        for task in self.tasks.drain(..) {
+            if task.group_id == Some(group_id) {
+                group_tasks.push(task);
+            } else {
+                others.push(task);
+            }
+        }
+        if group_tasks.is_empty() {
+            self.tasks = others;
+            return;
+        }
+        let insert_pos = match target_group {
+            Some(tg) if insert_after => others
+                .iter()
+                .rposition(|t| t.group_id == Some(tg))
+                .map_or(others.len(), |idx| idx + 1),
+            Some(tg) => others
+                .iter()
+                .position(|t| t.group_id == Some(tg))
+                .unwrap_or(others.len()),
+            None if insert_after => others
+                .iter()
+                .position(|t| t.id == target_task_id)
+                .map_or(others.len(), |idx| idx + 1),
+            None => others
+                .iter()
+                .position(|t| t.id == target_task_id)
+                .unwrap_or(others.len()),
+        };
+        let mut rebuilt = Vec::with_capacity(others.len() + group_tasks.len());
+        rebuilt.extend(others.drain(..insert_pos));
+        rebuilt.extend(group_tasks);
+        rebuilt.extend(others);
+        self.tasks = rebuilt;
+
+        let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
+        let task_repo = self.task_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
+                .await;
+            if let Err(err) = result {
+                error!(error = %err, "failed to persist group order");
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = Some("保存分组排序失败，请重试".into());
                     cx.notify();
                 });
             }
@@ -3267,7 +4249,9 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move {
                     task_repo.delete(task_id)?;
-                    task_repo.list_by_project(project_id)
+                    let tasks = task_repo.list_by_project(project_id)?;
+                    let groups = task_repo.list_groups_by_project(project_id)?;
+                    Ok::<_, flux_storage::StorageError>((tasks, groups))
                 })
                 .await;
 
@@ -3276,7 +4260,9 @@ impl WorkspaceView {
                     return;
                 }
                 match result {
-                    Ok(tasks) => {
+                    Ok((tasks, groups)) => {
+                        this.task_groups = groups;
+                        this.selected_task_ids.retain(|id| *id != task_id);
                         this.apply_tasks_and_adapt_timeline(tasks);
                         this.status_message = None;
                     }
@@ -3384,6 +4370,7 @@ impl WorkspaceView {
         let viewed_date = old_start.add_days(viewed_days);
 
         self.tasks = new_tasks;
+        self.hovered_stage = None;
         self.hovered_wait_stage = None;
         self.hovered_expected_stage = None;
         if let Some(project_id) = self.selected_project_id {
@@ -3397,6 +4384,26 @@ impl WorkspaceView {
         let max_scroll = (new_total_w - 240.0).max(0.0);
         let next_scroll = ((new_offset_days as f32) * self.day_width()).clamp(0.0, max_scroll);
         self.set_timeline_horizontal_scroll(next_scroll);
+    }
+
+    pub(crate) fn set_hovered_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            if self.hovered_stage != Some((task_id, stage_id)) {
+                self.hovered_stage = Some((task_id, stage_id));
+                self.hover_anchor = window.mouse_position();
+                cx.notify();
+            }
+        } else if self.hovered_stage == Some((task_id, stage_id)) {
+            self.hovered_stage = None;
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_hovered_wait_stage(
@@ -3586,6 +4593,7 @@ impl WorkspaceView {
         let original_end = task.end_date.max(task.start_date);
         self.clear_all_popovers();
         self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
         self.bar_drag = Some(BarDragState {
             task_id,
             mode,
@@ -3628,6 +4636,7 @@ impl WorkspaceView {
 
         self.clear_all_popovers();
         self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
         self.stage_drag = Some(StageDragState {
             task_id,
             stage_id,
@@ -3834,6 +4843,7 @@ impl WorkspaceView {
                     started_at: Some(noon_timestamp(drag.current_start)),
                     completed_at: None,
                     note: stage.note,
+                    assignees: stage.assignees,
                 };
                 self.update_stage_async(drag.task_id, drag.stage_id, payload, None, cx);
             }
@@ -4122,13 +5132,19 @@ impl WorkspaceView {
             || self.stage_adjust_prompt.is_some()
             || self.active_date_picker.is_some()
             || self.context_menu.is_some()
+            || self.group_context_menu.is_some()
+            || self.header_context_menu.is_some()
             || self.column_picker_open.is_some()
             || self.filter_menu_open.is_some()
             || self.date_cell_menu.is_some()
-            || self.filter_menu_open.is_some()
         {
             self.clear_all_popovers();
             cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.group_name_edit.is_some() {
+            self.cancel_group_name_edit(cx);
             cx.stop_propagation();
             return;
         }
@@ -4157,7 +5173,7 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        if self.selected_task_id.is_some() {
+        if self.selected_task_id.is_some() || !self.selected_task_ids.is_empty() {
             self.close_inspector(cx);
             cx.stop_propagation();
         }
