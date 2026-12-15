@@ -8,12 +8,12 @@ use flux_storage::Database;
 use flux_ui::{
     CopyAction, CutAction, FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction,
     NewTaskAction, OpenSettings, PasteAction, Quit, RedoAction, SelectAllAction, Theme,
-    TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleSidebar, UndoAction,
-    WorkspaceView, ZoomWindow, register_keybindings,
+    TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly, ToggleSidebar,
+    UndoAction, WorkspaceView, ZoomWindow, register_keybindings,
 };
 use gpui::{
-    App, AppContext, Bounds, Focusable, Menu, MenuItem, OsAction, TitlebarOptions, WindowBounds,
-    WindowOptions, px, size,
+    App, AppContext, Bounds, Focusable, Menu, MenuItem, OsAction, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
 };
 use tracing::{error, info};
 
@@ -89,6 +89,7 @@ fn main() -> Result<()> {
                     name: "视图".into(),
                     items: vec![
                         MenuItem::action("切换侧边栏", ToggleSidebar),
+                        MenuItem::action("仅日历视图", ToggleCalendarOnly),
                         MenuItem::action("跳到今天", JumpToToday),
                         MenuItem::separator(),
                         MenuItem::action("日视图", TimelineDayAction),
@@ -115,9 +116,11 @@ fn main() -> Result<()> {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Flux".into()),
-                        ..Default::default()
+                        title: None,
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.0), px(18.0))),
                     }),
+                    window_background: WindowBackgroundAppearance::Blurred,
                     ..Default::default()
                 },
                 move |window, cx| {

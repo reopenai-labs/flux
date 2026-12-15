@@ -12,8 +12,8 @@ pub mod workspace;
 pub use actions::{
     CopyAction, CutAction, FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction,
     NewTaskAction, OpenSettings, PasteAction, Quit, RedoAction, SelectAllAction, TimelineDayAction,
-    TimelineMonthAction, TimelineWeekAction, ToggleSidebar, UndoAction, ZoomWindow,
-    register_keybindings,
+    TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly, ToggleSidebar, UndoAction,
+    ZoomWindow, register_keybindings,
 };
 pub use theme::{ColorPair, Theme};
 pub use workspace::WorkspaceView;

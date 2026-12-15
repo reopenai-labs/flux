@@ -1,5 +1,7 @@
 use flux_config::{FontSizePreset, ThemeMode};
-use gpui::{Context, Div, FontWeight, IntoElement, MouseButton, div, prelude::*, px};
+use gpui::{
+    Context, Div, FontWeight, IntoElement, MouseButton, WindowControlArea, div, prelude::*, px,
+};
 
 use crate::Theme;
 use crate::actions::{SHORTCUT_SPECS, effective_key_for, format_keystroke_macos};
@@ -16,6 +18,7 @@ pub(crate) enum SettingsTab {
 /// Renders the dedicated full-page macOS Settings view (`⌘,`).
 pub(crate) fn render_settings_page(
     view: &WorkspaceView,
+    is_fullscreen: bool,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
@@ -60,7 +63,6 @@ pub(crate) fn render_settings_page(
         .id("settings-page-root")
         .size_full()
         .flex()
-        .bg(theme.background)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _event, _window, cx| {
@@ -75,13 +77,39 @@ pub(crate) fn render_settings_page(
                 .w(px(232.0))
                 .h_full()
                 .flex_shrink_0()
-                .bg(theme.sidebar)
+                .bg(if is_fullscreen {
+                    theme.sidebar
+                } else {
+                    theme.sidebar_vibrant
+                })
                 .border_r_1()
                 .border_color(theme.border)
-                .p_3()
+                .px_3()
+                .pb_3()
+                .pt(px(if is_fullscreen { 12.0 } else { 46.0 }))
                 .flex()
                 .flex_col()
                 .gap_4()
+                .when(!is_fullscreen, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w_full()
+                            .h(px(44.0))
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, event: &gpui::MouseDownEvent, window, cx| {
+                                    if event.click_count == 2 {
+                                        cx.stop_propagation();
+                                        window.titlebar_double_click();
+                                    }
+                                }),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("settings-back-btn")
@@ -150,6 +178,7 @@ pub(crate) fn render_settings_page(
                 .flex_1()
                 .h_full()
                 .min_w_0()
+                .bg(theme.background)
                 .overflow_y_scroll()
                 .px_8()
                 .py_6()
@@ -449,33 +478,44 @@ fn render_shortcuts_pane(
                             }),
                     ),
             )
-            .when(has_custom_shortcuts, |el| {
-                el.child(
-                    div()
-                        .id("settings-reset-all-shortcuts")
-                        .h(px(28.0))
-                        .px_3()
-                        .rounded(px(7.0))
-                        .bg(theme.surface)
-                        .border_1()
-                        .border_color(theme.border)
-                        .flex()
-                        .items_center()
-                        .text_size(theme.font_px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.reset_all_shortcuts(cx);
-                            }),
-                        )
-                        .child("恢复全部默认"),
-                )
-            }),
+            .child(
+                div()
+                    .id("settings-reset-all-shortcuts")
+                    .h(px(28.0))
+                    .px_3()
+                    .rounded(px(7.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(if has_custom_shortcuts {
+                        theme.border
+                    } else {
+                        theme.grid_line
+                    })
+                    .flex()
+                    .items_center()
+                    .text_size(theme.font_px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if has_custom_shortcuts {
+                        theme.text_secondary
+                    } else {
+                        theme.text_muted.opacity(0.6)
+                    })
+                    .when(has_custom_shortcuts, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(theme.surface_hover).text_color(theme.text_primary)
+                            })
+                            .active(move |s| s.bg(theme.surface_active))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.reset_all_shortcuts(cx);
+                                }),
+                            )
+                    })
+                    .child("恢复默认"),
+            ),
     );
 
     if let Some(error) = &view.settings_error {

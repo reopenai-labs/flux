@@ -21,8 +21,8 @@ use tracing::error;
 use crate::Theme;
 use crate::actions::{
     FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction, NewTaskAction, OpenSettings,
-    SHORTCUT_SPECS, TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleSidebar,
-    ZoomWindow, effective_key_for, keystroke_to_spec, register_keybindings,
+    SHORTCUT_SPECS, TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly,
+    ToggleSidebar, ZoomWindow, effective_key_for, keystroke_to_spec, register_keybindings,
 };
 use crate::gantt::{render_confirm_dialog, render_gantt};
 use crate::settings::{SettingsTab, render_settings_page};
@@ -330,6 +330,7 @@ pub(crate) struct ColumnResizeState {
 }
 
 /// Root workspace view combining the left project sidebar and right spreadsheet-Gantt chart.
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceView {
     project_repo: ProjectRepository,
     task_repo: TaskRepository,
@@ -375,6 +376,7 @@ pub struct WorkspaceView {
     pub(crate) duplicate_prompt: Option<DuplicateTaskPrompt>,
     pub(crate) status_message: Option<String>,
     pub(crate) timeline_scale: TimelineScale,
+    pub(crate) calendar_only: bool,
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) search_query: String,
     pub(crate) filter_priority: Option<TaskPriority>,
@@ -432,6 +434,7 @@ impl WorkspaceView {
             .timeline_scale
             .as_deref()
             .map_or(TimelineScale::Day, TimelineScale::parse);
+        let calendar_only = state.calendar_only.unwrap_or(false);
         let search_input = cx.new(|cx| TextInput::new("搜索任务…", cx));
         let mut search_subscriptions = Vec::new();
         search_subscriptions.push(cx.observe(&search_input, |this, input, cx| {
@@ -495,6 +498,7 @@ impl WorkspaceView {
             duplicate_prompt: None,
             status_message: None,
             timeline_scale,
+            calendar_only,
             search_input,
             search_query: String::new(),
             filter_priority: None,
@@ -591,6 +595,7 @@ impl WorkspaceView {
         self.state.col_widths = Some(self.col_widths);
         self.state.col_visible = Some(self.col_visible);
         self.state.timeline_scale = Some(self.timeline_scale.as_str().to_string());
+        self.state.calendar_only = Some(self.calendar_only);
         let state_snapshot = self.state.clone();
         let state_path = self.paths.state_file();
         let executor = cx.background_executor().clone();
@@ -3522,6 +3527,15 @@ impl WorkspaceView {
 
     /// Handles vertical scrolling in the left task table and mirrors it to the timeline.
     pub(crate) fn on_task_table_scroll(&mut self, cx: &mut Context<'_, Self>) {
+        let total_w = self.total_table_columns_width();
+        let pane_w = self.table_pane_width.min(total_w);
+        let max_h = (total_w - pane_w).max(0.0);
+        let cur_h = self.table_h_scroll.offset();
+        let clamped_x = f32::from(cur_h.x).clamp(-max_h, 0.0);
+        if (f32::from(cur_h.x) - clamped_x).abs() > 0.5 || f32::from(cur_h.y).abs() > 0.5 {
+            self.table_h_scroll
+                .set_offset(point(px(clamped_x), px(0.0)));
+        }
         let y = self.task_v_scroll.offset().y;
         let current = self.timeline_h_scroll.offset();
         if current.y != y {
@@ -3592,6 +3606,9 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.last_mouse_pos = event.position;
+        if self.hover_pending_task.is_some() {
+            self.hover_anchor = event.position;
+        }
         let current_x: f32 = event.position.x.into();
         let viewport_width = f32::from(window.viewport_size().width);
         if let Some(mut drag) = self.bar_drag {
@@ -3712,6 +3729,15 @@ impl WorkspaceView {
             self.col_widths[resize.col_index] =
                 (resize.start_width + delta).clamp(min_w, MAX_COL_WIDTH);
             cx.notify();
+            return;
+        }
+        if self.hovered_timeline_task.is_some() {
+            let dx = (f32::from(event.position.x) - f32::from(self.hover_anchor.x)).abs();
+            let dy = (f32::from(event.position.y) - f32::from(self.hover_anchor.y)).abs();
+            if dx >= 2.0 || dy >= 2.0 {
+                self.hover_anchor = event.position;
+                cx.notify();
+            }
         }
     }
 
@@ -3787,6 +3813,16 @@ impl Focusable for WorkspaceView {
 }
 
 impl WorkspaceView {
+    pub(crate) fn toggle_calendar_only(&mut self, cx: &mut Context<'_, Self>) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.calendar_only = !self.calendar_only;
+        self.persist_ui_state(cx);
+        cx.notify();
+    }
+
     /// Returns a reference to the live user configuration.
     pub fn config(&self) -> &AppConfig {
         &self.config
@@ -4101,6 +4137,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
                 this.toggle_sidebar(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleCalendarOnly, _window, cx| {
+                this.toggle_calendar_only(cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 let handle = this.search_input.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
@@ -4124,11 +4163,16 @@ impl Render for WorkspaceView {
                 window.zoom_window();
             }))
             .when(self.settings_open, |el| {
-                el.child(render_settings_page(self, theme, cx))
+                el.child(render_settings_page(
+                    self,
+                    window.is_fullscreen(),
+                    theme,
+                    cx,
+                ))
             })
             .when(!self.settings_open, |el| {
                 el.when(self.sidebar_visible, |el| {
-                    el.child(render_sidebar(self, cx))
+                    el.child(render_sidebar(self, window.is_fullscreen(), cx))
                 })
                 .child(render_gantt(self, window, cx))
                 .when_some(self.confirm_dialog.as_ref(), |el, dialog| {

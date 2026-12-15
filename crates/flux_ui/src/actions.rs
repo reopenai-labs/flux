@@ -11,6 +11,7 @@ actions!(
         NewProjectAction,
         NewTaskAction,
         ToggleSidebar,
+        ToggleCalendarOnly,
         UndoAction,
         RedoAction,
         CutAction,
@@ -93,6 +94,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: "视图",
         label: "切换侧边栏",
         default_key: "cmd-ctrl-s",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "toggle_calendar_only",
+        category: "视图",
+        label: "仅日历视图",
+        default_key: "cmd-\\",
         editable: true,
     },
     ShortcutSpec {
@@ -179,6 +187,11 @@ pub fn register_keybindings(cx: &mut App, overrides: &BTreeMap<String, String>) 
         KeyBinding::new(key("new_project", "cmd-shift-n"), NewProjectAction, None),
         KeyBinding::new(key("new_task", "cmd-n"), NewTaskAction, None),
         KeyBinding::new(key("toggle_sidebar", "cmd-ctrl-s"), ToggleSidebar, None),
+        KeyBinding::new(
+            key("toggle_calendar_only", "cmd-\\"),
+            ToggleCalendarOnly,
+            None,
+        ),
         KeyBinding::new(key("undo", "cmd-z"), UndoAction, None),
         KeyBinding::new(key("redo", "cmd-shift-z"), RedoAction, None),
         KeyBinding::new("cmd-x", CutAction, None),

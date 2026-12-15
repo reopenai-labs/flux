@@ -7,7 +7,8 @@ use flux_core::{
 };
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString,
-    Stateful, Window, anchored, canvas, deferred, div, img, point, prelude::*, px, rgb, svg,
+    Stateful, Window, WindowControlArea, anchored, canvas, deferred, div, img, point, prelude::*,
+    px, rgb, svg,
 };
 
 use crate::Theme;
@@ -141,11 +142,13 @@ pub(crate) fn render_gantt(
     let (timeline_start, total_days) = view.compute_timeline_window();
     let day_width = view.day_width();
 
+    let is_fullscreen = window.is_fullscreen();
     let window_width: f32 = window.viewport_size().width.into();
+    let reserve_traffic_lights = !view.sidebar_visible && !is_fullscreen;
     let toolbar_width = if view.sidebar_visible {
         (window_width - view.sidebar_width).max(320.0)
     } else {
-        window_width.max(320.0)
+        (window_width - if reserve_traffic_lights { 64.0 } else { 0.0 }).max(320.0)
     };
 
     div()
@@ -160,6 +163,7 @@ pub(crate) fn render_gantt(
             project,
             project_color,
             toolbar_width,
+            reserve_traffic_lights,
             theme,
             cx,
         ))
@@ -301,11 +305,13 @@ fn render_status_banner(message: String, theme: Theme, cx: &mut Context<'_, Work
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_gantt_toolbar(
     view: &WorkspaceView,
     project: &Project,
     project_color: Hsla,
     toolbar_width: f32,
+    reserve_traffic_lights: bool,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
@@ -361,9 +367,19 @@ fn render_gantt_toolbar(
             .child(label)
     };
 
+    let left_pad = if reserve_traffic_lights {
+        80.0
+    } else if compact {
+        10.0
+    } else {
+        16.0
+    };
+    let right_pad = if compact { 10.0 } else { 16.0 };
+
     div()
         .h(px(52.0))
-        .px(px(if compact { 10.0 } else { 16.0 }))
+        .pl(px(left_pad))
+        .pr(px(right_pad))
         .flex()
         .items_center()
         .justify_between()
@@ -372,6 +388,16 @@ fn render_gantt_toolbar(
         .bg(theme.surface)
         .border_b_1()
         .border_color(theme.border)
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, event: &gpui::MouseDownEvent, window, cx| {
+                if event.click_count == 2 {
+                    cx.stop_propagation();
+                    window.titlebar_double_click();
+                }
+            }),
+        )
         .child(
             div()
                 .flex()
@@ -569,6 +595,43 @@ fn render_gantt_toolbar(
                         )
                         .child("今天"),
                 )
+                .child(
+                    div()
+                        .id("calendar-only-btn")
+                        .h(px(28.0))
+                        .px(px(if compact { 8.0 } else { 10.0 }))
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(if view.calendar_only {
+                            theme.accent
+                        } else {
+                            theme.border
+                        })
+                        .bg(if view.calendar_only {
+                            theme.surface_selected
+                        } else {
+                            theme.surface
+                        })
+                        .text_size(theme.font_px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if view.calendar_only {
+                            theme.accent_text
+                        } else {
+                            theme.text_secondary
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_calendar_only(cx);
+                            }),
+                        )
+                        .child("仅日历"),
+                )
                 .when(show_legend, |el| {
                     el.child(
                         div()
@@ -608,47 +671,51 @@ fn render_gantt_toolbar(
                             ),
                     )
                 })
-                .child(
-                    div()
-                        .id("view-options-btn")
-                        .h(px(28.0))
-                        .px(px(if compact { 8.0 } else { 10.0 }))
-                        .flex()
-                        .items_center()
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(if view.column_picker_open.is_some() {
-                            theme.accent
-                        } else {
-                            theme.border
-                        })
-                        .bg(if view.column_picker_open.is_some() {
-                            theme.surface_selected
-                        } else {
-                            theme.surface
-                        })
-                        .text_size(theme.font_px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if view.column_picker_open.is_some() {
-                            theme.accent_text
-                        } else {
-                            theme.text_secondary
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                let pos = point(
-                                    event.position.x - px(120.0),
-                                    event.position.y + px(16.0),
-                                );
-                                this.toggle_column_picker(pos, cx);
-                            }),
-                        )
-                        .child("视图 ▾"),
-                ),
+                .when(!view.calendar_only, |el| {
+                    el.child(
+                        div()
+                            .id("view-options-btn")
+                            .h(px(28.0))
+                            .px(px(if compact { 8.0 } else { 10.0 }))
+                            .flex()
+                            .items_center()
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(if view.column_picker_open.is_some() {
+                                theme.accent
+                            } else {
+                                theme.border
+                            })
+                            .bg(if view.column_picker_open.is_some() {
+                                theme.surface_selected
+                            } else {
+                                theme.surface
+                            })
+                            .text_size(theme.font_px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if view.column_picker_open.is_some() {
+                                theme.accent_text
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(theme.surface_hover).text_color(theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    let pos = point(
+                                        event.position.x - px(120.0),
+                                        event.position.y + px(16.0),
+                                    );
+                                    this.toggle_column_picker(pos, cx);
+                                }),
+                            )
+                            .child("视图 ▾"),
+                    )
+                }),
         )
 }
 
@@ -683,21 +750,25 @@ fn render_gantt_body(
     });
     let has_release_track = release_milestone.is_some();
     let header_h = header_height_with_track(has_release_track);
-    let timeline_scroll_left = f32::from(view.timeline_h_scroll.offset().x).min(0.0);
+    let max_timeline_scroll = f32::from(view.timeline_h_scroll.max_offset().x).max(0.0);
+    let timeline_scroll_left =
+        f32::from(view.timeline_h_scroll.offset().x).clamp(-max_timeline_scroll, 0.0);
 
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .overflow_hidden()
-        .child(render_task_table_columns(
-            view,
-            &visible_tasks,
-            blank_rows,
-            has_release_track,
-            theme,
-            cx,
-        ))
+        .when(!view.calendar_only, |el| {
+            el.child(render_task_table_columns(
+                view,
+                &visible_tasks,
+                blank_rows,
+                has_release_track,
+                theme,
+                cx,
+            ))
+        })
         .child(
             div()
                 .relative()
@@ -883,9 +954,10 @@ fn render_task_table_columns(
     let visible = view.col_visible;
     let total_cols_width = view.total_table_columns_width();
     let pane_width = view.table_pane_width.min(total_cols_width);
-    let has_overflow = total_cols_width > pane_width + 1.0;
+    let max_h_scroll = (total_cols_width - pane_width).max(0.0);
+    let has_overflow = max_h_scroll > 1.0;
     let header_h = header_height_with_track(has_release_track);
-    let header_scroll_left = f32::from(view.table_h_scroll.offset().x).min(0.0);
+    let header_scroll_left = f32::from(view.table_h_scroll.offset().x).clamp(-max_h_scroll, 0.0);
 
     div()
         .relative()

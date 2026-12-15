@@ -1,7 +1,7 @@
 use flux_core::{PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, SimpleDate};
 use gpui::{
     Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString, Stateful,
-    Window, div, img, prelude::*, px, relative, rgb, svg,
+    Window, WindowControlArea, div, img, prelude::*, px, relative, rgb, svg,
 };
 
 use crate::Theme;
@@ -10,7 +10,11 @@ use crate::workspace::{DraggedProject, ProjectFormMode, SIDEBAR_RESIZABLE, Works
 const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 
 /// Renders the left project list sidebar panel following macOS HIG conventions.
-pub(crate) fn render_sidebar(view: &WorkspaceView, cx: &mut Context<'_, WorkspaceView>) -> Div {
+pub(crate) fn render_sidebar(
+    view: &WorkspaceView,
+    is_fullscreen: bool,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
     let theme = *cx.global::<Theme>();
     let is_creating = matches!(
         view.project_form.as_ref().map(|f| &f.mode),
@@ -24,10 +28,14 @@ pub(crate) fn render_sidebar(view: &WorkspaceView, cx: &mut Context<'_, Workspac
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .bg(theme.sidebar)
+        .bg(if is_fullscreen {
+            theme.sidebar
+        } else {
+            theme.sidebar_vibrant
+        })
         .border_r_1()
         .border_color(theme.border)
-        .child(render_sidebar_header(theme, cx))
+        .child(render_sidebar_header(is_fullscreen, theme, cx))
         .child(
             div()
                 .id("project-list-scroll")
@@ -80,29 +88,47 @@ pub(crate) fn render_sidebar(view: &WorkspaceView, cx: &mut Context<'_, Workspac
         })
 }
 
-fn render_sidebar_header(theme: Theme, cx: &mut Context<'_, WorkspaceView>) -> Div {
+fn render_sidebar_header(
+    is_fullscreen: bool,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
     div()
         .h(px(52.0))
-        .px_3()
+        .pl(px(if is_fullscreen { 12.0 } else { 80.0 }))
+        .pr_3()
         .flex()
         .items_center()
-        .justify_between()
+        .when(is_fullscreen, gpui::Styled::justify_between)
+        .when(!is_fullscreen, gpui::Styled::justify_end)
         .border_b_1()
         .border_color(theme.border)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(img("app-icon.png").size(px(22.0)).rounded_md())
-                .child(
-                    div()
-                        .text_size(theme.font_px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child("Flux"),
-                ),
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, event: &gpui::MouseDownEvent, window, cx| {
+                if event.click_count == 2 {
+                    cx.stop_propagation();
+                    window.titlebar_double_click();
+                }
+            }),
         )
+        .when(is_fullscreen, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(img("app-icon.png").size(px(20.0)).rounded_md())
+                    .child(
+                        div()
+                            .text_size(theme.font_px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child("Flux"),
+                    ),
+            )
+        })
         .child(
             div()
                 .flex()
