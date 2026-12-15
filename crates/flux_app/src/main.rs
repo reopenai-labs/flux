@@ -7,12 +7,12 @@ use flux_core::AppPaths;
 use flux_storage::Database;
 use flux_ui::{
     CopyAction, CutAction, FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction,
-    NewTaskAction, PasteAction, Quit, RedoAction, SelectAllAction, Theme, TimelineDayAction,
-    TimelineMonthAction, TimelineWeekAction, ToggleSidebar, UndoAction, WorkspaceView, ZoomWindow,
-    register_keybindings,
+    NewTaskAction, OpenSettings, PasteAction, Quit, RedoAction, SelectAllAction, Theme,
+    TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleSidebar, UndoAction,
+    WorkspaceView, ZoomWindow, register_keybindings,
 };
 use gpui::{
-    App, AppContext, Bounds, Menu, MenuItem, OsAction, TaskExt, TitlebarOptions, WindowBounds,
+    App, AppContext, Bounds, Focusable, Menu, MenuItem, OsAction, TitlebarOptions, WindowBounds,
     WindowOptions, px, size,
 };
 use tracing::{error, info};
@@ -42,7 +42,7 @@ fn main() -> Result<()> {
     gpui_platform::application()
         .with_assets(FluxAssets)
         .run(move |cx: &mut App| {
-            register_keybindings(cx);
+            register_keybindings(cx, &config.keybindings);
 
             let db_quit = db_for_quit.clone();
             cx.on_action(move |_: &Quit, cx| {
@@ -55,7 +55,11 @@ fn main() -> Result<()> {
             cx.set_menus(vec![
                 Menu {
                     name: "Flux".into(),
-                    items: vec![MenuItem::action("退出 Flux", Quit)],
+                    items: vec![
+                        MenuItem::action("设置…", OpenSettings),
+                        MenuItem::separator(),
+                        MenuItem::action("退出 Flux", Quit),
+                    ],
                     disabled: false,
                 },
                 Menu {
@@ -107,7 +111,7 @@ fn main() -> Result<()> {
             let saved_height = state.window.height.clamp(560.0, 3000.0);
             let bounds = Bounds::centered(None, size(px(saved_width), px(saved_height)), cx);
 
-            cx.open_window(
+            let open_task = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -117,13 +121,24 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let theme_mode = config.theme;
-                    let theme = Theme::resolve(theme_mode, window.appearance());
+                    let theme = Theme::resolve_with_font(
+                        config.theme,
+                        config.font_size,
+                        window.appearance(),
+                    );
                     cx.set_global(theme);
-                    let view = cx.new(|cx| WorkspaceView::new(db, paths, state, cx));
+                    let view = cx.new(|cx| WorkspaceView::new(db, paths, config, state, cx));
+                    let focus_handle = view.read(cx).focus_handle(cx);
+                    window.focus(&focus_handle, cx);
+                    let view_for_appearance = view.clone();
                     let appearance_subscription =
                         window.observe_window_appearance(move |window, cx| {
-                            let next_theme = Theme::resolve(theme_mode, window.appearance());
+                            let (mode, font_size) = {
+                                let cfg = view_for_appearance.read(cx).config();
+                                (cfg.theme, cfg.font_size)
+                            };
+                            let next_theme =
+                                Theme::resolve_with_font(mode, font_size, window.appearance());
                             cx.set_global(next_theme);
                             cx.refresh_windows();
                         });
@@ -132,8 +147,22 @@ fn main() -> Result<()> {
                     });
                     view
                 },
-            )
-            .detach_and_log_err(cx);
+            );
+            cx.spawn(async move |cx| match open_task.await {
+                Ok(window_handle) => {
+                    cx.update(|cx| {
+                        cx.on_action(move |_: &OpenSettings, cx| {
+                            let _ = window_handle.update(cx, |view, window, cx| {
+                                view.open_settings(window, cx);
+                            });
+                        });
+                    });
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to open main Flux window");
+                }
+            })
+            .detach();
 
             cx.activate(true);
         });

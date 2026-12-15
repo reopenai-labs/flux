@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use flux_config::{AppState, WindowGeometry};
+use flux_config::{AppConfig, AppState, FontSizePreset, ThemeMode, WindowGeometry};
 use flux_core::{
     AppPaths, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
     ProjectTaskSummary, SimpleDate, StageAction, StageId, StageKey, TaskId, TaskPriority,
@@ -20,10 +20,12 @@ use tracing::error;
 
 use crate::Theme;
 use crate::actions::{
-    FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction, NewTaskAction, TimelineDayAction,
-    TimelineMonthAction, TimelineWeekAction, ToggleSidebar, ZoomWindow,
+    FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction, NewTaskAction, OpenSettings,
+    SHORTCUT_SPECS, TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleSidebar,
+    ZoomWindow, effective_key_for, keystroke_to_spec, register_keybindings,
 };
 use crate::gantt::{render_confirm_dialog, render_gantt};
+use crate::settings::{SettingsTab, render_settings_page};
 use crate::sidebar::render_sidebar;
 use crate::text_input::{TextInput, TextInputEvent};
 
@@ -226,13 +228,8 @@ pub(crate) struct TaskContextMenu {
     pub task_id: TaskId,
     pub date: SimpleDate,
     pub position: Point<Pixels>,
-}
-
-/// Selected timeline day cell within the selected task row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SelectedDateCell {
-    pub task_id: TaskId,
-    pub date: SimpleDate,
+    pub clicked_stage_id: Option<StageId>,
+    pub clicked_wait_stage_id: Option<StageId>,
 }
 
 /// Right-click menu anchored at a timeline day cell for setting expected delivery dates.
@@ -355,7 +352,9 @@ pub struct WorkspaceView {
     pub(crate) panning_timeline: Option<(f32, f32)>,
     pub(crate) dragging_timeline_scrollbar: Option<(f32, f32)>,
     pub(crate) hovered_timeline_task: Option<TaskId>,
+    pub(crate) bar_hovered_task: Option<TaskId>,
     pub(crate) hovered_wait_stage: Option<(TaskId, StageId)>,
+    pub(crate) hovered_expected_stage: Option<(TaskId, StageId)>,
     pub(crate) last_mouse_pos: Point<Pixels>,
     pub(crate) col_widths: [f32; 8],
     pub(crate) col_visible: [bool; 8],
@@ -370,7 +369,6 @@ pub struct WorkspaceView {
     pub(crate) stage_wait_editor: Option<StageWaitEditState>,
     pub(crate) active_date_picker: Option<ActiveDatePicker>,
     pub(crate) context_menu: Option<TaskContextMenu>,
-    pub(crate) selected_date_cell: Option<SelectedDateCell>,
     pub(crate) date_cell_menu: Option<DateCellMenu>,
     pub(crate) expected_marker_drag: Option<ExpectedMarkerDrag>,
     pub(crate) timeline_origin_x: Rc<Cell<f32>>,
@@ -385,6 +383,11 @@ pub struct WorkspaceView {
     pub(crate) filter_risky_only: bool,
     pub(crate) filter_menu_open: Option<Point<Pixels>>,
     pub(crate) confirm_dialog: Option<ConfirmDialog>,
+    pub(crate) config: AppConfig,
+    pub(crate) settings_open: bool,
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) recording_shortcut_id: Option<&'static str>,
+    pub(crate) settings_error: Option<String>,
     pub(crate) bar_drag: Option<BarDragState>,
     pub(crate) hover_anchor: Point<Pixels>,
     pub(crate) hover_pending_task: Option<TaskId>,
@@ -398,7 +401,13 @@ pub struct WorkspaceView {
 
 impl WorkspaceView {
     /// Creates the workspace view and triggers asynchronous initial loading from SQLite.
-    pub fn new(db: Database, paths: AppPaths, state: AppState, cx: &mut Context<'_, Self>) -> Self {
+    pub fn new(
+        db: Database,
+        paths: AppPaths,
+        config: AppConfig,
+        state: AppState,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let sidebar_visible = state.sidebar_visible.unwrap_or(true);
         let sidebar_width = state
             .sidebar_width
@@ -463,7 +472,9 @@ impl WorkspaceView {
             panning_timeline: None,
             dragging_timeline_scrollbar: None,
             hovered_timeline_task: None,
+            bar_hovered_task: None,
             hovered_wait_stage: None,
+            hovered_expected_stage: None,
             last_mouse_pos: Point::default(),
             col_widths,
             col_visible,
@@ -478,7 +489,6 @@ impl WorkspaceView {
             stage_wait_editor: None,
             active_date_picker: None,
             context_menu: None,
-            selected_date_cell: None,
             date_cell_menu: None,
             expected_marker_drag: None,
             timeline_origin_x: Rc::new(Cell::new(0.0)),
@@ -493,6 +503,11 @@ impl WorkspaceView {
             filter_risky_only: false,
             filter_menu_open: None,
             confirm_dialog: None,
+            config,
+            settings_open: false,
+            settings_tab: SettingsTab::Appearance,
+            recording_shortcut_id: None,
+            settings_error: None,
             bar_drag: None,
             hover_anchor: Point::default(),
             hover_pending_task: None,
@@ -648,10 +663,11 @@ impl WorkspaceView {
         self.selected_project_id = Some(project_id);
         self.selected_task_id = None;
         self.hovered_timeline_task = None;
+        self.bar_hovered_task = None;
         self.hovered_wait_stage = None;
+        self.hovered_expected_stage = None;
         self.stage_editor = None;
         self.stage_wait_editor = None;
-        self.selected_date_cell = None;
         self.date_cell_menu = None;
         self.expected_marker_drag = None;
         self.duplicate_prompt = None;
@@ -672,6 +688,7 @@ impl WorkspaceView {
         self.stage_adjust_prompt = None;
         self.active_date_picker = None;
         self.context_menu = None;
+        self.filter_menu_open = None;
         self.column_picker_open = None;
         self.date_cell_menu = None;
         self.filter_menu_open = None;
@@ -690,6 +707,7 @@ impl WorkspaceView {
         self.stage_adjust_prompt = None;
         self.active_date_picker = None;
         self.context_menu = None;
+        self.filter_menu_open = None;
         if self.column_picker_open.is_some() {
             self.column_picker_open = None;
         } else {
@@ -1225,7 +1243,6 @@ impl WorkspaceView {
 
     pub(crate) fn close_inspector(&mut self, cx: &mut Context<'_, Self>) {
         self.selected_task_id = None;
-        self.selected_date_cell = None;
         self.date_cell_menu = None;
         cx.notify();
     }
@@ -1233,22 +1250,6 @@ impl WorkspaceView {
     pub(crate) fn select_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
         if self.selected_task_id != Some(task_id) {
             self.selected_task_id = Some(task_id);
-            self.selected_date_cell = None;
-            self.date_cell_menu = None;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn select_date_cell(
-        &mut self,
-        task_id: TaskId,
-        date: SimpleDate,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.selected_task_id = Some(task_id);
-        let selection = SelectedDateCell { task_id, date };
-        if self.selected_date_cell != Some(selection) {
-            self.selected_date_cell = Some(selection);
             self.date_cell_menu = None;
             cx.notify();
         }
@@ -1266,7 +1267,6 @@ impl WorkspaceView {
         }
         self.clear_all_popovers();
         self.selected_task_id = Some(task_id);
-        self.selected_date_cell = Some(SelectedDateCell { task_id, date });
         self.date_cell_menu = Some(DateCellMenu {
             task_id,
             date,
@@ -1289,9 +1289,8 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.date_cell_menu = None;
-        if let Some(date) = planned_end {
+        if planned_end.is_some() {
             self.selected_task_id = Some(task_id);
-            self.selected_date_cell = Some(SelectedDateCell { task_id, date });
         }
         self.update_stage_plan_async(task_id, stage_id, planned_end, cx);
     }
@@ -1306,7 +1305,6 @@ impl WorkspaceView {
     ) {
         self.clear_all_popovers();
         self.selected_task_id = Some(task_id);
-        self.selected_date_cell = Some(SelectedDateCell { task_id, date });
         self.expected_marker_drag = Some(ExpectedMarkerDrag {
             task_id,
             stage_id,
@@ -2055,20 +2053,53 @@ impl WorkspaceView {
         position: Point<Pixels>,
         cx: &mut Context<'_, Self>,
     ) {
+        self.open_context_menu_inner(task_id, date, position, None, None, cx);
+    }
+
+    pub(crate) fn open_stage_context_menu(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        is_wait_block: bool,
+        date: SimpleDate,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (clicked_stage_id, clicked_wait_stage_id) = if is_wait_block {
+            (None, Some(stage_id))
+        } else {
+            (Some(stage_id), None)
+        };
+        self.open_context_menu_inner(
+            task_id,
+            date,
+            position,
+            clicked_stage_id,
+            clicked_wait_stage_id,
+            cx,
+        );
+    }
+
+    fn open_context_menu_inner(
+        &mut self,
+        task_id: TaskId,
+        date: SimpleDate,
+        position: Point<Pixels>,
+        clicked_stage_id: Option<StageId>,
+        clicked_wait_stage_id: Option<StageId>,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
-        self.active_dropdown = None;
-        self.wait_reason_prompt = None;
-        self.stage_adjust_prompt = None;
-        self.active_date_picker = None;
+        self.clear_all_popovers();
         self.selected_task_id = Some(task_id);
-        self.selected_date_cell = None;
-        self.date_cell_menu = None;
         self.context_menu = Some(TaskContextMenu {
             task_id,
             date,
             position,
+            clicked_stage_id,
+            clicked_wait_stage_id,
         });
         cx.notify();
     }
@@ -2081,6 +2112,7 @@ impl WorkspaceView {
             || self.active_date_picker.is_some()
             || self.context_menu.is_some()
             || self.column_picker_open.is_some()
+            || self.filter_menu_open.is_some()
             || self.date_cell_menu.is_some()
         {
             self.clear_all_popovers();
@@ -2096,9 +2128,6 @@ impl WorkspaceView {
         }
         if self.stage_wait_editor.is_some() {
             self.submit_stage_wait_editor(cx);
-            changed = true;
-        }
-        if self.selected_date_cell.take().is_some() {
             changed = true;
         }
         if self.selected_task_id.take().is_some() {
@@ -3337,6 +3366,7 @@ impl WorkspaceView {
 
         self.tasks = new_tasks;
         self.hovered_wait_stage = None;
+        self.hovered_expected_stage = None;
         if let Some(project_id) = self.selected_project_id {
             self.project_summaries
                 .insert(project_id, summarize_tasks(&self.tasks));
@@ -3355,15 +3385,44 @@ impl WorkspaceView {
         task_id: TaskId,
         stage_id: StageId,
         hovered: bool,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if hovered {
             if self.hovered_wait_stage != Some((task_id, stage_id)) {
                 self.hovered_wait_stage = Some((task_id, stage_id));
+                self.hover_anchor = window.mouse_position();
                 cx.notify();
             }
         } else if self.hovered_wait_stage == Some((task_id, stage_id)) {
             self.hovered_wait_stage = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_hovered_expected_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            self.hovered_expected_stage = Some((task_id, stage_id));
+            self.hover_pending_task = None;
+            self.hover_task_timer = None;
+            self.hovered_timeline_task = Some(task_id);
+            self.hover_anchor = window.mouse_position();
+            cx.notify();
+        } else if self.hovered_expected_stage == Some((task_id, stage_id)) {
+            self.hovered_expected_stage = None;
+            if self.bar_hovered_task == Some(task_id) {
+                self.hovered_timeline_task = Some(task_id);
+                self.hover_anchor = window.mouse_position();
+            } else if self.hovered_timeline_task == Some(task_id) {
+                self.hovered_timeline_task = None;
+            }
             cx.notify();
         }
     }
@@ -3376,6 +3435,7 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if hovered {
+            self.bar_hovered_task = Some(task_id);
             if self.hovered_timeline_task == Some(task_id)
                 || self.hover_pending_task == Some(task_id)
             {
@@ -3398,13 +3458,20 @@ impl WorkspaceView {
             }));
             cx.notify();
         } else {
+            if self.bar_hovered_task == Some(task_id) {
+                self.bar_hovered_task = None;
+            }
             let mut changed = false;
             if self.hover_pending_task == Some(task_id) {
                 self.hover_pending_task = None;
                 self.hover_task_timer = None;
                 changed = true;
             }
-            if self.hovered_timeline_task == Some(task_id) {
+            if self.hovered_timeline_task == Some(task_id)
+                && self
+                    .hovered_expected_stage
+                    .is_none_or(|(expected_task, _)| expected_task != task_id)
+            {
                 self.hovered_timeline_task = None;
                 changed = true;
             }
@@ -3567,11 +3634,6 @@ impl WorkspaceView {
             if next_date != drag.current_date {
                 drag.current_date = next_date;
                 self.expected_marker_drag = Some(drag);
-                if let Some(selection) = &mut self.selected_date_cell
-                    && selection.task_id == drag.task_id
-                {
-                    selection.date = next_date;
-                }
                 cx.notify();
             }
             return;
@@ -3679,10 +3741,6 @@ impl WorkspaceView {
         if let Some(drag) = self.expected_marker_drag.take() {
             if drag.current_date != drag.original_date {
                 self.selected_task_id = Some(drag.task_id);
-                self.selected_date_cell = Some(SelectedDateCell {
-                    task_id: drag.task_id,
-                    date: drag.current_date,
-                });
                 self.update_stage_plan_async(
                     drag.task_id,
                     drag.stage_id,
@@ -3729,12 +3787,184 @@ impl Focusable for WorkspaceView {
 }
 
 impl WorkspaceView {
+    /// Returns a reference to the live user configuration.
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// Opens the macOS Settings modal (`⌘,`).
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.clear_all_popovers();
+        self.settings_open = true;
+        self.settings_error = None;
+        self.recording_shortcut_id = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_settings(&mut self, cx: &mut Context<'_, Self>) {
+        if self.recording_shortcut_id.take().is_some() {
+            register_keybindings(cx, &self.config.keybindings);
+        }
+        self.settings_open = false;
+        self.settings_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<'_, Self>) {
+        if self.recording_shortcut_id.take().is_some() {
+            register_keybindings(cx, &self.config.keybindings);
+        }
+        self.settings_tab = tab;
+        self.settings_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_theme_mode(
+        &mut self,
+        mode: ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.config.theme == mode {
+            return;
+        }
+        self.config.theme = mode;
+        let next_theme = Theme::resolve_with_font(
+            self.config.theme,
+            self.config.font_size,
+            window.appearance(),
+        );
+        cx.set_global(next_theme);
+        self.persist_config(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn set_font_size_preset(
+        &mut self,
+        preset: FontSizePreset,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.config.font_size == preset {
+            return;
+        }
+        self.config.font_size = preset;
+        let next_theme = Theme::resolve_with_font(
+            self.config.theme,
+            self.config.font_size,
+            window.appearance(),
+        );
+        cx.set_global(next_theme);
+        self.persist_config(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn begin_shortcut_recording(
+        &mut self,
+        spec_id: &'static str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.recording_shortcut_id == Some(spec_id) {
+            self.cancel_shortcut_recording(cx);
+            return;
+        }
+        self.recording_shortcut_id = Some(spec_id);
+        self.settings_error = None;
+        cx.clear_key_bindings();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_shortcut_recording(&mut self, cx: &mut Context<'_, Self>) {
+        if self.recording_shortcut_id.take().is_some() {
+            register_keybindings(cx, &self.config.keybindings);
+            self.settings_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_shortcut(&mut self, spec_id: &'static str, cx: &mut Context<'_, Self>) {
+        self.recording_shortcut_id = None;
+        self.settings_error = None;
+        self.config.keybindings.remove(spec_id);
+        register_keybindings(cx, &self.config.keybindings);
+        self.persist_config(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_all_shortcuts(&mut self, cx: &mut Context<'_, Self>) {
+        self.recording_shortcut_id = None;
+        self.settings_error = None;
+        self.config.keybindings.clear();
+        register_keybindings(cx, &self.config.keybindings);
+        self.persist_config(cx);
+        cx.notify();
+    }
+
+    fn persist_config(&self, cx: &mut Context<'_, Self>) {
+        let config_path = self.paths.config_file();
+        let snapshot = self.config.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = snapshot.save(&config_path) {
+                    error!(error = %err, "failed to persist config.toml");
+                }
+            })
+            .detach();
+    }
+
     fn on_root_key_down(
         &mut self,
         event: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Some(spec_id) = self.recording_shortcut_id {
+            if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
+                self.cancel_shortcut_recording(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(recorded) = keystroke_to_spec(&event.keystroke) {
+                let conflict = SHORTCUT_SPECS.iter().find(|other| {
+                    other.id != spec_id
+                        && effective_key_for(other, &self.config.keybindings) == recorded
+                });
+                if let Some(conflict_spec) = conflict {
+                    self.settings_error = Some(format!(
+                        "该快捷键已被「{}」占用，请换一个组合键。",
+                        conflict_spec.label
+                    ));
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                let is_default = SHORTCUT_SPECS
+                    .iter()
+                    .find(|s| s.id == spec_id)
+                    .is_some_and(|s| s.default_key == recorded);
+                if is_default {
+                    self.config.keybindings.remove(spec_id);
+                } else {
+                    self.config
+                        .keybindings
+                        .insert(spec_id.to_string(), recorded);
+                }
+                self.recording_shortcut_id = None;
+                self.settings_error = None;
+                register_keybindings(cx, &self.config.keybindings);
+                self.persist_config(cx);
+                cx.notify();
+            } else {
+                self.settings_error =
+                    Some("请使用包含 ⌘ / ⌃ / ⌥ 的组合键（或功能键 F1–F12）。".into());
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.modifiers.modified() {
             return;
         }
@@ -3744,6 +3974,11 @@ impl WorkspaceView {
             return;
         }
         if event.keystroke.key != "escape" {
+            return;
+        }
+        if self.settings_open {
+            self.close_settings(cx);
+            cx.stop_propagation();
             return;
         }
         if self.confirm_dialog.take().is_some() {
@@ -3762,6 +3997,7 @@ impl WorkspaceView {
             || self.active_date_picker.is_some()
             || self.context_menu.is_some()
             || self.column_picker_open.is_some()
+            || self.filter_menu_open.is_some()
             || self.date_cell_menu.is_some()
             || self.filter_menu_open.is_some()
         {
@@ -3851,6 +4087,9 @@ impl Render for WorkspaceView {
                     this.dismiss_overlays(cx);
                 }),
             )
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewProjectAction, window, cx| {
                 this.sidebar_visible = true;
                 this.persist_ui_state(cx);
@@ -3884,12 +4123,17 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_this, _: &ZoomWindow, window, _cx| {
                 window.zoom_window();
             }))
-            .when(self.sidebar_visible, |el| {
-                el.child(render_sidebar(self, cx))
+            .when(self.settings_open, |el| {
+                el.child(render_settings_page(self, theme, cx))
             })
-            .child(render_gantt(self, window, cx))
-            .when_some(self.confirm_dialog.as_ref(), |el, dialog| {
-                el.child(render_confirm_dialog(dialog, theme, cx))
+            .when(!self.settings_open, |el| {
+                el.when(self.sidebar_visible, |el| {
+                    el.child(render_sidebar(self, cx))
+                })
+                .child(render_gantt(self, window, cx))
+                .when_some(self.confirm_dialog.as_ref(), |el, dialog| {
+                    el.child(render_confirm_dialog(dialog, theme, cx))
+                })
             })
     }
 }

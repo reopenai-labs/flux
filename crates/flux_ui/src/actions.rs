@@ -1,9 +1,13 @@
-use gpui::{App, KeyBinding, actions};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+
+use gpui::{App, KeyBinding, Keystroke, actions};
 
 actions!(
     flux,
     [
         Quit,
+        OpenSettings,
         NewProjectAction,
         NewTaskAction,
         ToggleSidebar,
@@ -23,20 +27,270 @@ actions!(
     ]
 );
 
-/// Registers macOS-idiomatic global keybindings for Flux.
-pub fn register_keybindings(cx: &mut App) {
+/// Metadata for a user-visible keyboard shortcut shown in Settings.
+#[derive(Debug, Clone, Copy)]
+pub struct ShortcutSpec {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub label: &'static str,
+    pub default_key: &'static str,
+    pub editable: bool,
+}
+
+/// Canonical ordered list of Flux keyboard shortcuts.
+pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
+    ShortcutSpec {
+        id: "open_settings",
+        category: "通用",
+        label: "打开设置",
+        default_key: "cmd-,",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "quit",
+        category: "通用",
+        label: "退出 Flux",
+        default_key: "cmd-q",
+        editable: false,
+    },
+    ShortcutSpec {
+        id: "new_task",
+        category: "文件",
+        label: "新建任务",
+        default_key: "cmd-n",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "new_project",
+        category: "文件",
+        label: "新建项目",
+        default_key: "cmd-shift-n",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "focus_search",
+        category: "编辑",
+        label: "查找任务",
+        default_key: "cmd-f",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "undo",
+        category: "编辑",
+        label: "撤销",
+        default_key: "cmd-z",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "redo",
+        category: "编辑",
+        label: "重做",
+        default_key: "cmd-shift-z",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "toggle_sidebar",
+        category: "视图",
+        label: "切换侧边栏",
+        default_key: "cmd-ctrl-s",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "jump_to_today",
+        category: "视图",
+        label: "跳到今天",
+        default_key: "cmd-t",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "timeline_day",
+        category: "视图",
+        label: "日视图",
+        default_key: "cmd-1",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "timeline_week",
+        category: "视图",
+        label: "周视图",
+        default_key: "cmd-2",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "timeline_month",
+        category: "视图",
+        label: "月视图",
+        default_key: "cmd-3",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "minimize_window",
+        category: "窗口",
+        label: "最小化窗口",
+        default_key: "cmd-m",
+        editable: false,
+    },
+];
+
+/// Resolves the effective keystroke string for a shortcut ID.
+pub fn effective_key_for<'a>(
+    spec: &'a ShortcutSpec,
+    overrides: &'a BTreeMap<String, String>,
+) -> &'a str {
+    if spec.editable
+        && let Some(custom) = overrides.get(spec.id)
+        && !custom.trim().is_empty()
+    {
+        return custom.as_str();
+    }
+    spec.default_key
+}
+
+/// Interns a user-configured keystroke string once per unique value so it can be
+/// passed to `gpui::KeyBinding::new` without leaking on repeated rebinds.
+fn intern_keystroke(spec: &str) -> &'static str {
+    static INTERNER: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let set = INTERNER.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        if let Some(&existing) = guard.get(spec) {
+            return existing;
+        }
+        let leaked: &'static str = Box::leak(spec.to_string().into_boxed_str());
+        guard.insert(leaked);
+        return leaked;
+    }
+    Box::leak(spec.to_string().into_boxed_str())
+}
+
+/// Registers macOS-idiomatic global keybindings for Flux, applying user overrides.
+pub fn register_keybindings(cx: &mut App, overrides: &BTreeMap<String, String>) {
+    cx.clear_key_bindings();
+    let key = |id: &str, default: &'static str| -> &'static str {
+        overrides
+            .get(id)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map_or(default, intern_keystroke)
+    };
+
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-shift-n", NewProjectAction, None),
-        KeyBinding::new("cmd-n", NewTaskAction, None),
-        KeyBinding::new("cmd-ctrl-s", ToggleSidebar, None),
-        KeyBinding::new("cmd-z", UndoAction, None),
-        KeyBinding::new("cmd-shift-z", RedoAction, None),
+        KeyBinding::new(key("open_settings", "cmd-,"), OpenSettings, None),
+        KeyBinding::new(key("new_project", "cmd-shift-n"), NewProjectAction, None),
+        KeyBinding::new(key("new_task", "cmd-n"), NewTaskAction, None),
+        KeyBinding::new(key("toggle_sidebar", "cmd-ctrl-s"), ToggleSidebar, None),
+        KeyBinding::new(key("undo", "cmd-z"), UndoAction, None),
+        KeyBinding::new(key("redo", "cmd-shift-z"), RedoAction, None),
         KeyBinding::new("cmd-x", CutAction, None),
         KeyBinding::new("cmd-c", CopyAction, None),
         KeyBinding::new("cmd-v", PasteAction, None),
         KeyBinding::new("cmd-a", SelectAllAction, None),
-        KeyBinding::new("cmd-f", FocusSearch, None),
+        KeyBinding::new(key("focus_search", "cmd-f"), FocusSearch, None),
+        KeyBinding::new(key("jump_to_today", "cmd-t"), JumpToToday, None),
+        KeyBinding::new(key("timeline_day", "cmd-1"), TimelineDayAction, None),
+        KeyBinding::new(key("timeline_week", "cmd-2"), TimelineWeekAction, None),
+        KeyBinding::new(key("timeline_month", "cmd-3"), TimelineMonthAction, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
     ]);
+}
+
+/// Converts a GPUI `Keystroke` captured during shortcut recording into a canonical spec string.
+///
+/// Requires at least one command/control/option modifier (or a function key) so
+/// plain typing keys cannot accidentally hijack text entry.
+pub fn keystroke_to_spec(ks: &Keystroke) -> Option<String> {
+    let raw_key = ks.key.to_ascii_lowercase();
+    if raw_key.is_empty()
+        || matches!(
+            raw_key.as_str(),
+            "shift" | "control" | "alt" | "platform" | "cmd" | "super" | "meta" | "capslock"
+        )
+    {
+        return None;
+    }
+    let is_fn_key = raw_key.starts_with('f')
+        && raw_key.len() >= 2
+        && raw_key[1..].chars().all(|c| c.is_ascii_digit());
+    let has_primary_mod = ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt;
+    if !has_primary_mod && !is_fn_key {
+        return None;
+    }
+
+    let mut parts: Vec<&str> = Vec::new();
+    if ks.modifiers.control {
+        parts.push("ctrl");
+    }
+    if ks.modifiers.alt {
+        parts.push("alt");
+    }
+    if ks.modifiers.shift {
+        parts.push("shift");
+    }
+    if ks.modifiers.platform {
+        parts.push("cmd");
+    }
+    parts.push(&raw_key);
+    Some(parts.join("-"))
+}
+
+/// Formats a GPUI keystroke spec (e.g. `"cmd-shift-n"`) into native macOS symbols (`"⇧⌘N"`).
+pub fn format_keystroke_macos(spec: &str) -> String {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut cmd = false;
+    let mut main_key = String::new();
+
+    for token in spec.split('-') {
+        match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" => shift = true,
+            "cmd" | "platform" | "super" => cmd = true,
+            "" => {}
+            other => {
+                main_key = match other {
+                    "space" => "Space".to_string(),
+                    "enter" | "return" => "↩".to_string(),
+                    "escape" => "⎋".to_string(),
+                    "backspace" => "⌫".to_string(),
+                    "delete" => "⌦".to_string(),
+                    "tab" => "⇥".to_string(),
+                    "up" => "↑".to_string(),
+                    "down" => "↓".to_string(),
+                    "left" => "←".to_string(),
+                    "right" => "→".to_string(),
+                    _ => other.to_ascii_uppercase(),
+                };
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if ctrl {
+        out.push('⌃');
+    }
+    if alt {
+        out.push('⌥');
+    }
+    if shift {
+        out.push('⇧');
+    }
+    if cmd {
+        out.push('⌘');
+    }
+    out.push_str(&main_key);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_keystroke_macos;
+
+    #[test]
+    fn formats_macos_keystroke_symbols() {
+        assert_eq!(format_keystroke_macos("cmd-,"), "⌘,");
+        assert_eq!(format_keystroke_macos("cmd-shift-n"), "⇧⌘N");
+        assert_eq!(format_keystroke_macos("cmd-ctrl-s"), "⌃⌘S");
+    }
 }

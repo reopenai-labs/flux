@@ -3,6 +3,7 @@
 
 pub mod actions;
 mod gantt;
+mod settings;
 mod sidebar;
 mod text_input;
 pub mod theme;
@@ -10,7 +11,7 @@ pub mod workspace;
 
 pub use actions::{
     CopyAction, CutAction, FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction,
-    NewTaskAction, PasteAction, Quit, RedoAction, SelectAllAction, TimelineDayAction,
+    NewTaskAction, OpenSettings, PasteAction, Quit, RedoAction, SelectAllAction, TimelineDayAction,
     TimelineMonthAction, TimelineWeekAction, ToggleSidebar, UndoAction, ZoomWindow,
     register_keybindings,
 };

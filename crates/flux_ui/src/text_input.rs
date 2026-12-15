@@ -1804,7 +1804,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         cx.update(|cx| {
             cx.set_global(Theme::light());
-            crate::actions::register_keybindings(cx);
+            crate::actions::register_keybindings(cx, &std::collections::BTreeMap::new());
         });
         let initial = value.to_string();
         let (view, cx) = cx.add_window_view(|window, cx| {

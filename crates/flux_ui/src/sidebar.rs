@@ -46,7 +46,7 @@ pub(crate) fn render_sidebar(view: &WorkspaceView, cx: &mut Context<'_, Workspac
                         div()
                             .px_3()
                             .py_6()
-                            .text_size(px(13.0))
+                            .text_size(theme.font_px(13.0))
                             .text_color(theme.text_muted)
                             .child("暂无项目，点击上方「+ 新建」创建。"),
                     )
@@ -97,7 +97,7 @@ fn render_sidebar_header(theme: Theme, cx: &mut Context<'_, WorkspaceView>) -> D
                 .child(img("app-icon.png").size(px(22.0)).rounded_md())
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child("Flux"),
@@ -119,7 +119,7 @@ fn render_sidebar_header(theme: Theme, cx: &mut Context<'_, WorkspaceView>) -> D
                         .border_color(theme.border)
                         .flex()
                         .items_center()
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
                         .cursor_pointer()
@@ -169,13 +169,13 @@ struct DragProjectPreview {
 
 impl Render for DragProjectPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let _ = cx;
+        let theme = *cx.global::<Theme>();
         let accent: Hsla = rgb(self.color_hex).into();
         div()
             .px_3()
             .py_1p5()
             .rounded(px(7.0))
-            .bg(rgb(0x00FF_FFFF))
+            .bg(theme.surface_elevated)
             .border_1()
             .border_color(accent)
             .shadow_md()
@@ -185,9 +185,9 @@ impl Render for DragProjectPreview {
             .child(div().size(px(9.0)).rounded_full().bg(accent))
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(theme.font_px(13.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x001D_1D1F))
+                    .text_color(theme.text_primary)
                     .child(self.name.clone()),
             )
     }
@@ -234,10 +234,10 @@ fn render_project_row(
         .flex_shrink_0()
         .px_2p5()
         .py_2()
-        .rounded(px(9.0))
+        .rounded(px(7.0))
         .border_1()
         .border_color(if is_selected {
-            theme.accent.opacity(0.35)
+            theme.accent.opacity(0.28)
         } else {
             gpui::transparent_black()
         })
@@ -248,7 +248,7 @@ fn render_project_row(
         .bg(if is_selected {
             theme.surface_selected
         } else {
-            theme.surface.opacity(0.55)
+            gpui::transparent_black()
         })
         .hover(move |style| {
             if is_selected {
@@ -301,7 +301,7 @@ fn render_project_row(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(13.0))
+                                .text_size(theme.font_px(13.0))
                                 .font_weight(if is_selected {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -317,44 +317,44 @@ fn render_project_row(
                 )),
         )
         .when(version_badge.is_some() || release_badge.is_some(), |el| {
+            let has_both = version_badge.is_some() && release_badge.is_some();
             el.child(
                 div()
                     .pl(px(18.0))
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .min_w(px(0.0))
-                    .text_size(px(12.0))
+                    .when(has_both, gpui::Styled::justify_between)
+                    .gap_2()
+                    .min_w_0()
+                    .text_size(theme.font_px(11.5))
                     .when_some(version_badge, |row, version| {
                         row.child(
                             div()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .truncate()
                                 .text_color(theme.text_secondary)
                                 .child(version),
                         )
                     })
-                    .when(
-                        version_badge_option(&project.current_version, &project.next_version)
-                            && release_badge.is_some(),
-                        |row| row.child(div().text_color(theme.text_muted).child("·")),
-                    )
                     .when_some(release_badge, |row, (label, tone)| {
                         let color = match tone {
                             ReleaseTone::Overdue => theme.danger,
                             ReleaseTone::Soon => theme.warning.text,
                             ReleaseTone::Normal => theme.accent_text,
                         };
-                        row.child(div().min_w_0().truncate().text_color(color).child(label))
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color)
+                                .child(label),
+                        )
                     }),
             )
         })
         .when(summary.total_tasks > 0, |el| {
             el.child(render_project_progress_footer(summary, accent, theme))
         })
-}
-
-fn version_badge_option(current: &str, next: &str) -> bool {
-    format_version_badge(current, next).is_some()
 }
 
 fn render_project_progress_footer(summary: ProjectTaskSummary, accent: Hsla, theme: Theme) -> Div {
@@ -383,7 +383,7 @@ fn render_project_progress_footer(summary: ProjectTaskSummary, accent: Hsla, the
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .text_color(theme.text_muted)
                 .child(progress_label),
         )
@@ -394,7 +394,7 @@ fn render_project_progress_footer(summary: ProjectTaskSummary, accent: Hsla, the
                     .py_0p5()
                     .rounded(px(4.0))
                     .bg(theme.danger.opacity(0.14))
-                    .text_size(px(11.0))
+                    .text_size(theme.font_px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.danger)
                     .child(format!("P0 ×{}", summary.open_p0_tasks)),
@@ -421,19 +421,29 @@ fn format_version_badge(current: &str, next: &str) -> Option<String> {
 }
 
 fn format_release_countdown(release_date: SimpleDate) -> (String, ReleaseTone) {
-    let diff = SimpleDate::today().days_between(release_date);
-    let date_str = release_date.format_iso();
+    let today = SimpleDate::today();
+    let diff = today.days_between(release_date);
+    let date_str = if release_date.year() == today.year() {
+        format!("{:02}-{:02}", release_date.month(), release_date.day())
+    } else {
+        format!(
+            "{:02}-{:02}-{:02}",
+            release_date.year().rem_euclid(100),
+            release_date.month(),
+            release_date.day()
+        )
+    };
     if diff < 0 {
         (
-            format!("⚠ {date_str} · 逾期{}天", -diff),
+            format!("⚠ {date_str} 逾期{}天", -diff),
             ReleaseTone::Overdue,
         )
     } else if diff == 0 {
-        (format!("{date_str} · 今日发布"), ReleaseTone::Soon)
+        (format!("{date_str} 今日发布"), ReleaseTone::Soon)
     } else if diff <= 3 {
-        (format!("{date_str} · 剩{diff}天"), ReleaseTone::Soon)
+        (format!("{date_str} 剩{diff}天"), ReleaseTone::Soon)
     } else {
-        (format!("{date_str} · 剩{diff}天"), ReleaseTone::Normal)
+        (format!("{date_str} 剩{diff}天"), ReleaseTone::Normal)
     }
 }
 
@@ -453,7 +463,7 @@ fn render_project_row_actions(
         .items_center()
         .justify_center()
         .rounded(px(5.0))
-        .text_size(px(13.0))
+        .text_size(theme.font_px(13.0))
         .text_color(theme.text_secondary)
         .opacity(0.0)
         .group_hover(group_name, |style| style.opacity(1.0))
@@ -525,7 +535,7 @@ fn render_expanded_project_card(
                         .child(div().size(px(10.0)).rounded_full().bg(accent))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(theme.font_px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
                                 .child(title),
@@ -537,7 +547,7 @@ fn render_expanded_project_card(
                         .px_1p5()
                         .py_0p5()
                         .rounded(px(4.0))
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .text_color(theme.text_muted)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
@@ -559,7 +569,7 @@ fn render_expanded_project_card(
         .when_some(form.error.clone(), |el, error| {
             el.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(theme.font_px(11.0))
                     .text_color(theme.danger)
                     .child(error),
             )
@@ -586,7 +596,7 @@ fn render_expanded_project_card(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
                         .child("下个版本发布日期"),
@@ -619,7 +629,7 @@ fn render_expanded_project_card(
                         )
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(theme.font_px(13.0))
                                 .text_color(if release_date.is_some() {
                                     theme.text_primary
                                 } else {
@@ -632,7 +642,7 @@ fn render_expanded_project_card(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(theme.font_px(11.0))
                                 .text_color(theme.text_muted)
                                 .child(if picker_open { "▴" } else { "▾" }),
                         ),
@@ -687,9 +697,9 @@ fn render_expanded_project_card(
                                 .items_center()
                                 .rounded(px(7.0))
                                 .bg(theme.accent_fill)
-                                .text_size(px(13.0))
+                                .text_size(theme.font_px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x00FF_FFFF))
+                                .text_color(theme.on_accent)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(theme.accent_fill_hover))
                                 .active(move |s| s.bg(theme.accent_fill_active))
@@ -711,7 +721,7 @@ fn render_expanded_project_card(
                                 .rounded(px(7.0))
                                 .border_1()
                                 .border_color(theme.border)
-                                .text_size(px(13.0))
+                                .text_size(theme.font_px(13.0))
                                 .text_color(theme.text_secondary)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(theme.surface_hover))
@@ -739,7 +749,7 @@ fn render_expanded_project_card(
                                 .flex()
                                 .items_center()
                                 .rounded(px(7.0))
-                                .text_size(px(13.0))
+                                .text_size(theme.font_px(13.0))
                                 .text_color(theme.danger)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(theme.surface_hover))
@@ -769,7 +779,7 @@ fn render_form_field(
         .gap_1()
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child(label),
@@ -812,7 +822,7 @@ fn render_inline_release_calendar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .text_color(theme.text_secondary)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
@@ -827,7 +837,7 @@ fn render_inline_release_calendar(
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(theme.font_px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child(format!("{:04}-{:02}", first.year(), first.month())),
@@ -840,7 +850,7 @@ fn render_inline_release_calendar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .text_color(theme.text_secondary)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
@@ -861,7 +871,7 @@ fn render_inline_release_calendar(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child(*label)
@@ -882,12 +892,12 @@ fn render_inline_release_calendar(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.0))
+                    .text_size(theme.font_px(11.0))
                     .cursor_pointer()
                     .when(is_selected, |el| {
                         el.bg(theme.accent_fill)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x00FF_FFFF))
+                            .text_color(theme.on_accent)
                     })
                     .when(!is_selected && is_today, |el| {
                         el.border_1()
@@ -929,7 +939,7 @@ fn render_inline_release_calendar(
                         .px_1p5()
                         .py_0p5()
                         .rounded(px(4.0))
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .text_color(theme.accent_text)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover))
@@ -948,7 +958,7 @@ fn render_inline_release_calendar(
                         .px_1p5()
                         .py_0p5()
                         .rounded(px(4.0))
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .text_color(theme.text_muted)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))

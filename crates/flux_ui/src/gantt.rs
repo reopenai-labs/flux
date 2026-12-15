@@ -56,16 +56,6 @@ const COLUMN_HEADERS: [&str; 8] = [
 
 const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 
-/// Curated macOS-inspired colorful palette for Gantt period bars.
-const GANTT_BAR_COLORS: [u32; 6] = [
-    0x000E_A5E9, // Sky Blue
-    0x008B_5CF6, // Violet
-    0x0010_B981, // Emerald
-    0x00F5_9E0B, // Amber
-    0x00F4_3F5E, // Rose
-    0x0063_66F1, // Indigo
-];
-
 struct DragTaskPreview {
     title: SharedString,
 }
@@ -77,11 +67,11 @@ impl Render for DragTaskPreview {
             .px_3()
             .py_1p5()
             .rounded(px(7.0))
-            .bg(theme.surface)
+            .bg(theme.surface_elevated)
             .border_1()
             .border_color(theme.accent)
             .shadow_md()
-            .text_size(px(13.0))
+            .text_size(theme.font_px(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_primary)
             .child(self.title.clone())
@@ -109,14 +99,14 @@ pub(crate) fn render_gantt(
             .child(img("app-icon.png").size(px(48.0)).rounded_xl())
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(theme.font_px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_primary)
                     .child("还没有项目"),
             )
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(theme.font_px(13.0))
                     .text_color(theme.text_muted)
                     .child("创建一个项目，开始使用甘特图规划任务排期"),
             )
@@ -130,9 +120,9 @@ pub(crate) fn render_gantt(
                     .items_center()
                     .rounded(px(8.0))
                     .bg(theme.accent_fill)
-                    .text_size(px(13.0))
+                    .text_size(theme.font_px(13.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x00FF_FFFF))
+                    .text_color(theme.on_accent)
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.accent_fill_hover))
                     .active(move |s| s.bg(theme.accent_fill_active))
@@ -150,10 +140,13 @@ pub(crate) fn render_gantt(
     let project_color: Hsla = rgb(project.color_hex).into();
     let (timeline_start, total_days) = view.compute_timeline_window();
     let day_width = view.day_width();
-    let inspector_task = view
-        .selected_task_id
-        .and_then(|task_id| view.tasks.iter().find(|task| task.id == task_id))
-        .cloned();
+
+    let window_width: f32 = window.viewport_size().width.into();
+    let toolbar_width = if view.sidebar_visible {
+        (window_width - view.sidebar_width).max(320.0)
+    } else {
+        window_width.max(320.0)
+    };
 
     div()
         .flex_1()
@@ -166,6 +159,7 @@ pub(crate) fn render_gantt(
             view,
             project,
             project_color,
+            toolbar_width,
             theme,
             cx,
         ))
@@ -185,10 +179,7 @@ pub(crate) fn render_gantt(
                     day_width,
                     theme,
                     cx,
-                ))
-                .when_some(inspector_task, |el, task| {
-                    el.child(render_task_inspector(view, &task, theme, window, cx))
-                }),
+                )),
         )
         .when_some(view.context_menu, |el, menu| {
             el.child(render_task_context_menu(view, menu, theme, window, cx))
@@ -233,10 +224,14 @@ pub(crate) fn render_gantt(
                 let hovered_wait = view
                     .hovered_wait_stage
                     .and_then(|(task_id, stage_id)| (task_id == task.id).then_some(stage_id));
+                let hovered_expected = view
+                    .hovered_expected_stage
+                    .and_then(|(task_id, stage_id)| (task_id == task.id).then_some(stage_id));
                 el.child(render_timeline_hover_card(
                     task,
                     view.hover_anchor,
                     hovered_wait,
+                    hovered_expected,
                     theme,
                 ))
             },
@@ -246,11 +241,14 @@ pub(crate) fn render_gantt(
 fn timeline_hover_busy(view: &WorkspaceView) -> bool {
     view.active_dropdown.is_some()
         || view.wait_reason_prompt.is_some()
+        || view.stage_editor.is_some()
         || view.stage_wait_editor.is_some()
         || view.stage_adjust_prompt.is_some()
         || view.active_date_picker.is_some()
         || view.context_menu.is_some()
         || view.column_picker_open.is_some()
+        || view.filter_menu_open.is_some()
+        || view.confirm_dialog.is_some()
         || view.date_cell_menu.is_some()
         || view.duplicate_prompt.is_some()
         || view.panning_timeline.is_some()
@@ -274,7 +272,7 @@ fn render_status_banner(message: String, theme: Theme, cx: &mut Context<'_, Work
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.0))
+                .text_size(theme.font_px(12.0))
                 .text_color(theme.danger)
                 .child(message),
         )
@@ -287,7 +285,7 @@ fn render_status_banner(message: String, theme: Theme, cx: &mut Context<'_, Work
                 .items_center()
                 .justify_center()
                 .rounded(px(5.0))
-                .text_size(px(13.0))
+                .text_size(theme.font_px(13.0))
                 .text_color(theme.danger)
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.surface_hover))
@@ -307,6 +305,7 @@ fn render_gantt_toolbar(
     view: &WorkspaceView,
     project: &Project,
     project_color: Hsla,
+    toolbar_width: f32,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
@@ -322,15 +321,26 @@ fn render_gantt_toolbar(
     let release_summary = build_project_release_summary(project);
     let filters_active = view.filters_active();
     let scale = view.timeline_scale;
+    let show_legend = toolbar_width >= 880.0;
+    let show_release_summary = toolbar_width >= 800.0;
+    let show_task_count = toolbar_width >= 700.0;
+    let compact = toolbar_width < 680.0;
+    let search_width = if toolbar_width >= 840.0 {
+        160.0
+    } else if toolbar_width >= 680.0 {
+        124.0
+    } else {
+        96.0
+    };
 
     let scale_segment = |target: TimelineScale, label: &'static str| {
         let selected = scale == target;
         div()
             .h_full()
-            .px_2p5()
+            .px(px(if compact { 7.0 } else { 10.0 }))
             .flex()
             .items_center()
-            .text_size(px(12.0))
+            .text_size(theme.font_px(12.0))
             .font_weight(if selected {
                 FontWeight::MEDIUM
             } else {
@@ -353,11 +363,11 @@ fn render_gantt_toolbar(
 
     div()
         .h(px(52.0))
-        .px_4()
+        .px(px(if compact { 10.0 } else { 16.0 }))
         .flex()
         .items_center()
         .justify_between()
-        .gap_3()
+        .gap(px(if compact { 8.0 } else { 12.0 }))
         .overflow_hidden()
         .bg(theme.surface)
         .border_b_1()
@@ -367,7 +377,7 @@ fn render_gantt_toolbar(
                 .flex()
                 .items_center()
                 .gap_2p5()
-                .min_w_0()
+                .min_w(px(80.0))
                 .flex_1()
                 .when(!view.sidebar_visible, |el| {
                     el.child(
@@ -419,36 +429,40 @@ fn render_gantt_toolbar(
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .text_size(px(15.0))
+                                        .text_size(theme.font_px(15.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.text_primary)
                                         .truncate()
                                         .child(project_name),
                                 )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .flex_shrink_0()
-                                        .bg(theme.sidebar)
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child(count_label),
-                                )
-                                .when_some(release_summary, |row, summary| {
+                                .when(show_task_count, |row| {
                                     row.child(
                                         div()
-                                            .px_2()
+                                            .px_1p5()
                                             .py_0p5()
-                                            .rounded(px(5.0))
+                                            .rounded_sm()
                                             .flex_shrink_0()
-                                            .bg(theme.surface_selected)
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.accent_text)
-                                            .child(summary),
+                                            .bg(theme.sidebar)
+                                            .text_size(theme.font_px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(count_label),
                                     )
+                                })
+                                .when(show_release_summary, |row| {
+                                    row.when_some(release_summary, |r, summary| {
+                                        r.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(5.0))
+                                                .flex_shrink_0()
+                                                .bg(theme.surface_selected)
+                                                .text_size(theme.font_px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent_text)
+                                                .child(summary),
+                                        )
+                                    })
                                 }),
                         )
                         .when(!project.description.is_empty(), |el| {
@@ -456,7 +470,7 @@ fn render_gantt_toolbar(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .text_size(px(12.0))
+                                    .text_size(theme.font_px(12.0))
                                     .text_color(theme.text_muted)
                                     .truncate()
                                     .child(project_desc),
@@ -472,7 +486,7 @@ fn render_gantt_toolbar(
                 .flex_shrink_0()
                 .child(
                     div()
-                        .w(px(160.0))
+                        .w(px(search_width))
                         .flex_shrink_0()
                         .child(view.search_input.clone()),
                 )
@@ -480,7 +494,7 @@ fn render_gantt_toolbar(
                     div()
                         .id("filter-menu-btn")
                         .h(px(28.0))
-                        .px_2p5()
+                        .px(px(if compact { 8.0 } else { 10.0 }))
                         .flex()
                         .items_center()
                         .gap_1()
@@ -496,7 +510,7 @@ fn render_gantt_toolbar(
                         } else {
                             theme.surface
                         })
-                        .text_size(px(12.0))
+                        .text_size(theme.font_px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if filters_active {
                             theme.accent_text
@@ -534,14 +548,14 @@ fn render_gantt_toolbar(
                     div()
                         .id("timeline-today-btn")
                         .h(px(28.0))
-                        .px_2p5()
+                        .px(px(if compact { 8.0 } else { 10.0 }))
                         .flex()
                         .items_center()
                         .rounded(px(7.0))
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.surface)
-                        .text_size(px(12.0))
+                        .text_size(theme.font_px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_secondary)
                         .cursor_pointer()
@@ -555,42 +569,50 @@ fn render_gantt_toolbar(
                         )
                         .child("今天"),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_1()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_secondary)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w(px(3.0))
-                                        .h(px(12.0))
-                                        .rounded_full()
-                                        .bg(theme.success),
-                                )
-                                .child("上线"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().w(px(3.0)).h(px(12.0)).rounded_full().bg(theme.danger))
-                                .child("风险"),
-                        ),
-                )
+                .when(show_legend, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .text_size(theme.font_px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(3.0))
+                                            .h(px(12.0))
+                                            .rounded_full()
+                                            .bg(theme.success),
+                                    )
+                                    .child("上线"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(3.0))
+                                            .h(px(12.0))
+                                            .rounded_full()
+                                            .bg(theme.danger),
+                                    )
+                                    .child("风险"),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("view-options-btn")
                         .h(px(28.0))
-                        .px_2p5()
+                        .px(px(if compact { 8.0 } else { 10.0 }))
                         .flex()
                         .items_center()
                         .rounded(px(7.0))
@@ -605,7 +627,7 @@ fn render_gantt_toolbar(
                         } else {
                             theme.surface
                         })
-                        .text_size(px(12.0))
+                        .text_size(theme.font_px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if view.column_picker_open.is_some() {
                             theme.accent_text
@@ -626,30 +648,6 @@ fn render_gantt_toolbar(
                             }),
                         )
                         .child("视图 ▾"),
-                )
-                .child(
-                    div()
-                        .id("toolbar-new-task-btn")
-                        .h(px(28.0))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .rounded(px(7.0))
-                        .bg(theme.accent_fill)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0x00FF_FFFF))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.accent_fill_hover))
-                        .active(move |s| s.bg(theme.accent_fill_active))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.begin_new_task(window, cx);
-                            }),
-                        )
-                        .child("+ 新建任务"),
                 ),
         )
 }
@@ -732,6 +730,7 @@ fn render_gantt_body(
                                     total_days,
                                     day_width,
                                     today,
+                                    timeline_scroll_left,
                                     release_milestone.as_ref(),
                                     theme,
                                 )),
@@ -813,7 +812,7 @@ fn render_gantt_body(
                             .right_0()
                             .flex()
                             .justify_center()
-                            .text_size(px(13.0))
+                            .text_size(theme.font_px(13.0))
                             .text_color(theme.text_muted)
                             .child("没有匹配当前筛选条件的任务"),
                     )
@@ -913,19 +912,10 @@ fn render_task_table_columns(
                         .top_0()
                         .left(px(header_scroll_left))
                         .w(px(total_cols_width))
-                        .flex()
-                        .flex_col()
-                        .child(render_table_header_row(widths, visible, theme, cx))
-                        .when(has_release_track, |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .h(px(MILESTONE_TRACK_HEIGHT))
-                                    .bg(theme.sidebar)
-                                    .border_t_1()
-                                    .border_color(theme.grid_line),
-                            )
-                        }),
+                        .h(px(header_h))
+                        .child(render_table_header_row(
+                            widths, visible, header_h, theme, cx,
+                        )),
                 ),
         )
         .child(
@@ -1048,16 +1038,15 @@ fn render_table_horizontal_scrollbar(
 fn render_table_header_row(
     widths: [f32; 8],
     visible: [bool; 8],
+    header_height: f32,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     div()
-        .h(px(HEADER_HEIGHT))
+        .h(px(header_height))
         .flex()
         .items_center()
         .bg(theme.surface)
-        .border_b_1()
-        .border_color(theme.border)
         .children(
             COLUMN_HEADERS
                 .iter()
@@ -1078,7 +1067,7 @@ fn render_table_header_row(
                                 .w_full()
                                 .min_w_0()
                                 .px_2()
-                                .text_size(px(12.0))
+                                .text_size(theme.font_px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .truncate()
@@ -1288,7 +1277,7 @@ fn render_title_cell_with_drag_handle(
         .items_center()
         .justify_center()
         .cursor_grab()
-        .text_size(px(11.0))
+        .text_size(theme.font_px(11.0))
         .text_color(theme.text_muted)
         .hover(move |s| s.text_color(theme.text_primary))
         .on_drag(drag_payload, |dragged, _, _, cx| {
@@ -1331,7 +1320,7 @@ fn render_title_cell_with_drag_handle(
                     .w_full()
                     .min_w_0()
                     .px_1()
-                    .text_size(px(13.0))
+                    .text_size(theme.font_px(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_primary)
                     .truncate()
@@ -1409,11 +1398,11 @@ fn render_multi_tag_cell(
                                 div()
                                     .max_w(px(260.0))
                                     .p_1p5()
-                                    .rounded(px(8.0))
-                                    .bg(theme.surface)
+                                    .rounded(px(10.0))
+                                    .bg(theme.surface_elevated)
                                     .border_1()
                                     .border_color(theme.border)
-                                    .shadow_md()
+                                    .shadow_lg()
                                     .flex()
                                     .flex_wrap()
                                     .gap_1()
@@ -1433,7 +1422,7 @@ fn render_multi_tag_cell(
                                                 .flex()
                                                 .items_center()
                                                 .gap_1()
-                                                .text_size(px(11.0))
+                                                .text_size(theme.font_px(11.0))
                                                 .text_color(theme.text_primary)
                                                 .child(tag)
                                                 .child(
@@ -1487,7 +1476,7 @@ fn render_multi_tag_cell(
                     .w_full()
                     .min_w_0()
                     .px_1()
-                    .text_size(px(13.0))
+                    .text_size(theme.font_px(13.0))
                     .text_color(if items.is_empty() {
                         theme.text_muted
                     } else {
@@ -1561,7 +1550,7 @@ fn render_date_picker_cell(
             div()
                 .w_full()
                 .min_w_0()
-                .text_size(px(13.0))
+                .text_size(theme.font_px(13.0))
                 .font_weight(if is_danger {
                     FontWeight::SEMIBOLD
                 } else {
@@ -1612,7 +1601,7 @@ fn render_calendar_popover(
                     .w(px(244.0))
                     .p_2p5()
                     .rounded(px(10.0))
-                    .bg(theme.surface)
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -1638,7 +1627,7 @@ fn render_calendar_popover(
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(5.0))
-                                    .text_size(px(15.0))
+                                    .text_size(theme.font_px(15.0))
                                     .text_color(theme.text_secondary)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.surface_hover))
@@ -1654,7 +1643,7 @@ fn render_calendar_popover(
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .child(format!(
@@ -1671,7 +1660,7 @@ fn render_calendar_popover(
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(5.0))
-                                    .text_size(px(15.0))
+                                    .text_size(theme.font_px(15.0))
                                     .text_color(theme.text_secondary)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.surface_hover))
@@ -1697,7 +1686,7 @@ fn render_calendar_popover(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.0))
+                                    .text_size(theme.font_px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
                                     .child(*label)
@@ -1722,7 +1711,7 @@ fn render_calendar_popover(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.0))
+                                    .text_size(theme.font_px(12.0))
                                     .font_weight(if is_selected || is_today {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -1737,7 +1726,7 @@ fn render_calendar_popover(
                                         el.border_1().border_color(theme.accent)
                                     })
                                     .text_color(if is_selected {
-                                        rgb(0x00FF_FFFF).into()
+                                        theme.on_accent
                                     } else if is_disabled {
                                         theme.border
                                     } else if in_month {
@@ -1786,7 +1775,7 @@ fn render_calendar_popover(
                                     .flex()
                                     .items_center()
                                     .rounded(px(5.0))
-                                    .text_size(px(12.0))
+                                    .text_size(theme.font_px(12.0))
                                     .text_color(theme.accent_text)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.surface_hover))
@@ -1813,7 +1802,7 @@ fn render_calendar_popover(
                                         .flex()
                                         .items_center()
                                         .rounded(px(5.0))
-                                        .text_size(px(12.0))
+                                        .text_size(theme.font_px(12.0))
                                         .text_color(theme.text_muted)
                                         .cursor_pointer()
                                         .hover(move |s| {
@@ -1881,8 +1870,8 @@ fn render_priority_dropdown_cell(
                 .px_2()
                 .py_0p5()
                 .rounded(px(5.0))
-                .bg(color.opacity(0.15))
-                .text_size(px(12.0))
+                .bg(theme.priority_badge_bg(priority))
+                .text_size(theme.font_px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color)
                 .child(format!("{} ▾", priority.as_str())),
@@ -1897,11 +1886,11 @@ fn render_priority_dropdown_cell(
                             div()
                                 .w(px(96.0))
                                 .p_1()
-                                .rounded(px(8.0))
-                                .bg(theme.surface)
+                                .rounded(px(10.0))
+                                .bg(theme.surface_elevated)
                                 .border_1()
                                 .border_color(theme.border)
-                                .shadow_md()
+                                .shadow_lg()
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
@@ -1939,7 +1928,7 @@ fn render_priority_dropdown_cell(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(theme.font_px(13.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(opt_color)
                                                     .child(opt.as_str()),
@@ -1947,7 +1936,7 @@ fn render_priority_dropdown_cell(
                                             .when(selected, |s| {
                                                 s.child(
                                                     div()
-                                                        .text_size(px(12.0))
+                                                        .text_size(theme.font_px(12.0))
                                                         .text_color(theme.accent_text)
                                                         .child("✓"),
                                                 )
@@ -2004,7 +1993,7 @@ fn render_stage_dropdown_cell(
                 .py_0p5()
                 .rounded(px(5.0))
                 .bg(color.opacity(0.15))
-                .text_size(px(12.0))
+                .text_size(theme.font_px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
                 .whitespace_nowrap()
@@ -2026,11 +2015,11 @@ fn render_stage_menu(
     let mut menu = div()
         .w(px(188.0))
         .p_1()
-        .rounded(px(8.0))
-        .bg(theme.surface)
+        .rounded(px(10.0))
+        .bg(theme.surface_elevated)
         .border_1()
         .border_color(theme.border)
-        .shadow_md()
+        .shadow_lg()
         .flex()
         .flex_col()
         .gap_0p5()
@@ -2258,7 +2247,7 @@ fn render_stage_menu(
                 div()
                     .px_2()
                     .py_1p5()
-                    .text_size(px(12.0))
+                    .text_size(theme.font_px(12.0))
                     .text_color(theme.text_muted)
                     .child("全部阶段已完成"),
             )
@@ -2297,7 +2286,7 @@ fn stage_menu_section(title: &'static str, theme: Theme) -> Div {
         .pb_0p5()
         .border_t_1()
         .border_color(theme.grid_line)
-        .text_size(px(11.0))
+        .text_size(theme.font_px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.text_muted)
         .child(title)
@@ -2330,7 +2319,7 @@ fn stage_menu_item(
         .child(
             div()
                 .min_w_0()
-                .text_size(px(13.0))
+                .text_size(theme.font_px(13.0))
                 .text_color(theme.text_primary)
                 .truncate()
                 .child(label),
@@ -2429,7 +2418,7 @@ fn render_stage_adjust_prompt(
 
     let mut content = div()
         .px_1()
-        .text_size(px(11.0))
+        .text_size(theme.font_px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.text_muted)
         .child(current_summary);
@@ -2437,7 +2426,7 @@ fn render_stage_adjust_prompt(
         content = content.child(
             div()
                 .pt_2()
-                .text_size(px(12.0))
+                .text_size(theme.font_px(12.0))
                 .text_color(theme.text_muted)
                 .child("暂无可回退或重置的状态"),
         );
@@ -2452,7 +2441,7 @@ fn render_stage_adjust_prompt(
                     .w(px(204.0))
                     .p_2()
                     .rounded(px(10.0))
-                    .bg(theme.surface)
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -2497,7 +2486,7 @@ fn render_wait_reason_prompt(
                     .w(px(270.0))
                     .p_2p5()
                     .rounded(px(10.0))
-                    .bg(theme.surface)
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -2512,7 +2501,7 @@ fn render_wait_reason_prompt(
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme.font_px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_muted)
                             .child(format!("等待「{next_label}」开始的原因")),
@@ -2520,7 +2509,7 @@ fn render_wait_reason_prompt(
                     .child(prompt.input.clone())
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme.font_px(11.0))
                             .text_color(theme.text_muted)
                             .child("可选，用一句话说明等待原因"),
                     )
@@ -2540,7 +2529,7 @@ fn render_wait_reason_prompt(
                                     .rounded(px(6.0))
                                     .border_1()
                                     .border_color(theme.border)
-                                    .text_size(px(12.0))
+                                    .text_size(theme.font_px(12.0))
                                     .text_color(theme.text_secondary)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.surface_hover))
@@ -2562,9 +2551,9 @@ fn render_wait_reason_prompt(
                                     .items_center()
                                     .rounded(px(6.0))
                                     .bg(theme.accent_fill)
-                                    .text_size(px(12.0))
+                                    .text_size(theme.font_px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0x00FF_FFFF))
+                                    .text_color(theme.on_accent)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.accent_fill_hover))
                                     .on_mouse_down(
@@ -2629,15 +2618,6 @@ fn render_blank_table_row(
                     this.begin_blank_row_edit(blank_idx, window, cx);
                 }),
             )
-            .when(blank_idx == 0, |el| {
-                el.child(
-                    div()
-                        .px_1()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child("+ 新建任务…  ⌘N"),
-                )
-            })
     };
 
     div()
@@ -2679,8 +2659,8 @@ fn render_column_picker_popover(
                 div()
                     .w(px(164.0))
                     .p_1p5()
-                    .rounded(px(9.0))
-                    .bg(theme.surface)
+                    .rounded(px(10.0))
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -2697,7 +2677,7 @@ fn render_column_picker_popover(
                         div()
                             .px_2()
                             .py_1()
-                            .text_size(px(11.0))
+                            .text_size(theme.font_px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_muted)
                             .child("选择展示字段"),
@@ -2728,7 +2708,7 @@ fn render_column_picker_popover(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
+                                            .text_size(theme.font_px(13.0))
                                             .text_color(if is_shown {
                                                 theme.text_primary
                                             } else {
@@ -2738,7 +2718,7 @@ fn render_column_picker_popover(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(theme.font_px(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if is_shown {
                                                 theme.accent_text
@@ -2758,7 +2738,7 @@ fn render_column_picker_popover(
                             .rounded(px(5.0))
                             .flex()
                             .items_center()
-                            .text_size(px(13.0))
+                            .text_size(theme.font_px(13.0))
                             .text_color(theme.text_primary)
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.surface_hover))
@@ -2831,7 +2811,7 @@ fn render_date_cell_menu(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(12.0))
+                .text_size(theme.font_px(12.0))
                 .text_color(text_color)
                 .child(
                     div()
@@ -2865,8 +2845,8 @@ fn render_date_cell_menu(
                 div()
                     .w(px(256.0))
                     .p_1()
-                    .rounded(px(8.0))
-                    .bg(theme.surface)
+                    .rounded(px(10.0))
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -2888,7 +2868,7 @@ fn render_date_cell_menu(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(theme.font_px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_muted)
                                     .child(format!("期望交付 · {}", menu.date.format_iso())),
@@ -2901,7 +2881,7 @@ fn render_date_cell_menu(
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(4.0))
-                                    .text_size(px(11.0))
+                                    .text_size(theme.font_px(11.0))
                                     .text_color(theme.text_muted)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.surface_hover))
@@ -2923,7 +2903,7 @@ fn render_date_cell_menu(
 
 fn context_menu_action(
     id: &'static str,
-    label: &'static str,
+    label: SharedString,
     color: Hsla,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
@@ -2936,7 +2916,7 @@ fn context_menu_action(
         .rounded(px(5.0))
         .flex()
         .items_center()
-        .text_size(px(13.0))
+        .text_size(theme.font_px(13.0))
         .text_color(color)
         .cursor_pointer()
         .hover(move |s| s.bg(theme.surface_hover))
@@ -2963,107 +2943,159 @@ fn render_task_context_menu(
     let task_id = menu.task_id;
     let date = menu.date;
     let position = menu.position;
-    let title = view
-        .tasks
-        .iter()
-        .find(|task| task.id == task_id)
-        .map_or_default(|task| task.title.clone());
+    let task = view.tasks.iter().find(|task| task.id == task_id);
+    let title = task.map_or_default(|task| task.title.clone());
+    let clicked_stage = menu.clicked_stage_id.and_then(|sid| {
+        task.and_then(|t| t.stages.iter().find(|s| s.id == sid))
+            .map(|s| (s.id, s.stage_key.label()))
+    });
+    let wait_targets: Vec<(flux_core::StageId, &'static str)> =
+        if let Some(wait_sid) = menu.clicked_wait_stage_id {
+            task.and_then(|t| t.stages.iter().find(|s| s.id == wait_sid))
+                .map_or_default(|s| vec![(s.id, s.stage_key.label())])
+        } else if let Some(stage_sid) = menu.clicked_stage_id {
+            task.and_then(|t| t.stages.iter().find(|s| s.id == stage_sid))
+                .filter(|s| s.ready_date().is_some())
+                .map_or_default(|s| vec![(s.id, s.stage_key.label())])
+        } else {
+            task.map_or_default(|t| {
+                t.stages
+                    .iter()
+                    .rev()
+                    .filter(|s| !s.skipped && s.ready_date().is_some())
+                    .map(|s| (s.id, s.stage_key.label()))
+                    .collect()
+            })
+        };
     let _ = window;
+
+    let mut panel = div()
+        .w(px(196.0))
+        .p_1()
+        .rounded(px(10.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .px_2()
+                .py_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme.font_px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_muted)
+                .child(title),
+        );
+
+    if let Some((stage_id, stage_label)) = clicked_stage {
+        panel = panel.child(context_menu_action(
+            "ctx-edit-stage",
+            format!("编辑「{stage_label}」阶段…").into(),
+            theme.text_primary,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.open_stage_editor(task_id, stage_id, window, cx);
+            },
+        ));
+    }
+
+    for (idx, (wait_stage_id, wait_stage_label)) in wait_targets.iter().copied().enumerate() {
+        let label: SharedString = if wait_targets.len() == 1 && menu.clicked_wait_stage_id.is_none()
+        {
+            format!("编辑等待信息（{wait_stage_label}）…").into()
+        } else {
+            format!("编辑「{wait_stage_label}」等待信息…").into()
+        };
+        let item_id = match idx {
+            0 => "ctx-edit-wait-0",
+            1 => "ctx-edit-wait-1",
+            2 => "ctx-edit-wait-2",
+            3 => "ctx-edit-wait-3",
+            4 => "ctx-edit-wait-4",
+            _ => "ctx-edit-wait-n",
+        };
+        panel = panel.child(context_menu_action(
+            item_id,
+            label,
+            theme.warning.text,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.open_stage_wait_editor(task_id, wait_stage_id, window, cx);
+            },
+        ));
+    }
+
+    panel = panel
+        .child(context_menu_action(
+            "ctx-stage-actions",
+            "阶段操作…".into(),
+            theme.text_primary,
+            theme,
+            cx,
+            move |this, _window, cx| {
+                this.select_task(task_id, cx);
+                this.active_dropdown = Some(ActiveDropdown {
+                    task_id,
+                    kind: DropdownKind::Stage,
+                    position: point(position.x + px(196.0), position.y),
+                });
+            },
+        ))
+        .child(context_menu_action(
+            "ctx-set-delivery",
+            "在此日期设置期望交付…".into(),
+            theme.text_primary,
+            theme,
+            cx,
+            move |this, _window, cx| {
+                this.open_date_cell_menu(
+                    task_id,
+                    date,
+                    point(position.x + px(196.0), position.y),
+                    cx,
+                );
+            },
+        ))
+        .child(context_menu_action(
+            "ctx-duplicate-task",
+            "复制任务".into(),
+            theme.text_primary,
+            theme,
+            cx,
+            move |this, _window, cx| {
+                this.duplicate_task(task_id, cx);
+            },
+        ))
+        .child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
+        .child(context_menu_action(
+            "ctx-delete-task",
+            "删除任务".into(),
+            theme.danger,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.request_delete_task(task_id, window, cx);
+            },
+        ));
+
     deferred(
         anchored()
             .position(position)
             .snap_to_window_with_margin(px(8.0))
-            .child(
-                div()
-                    .w(px(180.0))
-                    .p_1()
-                    .rounded(px(8.0))
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _event, _window, cx| {
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .child(title),
-                    )
-                    .child(context_menu_action(
-                        "ctx-view-task",
-                        "查看任务详情",
-                        theme.text_primary,
-                        theme,
-                        cx,
-                        move |this, _window, cx| {
-                            this.select_task(task_id, cx);
-                        },
-                    ))
-                    .child(context_menu_action(
-                        "ctx-stage-actions",
-                        "阶段操作…",
-                        theme.text_primary,
-                        theme,
-                        cx,
-                        move |this, _window, cx| {
-                            this.select_task(task_id, cx);
-                            this.active_dropdown = Some(ActiveDropdown {
-                                task_id,
-                                kind: DropdownKind::Stage,
-                                position: point(position.x + px(180.0), position.y),
-                            });
-                        },
-                    ))
-                    .child(context_menu_action(
-                        "ctx-set-delivery",
-                        "在此日期设置期望交付…",
-                        theme.text_primary,
-                        theme,
-                        cx,
-                        move |this, _window, cx| {
-                            this.open_date_cell_menu(
-                                task_id,
-                                date,
-                                point(position.x + px(180.0), position.y),
-                                cx,
-                            );
-                        },
-                    ))
-                    .child(context_menu_action(
-                        "ctx-duplicate-task",
-                        "复制任务",
-                        theme.text_primary,
-                        theme,
-                        cx,
-                        move |this, _window, cx| {
-                            this.duplicate_task(task_id, cx);
-                        },
-                    ))
-                    .child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
-                    .child(context_menu_action(
-                        "ctx-delete-task",
-                        "删除任务",
-                        theme.danger,
-                        theme,
-                        cx,
-                        move |this, window, cx| {
-                            this.request_delete_task(task_id, window, cx);
-                        },
-                    )),
-            ),
+            .child(panel),
     )
     .with_priority(2)
 }
@@ -3096,7 +3128,7 @@ pub(crate) fn render_confirm_dialog(
                     .w(px(380.0))
                     .p_5()
                     .rounded(px(12.0))
-                    .bg(theme.surface)
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -3111,14 +3143,14 @@ pub(crate) fn render_confirm_dialog(
                     )
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(theme.font_px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(theme.font_px(13.0))
                             .text_color(theme.text_secondary)
                             .child(message),
                     )
@@ -3139,7 +3171,7 @@ pub(crate) fn render_confirm_dialog(
                                     .rounded(px(7.0))
                                     .border_1()
                                     .border_color(theme.border)
-                                    .text_size(px(13.0))
+                                    .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
                                     .cursor_pointer()
@@ -3163,9 +3195,9 @@ pub(crate) fn render_confirm_dialog(
                                     .items_center()
                                     .rounded(px(7.0))
                                     .bg(theme.danger)
-                                    .text_size(px(13.0))
+                                    .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0x00FF_FFFF))
+                                    .text_color(theme.on_accent)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.danger.opacity(0.86)))
                                     .on_mouse_down(
@@ -3206,7 +3238,7 @@ fn filter_chip(
         } else {
             theme.surface
         })
-        .text_size(px(12.0))
+        .text_size(theme.font_px(12.0))
         .text_color(if selected {
             theme.accent_text
         } else {
@@ -3312,8 +3344,8 @@ fn render_filter_popover(
                     .max_h(px(420.0))
                     .overflow_y_scroll()
                     .p_2p5()
-                    .rounded(px(9.0))
-                    .bg(theme.surface)
+                    .rounded(px(10.0))
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -3333,7 +3365,7 @@ fn render_filter_popover(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(theme.font_px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .child("筛选任务"),
@@ -3347,7 +3379,7 @@ fn render_filter_popover(
                                         .flex()
                                         .items_center()
                                         .rounded(px(5.0))
-                                        .text_size(px(11.0))
+                                        .text_size(theme.font_px(11.0))
                                         .text_color(theme.accent_text)
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(theme.surface_hover))
@@ -3369,7 +3401,7 @@ fn render_filter_popover(
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(theme.font_px(11.0))
                                     .text_color(theme.text_muted)
                                     .child("优先级"),
                             )
@@ -3382,7 +3414,7 @@ fn render_filter_popover(
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(theme.font_px(11.0))
                                     .text_color(theme.text_muted)
                                     .child("当前阶段"),
                             )
@@ -3396,7 +3428,7 @@ fn render_filter_popover(
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(theme.font_px(11.0))
                                         .text_color(theme.text_muted)
                                         .child("负责人"),
                                 )
@@ -3414,7 +3446,7 @@ fn render_filter_popover(
                             .justify_between()
                             .border_1()
                             .border_color(theme.border)
-                            .text_size(px(12.0))
+                            .text_size(theme.font_px(12.0))
                             .text_color(theme.text_primary)
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.surface_hover))
@@ -3429,7 +3461,7 @@ fn render_filter_popover(
                             .child("仅看延期风险")
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(theme.font_px(12.0))
                                     .text_color(if risky_only {
                                         theme.accent_text
                                     } else {
@@ -3443,58 +3475,6 @@ fn render_filter_popover(
     .with_priority(4)
 }
 
-fn inspector_button(
-    id: &'static str,
-    label: &'static str,
-    primary: bool,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-    action: impl Fn(&mut WorkspaceView, &mut Window, &mut Context<'_, WorkspaceView>) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(28.0))
-        .px_3()
-        .flex()
-        .items_center()
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(if primary {
-            theme.accent_fill
-        } else {
-            theme.border
-        })
-        .bg(if primary {
-            theme.accent_fill
-        } else {
-            theme.surface
-        })
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if primary {
-            rgb(0x00FF_FFFF).into()
-        } else {
-            theme.text_primary
-        })
-        .cursor_pointer()
-        .hover(move |s| {
-            if primary {
-                s.bg(theme.accent_fill_hover)
-            } else {
-                s.bg(theme.surface_hover)
-            }
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _event, window, cx| {
-                cx.stop_propagation();
-                action(this, window, cx);
-                cx.notify();
-            }),
-        )
-        .child(label)
-}
-
 fn render_detail_field(label: &'static str, value: SharedString, color: Hsla, theme: Theme) -> Div {
     div()
         .flex()
@@ -3502,285 +3482,16 @@ fn render_detail_field(label: &'static str, value: SharedString, color: Hsla, th
         .gap_0p5()
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child(label),
         )
-        .child(div().text_size(px(12.0)).text_color(color).child(value))
-}
-
-fn render_task_inspector(
-    _view: &WorkspaceView,
-    task: &GanttTask,
-    theme: Theme,
-    _window: &mut Window,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    let today = SimpleDate::today();
-    let task_id = task.id;
-    let color_idx = usize::try_from(task_id.as_i64().rem_euclid(6)).unwrap_or(0);
-    let accent: Hsla = rgb(GANTT_BAR_COLORS[color_idx]).into();
-    let priority_color = theme.priority_pair(task.priority).text;
-    let status_color = theme.task_stage_pair(task).text;
-    let status_label: SharedString = task.stage_display_label().into();
-    let assignees: SharedString = if task.assignees.is_empty() {
-        "未分配".into()
-    } else {
-        format_assignees(&task.assignees).into()
-    };
-    let dependencies: SharedString = if task.dependencies.is_empty() {
-        "无".into()
-    } else {
-        format_assignees(&task.dependencies).into()
-    };
-    let at_risk = task.is_launch_at_risk();
-    let launch_text: SharedString = match task.expected_launch_date {
-        Some(date) if at_risk => format!("⚠ {}", date.format_iso()).into(),
-        Some(date) => date.format_iso().into(),
-        None => "未设置".into(),
-    };
-    let current_stage = task.current_stage();
-    let wait_reason = task.stages.iter().rev().find_map(|stage| {
-        stage
-            .wait_reason
-            .clone()
-            .filter(|text| !text.trim().is_empty())
-    });
-    let note = task
-        .stages
-        .iter()
-        .rev()
-        .find_map(|stage| stage.note.clone().filter(|text| !text.trim().is_empty()));
-    let mut body = div()
-        .id("task-inspector-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_3()
-        .flex()
-        .flex_col()
-        .gap_3()
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .bg(priority_color.opacity(0.14))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(priority_color)
-                        .child(task.priority.as_str()),
-                )
-                .child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .bg(status_color.opacity(0.14))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_color)
-                        .child(status_label),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(render_detail_field(
-                    "负责人",
-                    assignees,
-                    theme.text_primary,
-                    theme,
-                ))
-                .child(render_detail_field(
-                    "外部依赖",
-                    dependencies,
-                    theme.text_primary,
-                    theme,
-                ))
-                .child(render_detail_field(
-                    "排期周期",
-                    format!(
-                        "{} → {} ({}天)",
-                        task.start_date.format_iso(),
-                        task.end_date.format_iso(),
-                        task.duration_days()
-                    )
-                    .into(),
-                    theme.text_primary,
-                    theme,
-                ))
-                .child(render_detail_field(
-                    "预计上线",
-                    launch_text,
-                    if at_risk {
-                        theme.danger
-                    } else {
-                        theme.text_primary
-                    },
-                    theme,
-                )),
-        );
-
-    if !task.stages.is_empty() {
-        body = body.child(render_stage_summary_section(task, None, theme));
-    }
-    if let Some(section) = render_expected_delivery_section(task, today, theme) {
-        body = body.child(section);
-    }
-    if let Some(reason) = wait_reason {
-        body = body.child(render_detail_field(
-            "等待原因",
-            reason.into(),
-            theme.warning.text,
-            theme,
-        ));
-    }
-    if let Some(note) = note {
-        body = body.child(render_detail_field(
-            "备注",
-            note.into(),
-            theme.text_primary,
-            theme,
-        ));
-    }
-
-    let actions = if let Some(stage) = current_stage {
-        let stage_id = stage.id;
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .child(inspector_button(
-                "inspector-edit-stage",
-                "编辑阶段…",
-                true,
-                theme,
-                cx,
-                move |this, window, cx| {
-                    this.open_stage_editor(task_id, stage_id, window, cx);
-                },
-            ))
-            .child(inspector_button(
-                "inspector-adjust-stage",
-                "调整阶段…",
-                false,
-                theme,
-                cx,
-                move |this, window, cx| {
-                    let pos = window.mouse_position();
-                    this.open_stage_adjust_prompt(task_id, pos, cx);
-                },
-            ))
-            .when(stage.ready_date().is_some(), |el| {
-                el.child(inspector_button(
-                    "inspector-edit-wait",
-                    "等待信息…",
-                    false,
-                    theme,
-                    cx,
-                    move |this, window, cx| {
-                        this.open_stage_wait_editor(task_id, stage_id, window, cx);
-                    },
-                ))
-            })
-    } else if task.stages.is_empty() {
-        div().child(inspector_button(
-            "inspector-init-pipeline",
-            "初始化交付阶段",
-            true,
-            theme,
-            cx,
-            move |this, _window, cx| {
-                this.initialize_task_pipeline(task_id, cx);
-            },
-        ))
-    } else {
-        div()
-    };
-
-    div()
-        .relative()
-        .w(px(320.0))
-        .h_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .bg(theme.surface)
-        .border_l_1()
-        .border_color(theme.border)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_this, _event, _window, cx| {
-                cx.stop_propagation();
-            }),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .px_3()
-                .py_2p5()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(theme.grid_line)
-                .child(
-                    div()
-                        .size(px(9.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(accent),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .truncate()
-                        .child(task.title.clone()),
-                )
-                .child(
-                    div()
-                        .id("inspector-close-btn")
-                        .size(px(24.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.0))
-                        .text_size(px(13.0))
-                        .text_color(theme.text_muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.close_inspector(cx);
-                            }),
-                        )
-                        .child("×"),
-                ),
-        )
-        .child(body)
-        .child(
-            div()
-                .flex_shrink_0()
-                .p_3()
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .child(actions),
+                .text_size(theme.font_px(12.0))
+                .text_color(color)
+                .child(value),
         )
 }
 
@@ -3846,11 +3557,13 @@ fn render_empty_timeline_row(
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_timeline_header(
     timeline_start: SimpleDate,
     total_days: usize,
     day_width: f32,
     today: SimpleDate,
+    timeline_scroll_left: f32,
     release: Option<&ProjectReleaseMilestone>,
     theme: Theme,
 ) -> Div {
@@ -3865,6 +3578,27 @@ fn render_timeline_header(
         } else {
             month_spans.push((date.year(), date.month(), 1));
         }
+    }
+
+    let scrolled_x = (-timeline_scroll_left).max(0.0);
+    let mut month_items: Vec<(Option<String>, f32, f32)> = Vec::with_capacity(month_spans.len());
+    let mut cursor_x = 0.0_f32;
+    for (year, month, count) in month_spans {
+        let span_width = f32_from_usize(count) * day_width;
+        let visible_start = scrolled_x.max(cursor_x);
+        let visible_width = (cursor_x + span_width - visible_start).max(0.0);
+        let label = if visible_width >= 66.0 {
+            Some(format!("{year:04}-{month:02}"))
+        } else if visible_width >= 30.0 {
+            Some(format!("{month}月"))
+        } else {
+            None
+        };
+        let label_reserve = if visible_width >= 66.0 { 72.0 } else { 36.0 };
+        let sticky_offset =
+            (scrolled_x - cursor_x).clamp(0.0, (span_width - label_reserve).max(0.0));
+        month_items.push((label, span_width, sticky_offset));
+        cursor_x += span_width;
     }
 
     let show_weekday = day_width >= 48.0;
@@ -3892,27 +3626,33 @@ fn render_timeline_header(
                 .flex()
                 .border_b_1()
                 .border_color(theme.grid_line)
-                .children(month_spans.into_iter().map(|(year, month, count)| {
-                    let span_width = f32_from_usize(count) * day_width;
-                    div()
-                        .w(px(span_width))
-                        .h_full()
-                        .px_2()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .border_r_1()
-                        .border_color(theme.border)
-                        .overflow_hidden()
-                        .child(
+                .children(
+                    month_items
+                        .into_iter()
+                        .map(|(label, span_width, sticky_offset)| {
                             div()
-                                .whitespace_nowrap()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_secondary)
-                                .child(format!("{year:04}-{month:02}")),
-                        )
-                })),
+                                .w(px(span_width))
+                                .h_full()
+                                .pl(px(8.0 + sticky_offset))
+                                .pr_1()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .border_r_1()
+                                .border_color(theme.border)
+                                .overflow_hidden()
+                                .when_some(label, |el, text| {
+                                    el.child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(theme.font_px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_secondary)
+                                            .child(text),
+                                    )
+                                })
+                        }),
+                ),
         )
         .child(
             div()
@@ -3957,7 +3697,7 @@ fn render_timeline_header(
                                 .px_1()
                                 .rounded_sm()
                                 .whitespace_nowrap()
-                                .text_size(px(11.0))
+                                .text_size(theme.font_px(11.0))
                                 .font_weight(if is_today || is_release {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -3971,7 +3711,7 @@ fn render_timeline_header(
                                     gpui::transparent_black()
                                 })
                                 .text_color(if is_today {
-                                    rgb(0x00FF_FFFF).into()
+                                    theme.on_accent
                                 } else if is_release {
                                     release_text
                                 } else if is_weekend {
@@ -4013,9 +3753,9 @@ fn render_timeline_header(
                             .flex()
                             .items_center()
                             .whitespace_nowrap()
-                            .text_size(px(11.0))
+                            .text_size(theme.font_px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x00FF_FFFF))
+                            .text_color(theme.on_accent)
                             .child(label),
                     ),
             )
@@ -4037,22 +3777,28 @@ fn render_timeline_row(
     let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
     let is_selected = view.selected_task_id == Some(task_id);
-    let selected_cell_date = view
-        .selected_date_cell
-        .filter(|selection| selection.task_id == task_id)
-        .map(|selection| selection.date);
-    let selected_cell_offset = selected_cell_date.and_then(|date| {
+    let highlighted_cell_date = view
+        .date_cell_menu
+        .filter(|menu| menu.task_id == task_id)
+        .map(|menu| menu.date)
+        .or_else(|| {
+            view.expected_marker_drag
+                .filter(|drag| drag.task_id == task_id)
+                .map(|drag| drag.current_date)
+        });
+    let selected_cell_offset = highlighted_cell_date.and_then(|date| {
         let offset = timeline_start.days_between(date);
         (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then_some(offset)
     });
     let release_color: Hsla = theme.release.fill;
     let color_idx = usize::try_from(task_id.as_i64().rem_euclid(6)).unwrap_or(0);
-    let bar_color: Hsla = rgb(GANTT_BAR_COLORS[color_idx]).into();
-    let track_color = bar_color.opacity(0.26);
+    let bar_color: Hsla = theme.gantt_bar_color(color_idx);
     let has_pipeline_segments = task
         .stages
         .iter()
         .any(|stage| stage.started_date().is_some() || stage.ready_date().is_some());
+    let track_color = theme.gantt_bar_track(bar_color, has_pipeline_segments);
+    let bar_border_color = theme.gantt_bar_border(bar_color, has_pipeline_segments);
     let drag_preview = view
         .bar_drag
         .filter(|drag| drag.task_id == task_id && !has_pipeline_segments);
@@ -4112,9 +3858,7 @@ fn render_timeline_row(
     } else {
         Vec::new()
     };
-    let origin_cell_left = Rc::clone(&view.timeline_origin_x);
     let origin_cell_right = Rc::clone(&view.timeline_origin_x);
-    let origin_cell_bar = Rc::clone(&view.timeline_origin_x);
 
     let bar_drag_preview = drag_preview.map(|drag| {
         format!(
@@ -4142,21 +3886,10 @@ fn render_timeline_row(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
-                let date = timeline_date_at_x(
-                    origin_cell_left.get(),
-                    f32::from(event.position.x),
-                    timeline_start,
-                    day_width,
-                );
-                let was_selected = this.selected_task_id == Some(task_id);
                 this.dismiss_overlays(cx);
-                if was_selected {
-                    this.select_date_cell(task_id, date, cx);
-                } else {
-                    this.select_task(task_id, cx);
-                    let start_x: f32 = event.position.x.into();
-                    this.start_timeline_pan(start_x, cx);
-                }
+                this.select_task(task_id, cx);
+                let start_x: f32 = event.position.x.into();
+                this.start_timeline_pan(start_x, cx);
             }),
         )
         .on_mouse_down(
@@ -4235,7 +3968,7 @@ fn render_timeline_row(
                 .rounded(px(6.0))
                 .bg(track_color)
                 .border_1()
-                .border_color(bar_color.opacity(0.75))
+                .border_color(bar_border_color)
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, is_hovered: &bool, window, cx| {
@@ -4256,19 +3989,8 @@ fn render_timeline_row(
                             );
                             return;
                         }
-                        let date = timeline_date_at_x(
-                            origin_cell_bar.get(),
-                            f32::from(event.position.x),
-                            timeline_start,
-                            day_width,
-                        );
-                        let was_selected = this.selected_task_id == Some(task_id);
                         this.dismiss_overlays(cx);
-                        if was_selected {
-                            this.select_date_cell(task_id, date, cx);
-                        } else {
-                            this.select_task(task_id, cx);
-                        }
+                        this.select_task(task_id, cx);
                         if !has_pipeline_segments {
                             let start_x: f32 = event.position.x.into();
                             this.start_bar_drag(task_id, BarDragMode::Move, start_x, cx);
@@ -4283,14 +4005,14 @@ fn render_timeline_row(
                             .left_0()
                             .h_full()
                             .w(px(fill_width))
-                            .bg(bar_color.opacity(0.45)),
+                            .bg(theme.gantt_bar_progress(bar_color)),
                     )
                     .child(
                         div()
                             .absolute()
                             .top_0()
                             .left_0()
-                            .w(px(4.0))
+                            .w(px(3.5))
                             .h_full()
                             .bg(bar_color),
                     )
@@ -4307,7 +4029,7 @@ fn render_timeline_row(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .text_size(px(12.0))
+                                    .text_size(theme.font_px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
                                     .truncate()
@@ -4371,7 +4093,7 @@ fn render_timeline_row(
                             .absolute()
                             .top_0()
                             .left_0()
-                            .w(px(4.0))
+                            .w(px(3.5))
                             .h_full()
                             .bg(bar_color),
                     )
@@ -4390,7 +4112,7 @@ fn render_timeline_row(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(12.0))
+                            .text_size(theme.font_px(12.0))
                             .text_color(theme.text_secondary)
                             .truncate()
                             .child(task.title.clone()),
@@ -4410,9 +4132,9 @@ fn render_timeline_row(
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
-                    .text_size(px(11.0))
+                    .text_size(theme.font_px(11.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x00FF_FFFF))
+                    .text_color(theme.on_accent)
                     .child(label),
             )
         })
@@ -4588,40 +4310,50 @@ fn render_expected_delivery_markers(
                 .filter(|(_, date)| date == display_date)
                 .count();
             let offset = timeline_start.days_between(*display_date);
-            let slot_spacing = if count > 1 { 24.0 } else { 0.0 };
+            let slot_spacing = if count > 1 { 18.0 } else { 0.0 };
             let slot_offset =
                 (f32_from_usize(slot) - (f32_from_usize(count) - 1.0) / 2.0) * slot_spacing;
             let left = (f32_from_i64(offset) + 0.5) * day_width + slot_offset - 12.0;
             let stage_id = stage.id;
             let display_date = *display_date;
             let marker_key = u64::try_from(stage_id.as_i64()).unwrap_or(0);
-            let mut visual = div()
+            let stem_opacity = match status {
+                ExpectedDeliveryStatus::Overdue | ExpectedDeliveryStatus::NearDue => 0.7,
+                _ => 0.45,
+            };
+            let mut pin_head = div()
                 .relative()
-                .size(px(16.0))
-                .rounded(px(4.0))
-                .bg(theme.surface)
+                .size(px(14.0))
+                .rounded_full()
+                .bg(status_color)
                 .border_1()
-                .border_color(status_color)
+                .border_color(theme.surface)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().text_size(px(11.0)).text_color(stage_color).child("◆"));
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(theme.on_accent)
+                        .child("◆"),
+                );
             if let Some(glow) = glow {
-                visual = visual.shadow(vec![glow]);
+                pin_head = pin_head.shadow(vec![glow]);
             }
             Some(
                 div()
                     .id(("expected-marker", marker_key))
                     .absolute()
-                    .top(px(7.0))
+                    .top(px(1.0))
                     .left(px(left))
-                    .size(px(24.0))
+                    .w(px(24.0))
+                    .h(px(34.0))
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_center()
                     .cursor_pointer()
                     .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                        this.set_hovered_timeline_task(task_id, *hovered, window, cx);
+                        this.set_hovered_expected_stage(task_id, stage_id, *hovered, window, cx);
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -4640,7 +4372,14 @@ fn render_expected_delivery_markers(
                             this.open_task_context_menu(task_id, display_date, event.position, cx);
                         }),
                     )
-                    .child(visual),
+                    .child(pin_head)
+                    .child(
+                        div()
+                            .w(px(1.5))
+                            .flex_1()
+                            .rounded_full()
+                            .bg(status_color.opacity(stem_opacity)),
+                    ),
             )
         })
         .collect()
@@ -4758,7 +4497,7 @@ fn build_pipeline_fills(
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Vec<Stateful<Div>> {
-    let white: Hsla = rgb(0x00FF_FFFF).into();
+    let white: Hsla = theme.on_accent;
     let task_id = task.id;
     let active_spans = stage_active_spans(task, bar_start, today);
     let mut views: Vec<Stateful<Div>> = Vec::new();
@@ -4777,12 +4516,14 @@ fn build_pipeline_fills(
                     + GANTT_BAR_PADDING_X
                     + SEGMENT_INSET_X;
                 let width = (f32_from_i64(days) * day_width - SEGMENT_INSET_X * 2.0).max(4.0);
-                let wait_label: Option<String> = if width >= 48.0 {
-                    Some(format!("等待{days}天"))
+                let (wait_label, is_compact_wait): (Option<String>, bool) = if width >= 64.0 {
+                    (Some(format!("等待{days}天")), false)
+                } else if width >= 40.0 {
+                    (Some(format!("等{days}天")), true)
                 } else if width >= 22.0 {
-                    Some("等待".to_string())
+                    (Some("等".to_string()), true)
                 } else {
-                    None
+                    (None, true)
                 };
                 let stage_id = stage.id;
                 let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
@@ -4796,16 +4537,29 @@ fn build_pipeline_fills(
                         .w(px(width))
                         .h(px(20.0))
                         .rounded(px(4.0))
-                        .bg(theme.warning.text.opacity(0.12))
+                        .bg(theme
+                            .warning
+                            .fill
+                            .opacity(if theme.is_dark { 0.16 } else { 0.12 }))
                         .border_1()
                         .border_dashed()
-                        .border_color(theme.warning.text.opacity(0.55))
+                        .border_color(theme.warning.text.opacity(0.58))
                         .overflow_hidden()
                         .flex()
                         .items_center()
-                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                            this.set_hovered_wait_stage(task_id, stage_id, *hovered, cx);
+                        .when(is_compact_wait, gpui::Styled::justify_center)
+                        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                            this.set_hovered_wait_stage(task_id, stage_id, *hovered, window, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                if event.click_count >= 2 {
+                                    cx.stop_propagation();
+                                    this.open_stage_wait_editor(task_id, stage_id, window, cx);
+                                }
+                            }),
+                        )
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -4816,18 +4570,24 @@ fn build_pipeline_fills(
                                     timeline_start,
                                     day_width,
                                 );
-                                this.open_task_context_menu(task_id, date, event.position, cx);
+                                this.open_stage_context_menu(
+                                    task_id,
+                                    stage_id,
+                                    true,
+                                    date,
+                                    event.position,
+                                    cx,
+                                );
                             }),
                         )
                         .when_some(wait_label, |el, text| {
                             el.child(
                                 div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .pl(px(6.0))
-                                    .pr_1()
-                                    .truncate()
-                                    .text_size(px(11.0))
+                                    .when(!is_compact_wait, |d| {
+                                        d.w_full().min_w_0().pl(px(6.0)).pr_1().truncate()
+                                    })
+                                    .when(is_compact_wait, |d| d.px_1().whitespace_nowrap())
+                                    .text_size(theme.font_px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.warning.text)
                                     .child(text),
@@ -4844,7 +4604,8 @@ fn build_pipeline_fills(
                 .max(4.0);
             let stage_color: Hsla = theme.stage_pair(stage.stage_key).fill;
             let is_active = stage.state() == StageState::InProgress;
-            let fill_id = u64::try_from(stage.id.as_i64()).unwrap_or(0);
+            let stage_id = stage.id;
+            let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
             let origin_cell = Rc::clone(origin_x);
             let mut block = div()
                 .id(("stage-fill", fill_id))
@@ -4854,16 +4615,29 @@ fn build_pipeline_fills(
                 .w(px(width))
                 .h(px(20.0))
                 .rounded(px(4.0))
-                .bg(stage_color)
+                .bg(if is_active {
+                    stage_color
+                } else {
+                    stage_color.opacity(0.76)
+                })
                 .border_1()
                 .border_color(if is_active {
-                    white.opacity(0.9)
+                    white.opacity(0.88)
                 } else {
-                    white.opacity(0.18)
+                    white.opacity(0.14)
                 })
                 .overflow_hidden()
                 .flex()
                 .items_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        if event.click_count >= 2 {
+                            cx.stop_propagation();
+                            this.open_stage_editor(task_id, stage_id, window, cx);
+                        }
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -4874,7 +4648,14 @@ fn build_pipeline_fills(
                             timeline_start,
                             day_width,
                         );
-                        this.open_task_context_menu(task_id, date, event.position, cx);
+                        this.open_stage_context_menu(
+                            task_id,
+                            stage_id,
+                            false,
+                            date,
+                            event.position,
+                            cx,
+                        );
                     }),
                 );
             if width >= 38.0 {
@@ -4890,7 +4671,7 @@ fn build_pipeline_fills(
                         .pl(px(6.0))
                         .pr_1()
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(white)
                         .child(label),
@@ -4999,7 +4780,7 @@ fn render_stage_editor_date_field(
         .gap_1()
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child(label),
@@ -5031,13 +4812,13 @@ fn render_stage_editor_date_field(
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .text_color(display_color)
                         .child(display),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .text_color(theme.text_muted)
                         .child("▾"),
                 ),
@@ -5103,7 +4884,7 @@ fn render_stage_editor_calendar(
                         .items_center()
                         .justify_center()
                         .rounded(px(5.0))
-                        .text_size(px(15.0))
+                        .text_size(theme.font_px(15.0))
                         .text_color(theme.text_secondary)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover))
@@ -5119,7 +4900,7 @@ fn render_stage_editor_calendar(
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child(format!(
@@ -5136,7 +4917,7 @@ fn render_stage_editor_calendar(
                         .items_center()
                         .justify_center()
                         .rounded(px(5.0))
-                        .text_size(px(15.0))
+                        .text_size(theme.font_px(15.0))
                         .text_color(theme.text_secondary)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover))
@@ -5162,7 +4943,7 @@ fn render_stage_editor_calendar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
                         .child(*label)
@@ -5188,7 +4969,7 @@ fn render_stage_editor_calendar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(12.0))
+                        .text_size(theme.font_px(12.0))
                         .font_weight(if is_selected || is_today {
                             FontWeight::SEMIBOLD
                         } else {
@@ -5203,7 +4984,7 @@ fn render_stage_editor_calendar(
                             el.border_1().border_color(theme.accent)
                         })
                         .text_color(if is_selected {
-                            rgb(0x00FF_FFFF).into()
+                            theme.on_accent
                         } else if is_disabled {
                             theme.border
                         } else if in_month {
@@ -5247,7 +5028,7 @@ fn render_stage_editor_calendar(
                         .flex()
                         .items_center()
                         .rounded(px(5.0))
-                        .text_size(px(12.0))
+                        .text_size(theme.font_px(12.0))
                         .text_color(if today_disabled {
                             theme.border
                         } else {
@@ -5275,7 +5056,7 @@ fn render_stage_editor_calendar(
                             .flex()
                             .items_center()
                             .rounded(px(5.0))
-                            .text_size(px(12.0))
+                            .text_size(theme.font_px(12.0))
                             .text_color(theme.text_muted)
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.surface_hover).text_color(theme.danger))
@@ -5305,7 +5086,7 @@ fn render_stage_editor(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
                         .child(label),
@@ -5333,7 +5114,7 @@ fn render_stage_editor(
                     .w(px(360.0))
                     .p_5()
                     .rounded(px(12.0))
-                    .bg(theme.surface)
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -5353,14 +5134,14 @@ fn render_stage_editor(
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(15.0))
+                                    .text_size(theme.font_px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .child("编辑阶段"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(theme.font_px(11.0))
                                     .text_color(theme.text_muted)
                                     .child("可调整实际起止日期、备注与等待信息"),
                             ),
@@ -5392,7 +5173,7 @@ fn render_stage_editor(
                                 .py_1p5()
                                 .rounded(px(6.0))
                                 .bg(theme.danger.opacity(0.12))
-                                .text_size(px(12.0))
+                                .text_size(theme.font_px(12.0))
                                 .text_color(theme.danger)
                                 .child(error),
                         )
@@ -5414,7 +5195,7 @@ fn render_stage_editor(
                                     .rounded(px(7.0))
                                     .border_1()
                                     .border_color(theme.danger.opacity(0.45))
-                                    .text_size(px(13.0))
+                                    .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.danger)
                                     .cursor_pointer()
@@ -5443,7 +5224,7 @@ fn render_stage_editor(
                                             .rounded(px(7.0))
                                             .border_1()
                                             .border_color(theme.border)
-                                            .text_size(px(13.0))
+                                            .text_size(theme.font_px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text_primary)
                                             .cursor_pointer()
@@ -5467,9 +5248,9 @@ fn render_stage_editor(
                                             .items_center()
                                             .rounded(px(7.0))
                                             .bg(theme.accent_fill)
-                                            .text_size(px(13.0))
+                                            .text_size(theme.font_px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(0x00FF_FFFF))
+                                            .text_color(theme.on_accent)
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(theme.accent_fill_hover))
                                             .active(move |s| s.bg(theme.accent_fill_active))
@@ -5519,21 +5300,21 @@ fn render_stage_editor_wait_section(
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
                         .child("等待信息"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .text_color(theme.text_secondary)
                         .child(status),
                 ),
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child("等待原因"),
@@ -5541,7 +5322,7 @@ fn render_stage_editor_wait_section(
         .child(editor.wait_input.clone())
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .text_color(theme.text_muted)
                 .child("可选，用一句话说明等待原因"),
         )
@@ -5596,14 +5377,14 @@ fn render_stage_wait_editor(
                 .gap_0p5()
                 .child(
                     div()
-                        .text_size(px(15.0))
+                        .text_size(theme.font_px(15.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child("编辑等待信息"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .text_color(theme.text_muted)
                         .child(format!("阶段：{}", editor.stage_label)),
                 ),
@@ -5621,20 +5402,20 @@ fn render_stage_wait_editor(
                 .gap_0p5()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .text_color(theme.text_muted)
                         .child("等待区间"),
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .text_color(theme.text_primary)
                         .child(range_text),
                 ),
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child("等待原因"),
@@ -5642,7 +5423,7 @@ fn render_stage_wait_editor(
         .child(editor.input.clone())
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .text_color(theme.text_muted)
                 .child("可选，用一句话说明等待原因"),
         )
@@ -5663,7 +5444,7 @@ fn render_stage_wait_editor(
                         .rounded(px(7.0))
                         .border_1()
                         .border_color(theme.border)
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
                         .cursor_pointer()
@@ -5687,9 +5468,9 @@ fn render_stage_wait_editor(
                         .items_center()
                         .rounded(px(7.0))
                         .bg(theme.accent_fill)
-                        .text_size(px(13.0))
+                        .text_size(theme.font_px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0x00FF_FFFF))
+                        .text_color(theme.on_accent)
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.accent_fill_hover))
                         .active(move |s| s.bg(theme.accent_fill_active))
@@ -5724,7 +5505,7 @@ fn render_stage_wait_editor(
                     .w(px(360.0))
                     .p_5()
                     .rounded(px(12.0))
-                    .bg(theme.surface)
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -5767,7 +5548,7 @@ fn render_duplicate_task_dialog(
                     .w(px(360.0))
                     .p_5()
                     .rounded(px(12.0))
-                    .bg(theme.surface)
+                    .bg(theme.surface_elevated)
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
@@ -5782,14 +5563,14 @@ fn render_duplicate_task_dialog(
                     )
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(theme.font_px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
                             .child("发现同名任务"),
                     )
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(theme.font_px(13.0))
                             .text_color(theme.text_secondary)
                             .child(format!(
                                 "当前项目中已存在名为「{title}」的任务，是否继续添加？点击取消将自动定位到已有任务。"
@@ -5812,7 +5593,7 @@ fn render_duplicate_task_dialog(
                                     .rounded(px(7.0))
                                     .border_1()
                                     .border_color(theme.border)
-                                    .text_size(px(13.0))
+                                    .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
                                     .cursor_pointer()
@@ -5836,9 +5617,9 @@ fn render_duplicate_task_dialog(
                                     .items_center()
                                     .rounded(px(7.0))
                                     .bg(theme.accent_fill)
-                                    .text_size(px(13.0))
+                                    .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0x00FF_FFFF))
+                                    .text_color(theme.on_accent)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.accent_fill_hover))
                                     .active(move |s| s.bg(theme.accent_fill_active))
@@ -5861,112 +5642,409 @@ fn render_timeline_hover_card(
     task: &GanttTask,
     cursor: gpui::Point<gpui::Pixels>,
     hovered_wait_stage: Option<flux_core::StageId>,
+    hovered_expected_stage: Option<flux_core::StageId>,
     theme: Theme,
 ) -> impl IntoElement {
-    let color_idx = usize::try_from(task.id.as_i64().rem_euclid(6)).unwrap_or(0);
-    let accent: Hsla = rgb(GANTT_BAR_COLORS[color_idx]).into();
-    let priority_color = theme.priority_pair(task.priority).text;
+    let today = SimpleDate::today();
     let pos = point(cursor.x + px(14.0), cursor.y + px(16.0));
-    let stage_label: SharedString = task.stage_display_label().into();
-    let duration = task.duration_days();
-    let wait_stage = hovered_wait_stage
-        .and_then(|stage_id| task.stages.iter().find(|stage| stage.id == stage_id))
-        .or_else(|| task.current_stage());
-    let summary_line: SharedString = if let Some(stage) = wait_stage
-        && let Some(reason) = stage
+
+    // Mode 1: Focused card explaining an expected-delivery milestone pin.
+    if let Some(stage_id) = hovered_expected_stage
+        && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
+        && let Some(planned) = stage.planned_end
+    {
+        let status = stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS);
+        let stage_color = theme.stage_pair(stage.stage_key).text;
+        let (status_color, _) = expected_status_color_and_glow(status, stage_color, theme);
+        let status_text = expected_status_text(stage, today).unwrap_or_default();
+        let completed_line = stage
+            .completed_date()
+            .map(|d| format!("实际完成：{}", d.format_iso()));
+
+        return deferred(
+            anchored()
+                .position(pos)
+                .snap_to_window_with_margin(px(12.0))
+                .child(
+                    div()
+                        .w(px(264.0))
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(status_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.font_px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .truncate()
+                                                .child(format!(
+                                                    "{} · 期望交付",
+                                                    stage.stage_key.label()
+                                                )),
+                                        ),
+                                )
+                                .when(!status_text.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .flex_shrink_0()
+                                            .bg(status_color.opacity(0.15))
+                                            .text_size(theme.font_px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(status_color)
+                                            .child(status_text),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .text_size(theme.font_px(12.0))
+                                .text_color(theme.text_secondary)
+                                .child(format!("目标日期：{}", planned.format_iso()))
+                                .when_some(completed_line, gpui::ParentElement::child),
+                        )
+                        .child(
+                            div()
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(theme.grid_line)
+                                .text_size(theme.font_px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("左右拖拽可调整日期 · 右键打开菜单"),
+                        ),
+                ),
+        )
+        .with_priority(3);
+    }
+
+    // Mode 2: Focused card explaining a wait/blocked segment.
+    if let Some(stage_id) = hovered_wait_stage
+        && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
+    {
+        let days = stage.wait_days(today);
+        let reason_text: SharedString = stage
             .wait_reason
             .clone()
-            .filter(|reason| !reason.trim().is_empty())
-        && (stage.state() == StageState::Waiting || hovered_wait_stage.is_some())
-    {
-        format!("等待原因：{reason}").into()
-    } else if task.is_launch_at_risk() {
-        match task.expected_launch_date {
-            Some(date) => format!("⚠ 预计上线 {} 已超出排期", date.format_short()).into(),
-            None => "⚠ 排期存在上线风险".into(),
-        }
-    } else if task.assignees.is_empty() {
-        "未分配负责人".into()
+            .filter(|r| !r.trim().is_empty())
+            .map_or_else(|| "未填写等待原因".into(), SharedString::from);
+        let has_reason = stage
+            .wait_reason
+            .as_ref()
+            .is_some_and(|r| !r.trim().is_empty());
+
+        return deferred(
+            anchored()
+                .position(pos)
+                .snap_to_window_with_margin(px(12.0))
+                .child(
+                    div()
+                        .w(px(264.0))
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .bg(theme.warning.text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.font_px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(format!("等待{}", stage.stage_key.label())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.0))
+                                        .bg(theme.warning.fill.opacity(0.16))
+                                        .text_size(theme.font_px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.warning.text)
+                                        .child(format!("已等待 {days} 天")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.font_px(12.0))
+                                .text_color(if has_reason {
+                                    theme.warning.text
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(reason_text),
+                        )
+                        .child(
+                            div()
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(theme.grid_line)
+                                .text_size(theme.font_px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("双击可编辑等待原因 · 右键打开菜单"),
+                        ),
+                ),
+        )
+        .with_priority(3);
+    }
+
+    // Mode 3: Full contextual Task Detail floating card on task bar / stage hover.
+    let color_idx = usize::try_from(task.id.as_i64().rem_euclid(6)).unwrap_or(0);
+    let accent: Hsla = theme.gantt_bar_color(color_idx);
+    let priority_color = theme.priority_pair(task.priority).text;
+    let status_color = theme.task_stage_pair(task).text;
+    let stage_label: SharedString = task.stage_display_label().into();
+    let assignees: SharedString = if task.assignees.is_empty() {
+        "未分配".into()
     } else {
-        format!("负责人：{}", format_assignees(&task.assignees)).into()
+        format_assignees(&task.assignees).into()
     };
-    let summary_color = if wait_stage.is_some_and(|stage| stage.state() == StageState::Waiting)
-        || task.is_launch_at_risk()
-    {
-        theme.warning.text
+    let dependencies: SharedString = if task.dependencies.is_empty() {
+        "无".into()
     } else {
-        theme.text_secondary
+        format_assignees(&task.dependencies).into()
     };
+    let at_risk = task.is_launch_at_risk();
+    let launch_text: SharedString = match task.expected_launch_date {
+        Some(date) if at_risk => format!("⚠ {}", date.format_iso()).into(),
+        Some(date) => date.format_iso().into(),
+        None => "未设置".into(),
+    };
+    let wait_reason = task.stages.iter().rev().find_map(|stage| {
+        stage
+            .wait_reason
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+    });
+    let note = task
+        .stages
+        .iter()
+        .rev()
+        .find_map(|stage| stage.note.clone().filter(|text| !text.trim().is_empty()));
+
+    let mut card = div()
+        .w(px(312.0))
+        .p_3()
+        .rounded(px(10.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .size(px(9.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(accent),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme.font_px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(task.title.clone()),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .flex_shrink_0()
+                        .bg(theme.priority_badge_bg(task.priority))
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(priority_color)
+                        .child(task.priority.as_str()),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .flex_shrink_0()
+                        .bg(status_color.opacity(0.14))
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(status_color)
+                        .child(stage_label),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(render_detail_field(
+                            "负责人",
+                            assignees,
+                            theme.text_primary,
+                            theme,
+                        )))
+                        .child(div().flex_1().min_w_0().child(render_detail_field(
+                            "外部依赖",
+                            dependencies,
+                            theme.text_primary,
+                            theme,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div().flex_1().min_w_0().child(render_detail_field(
+                                "排期周期",
+                                format!(
+                                    "{} → {} ({}天)",
+                                    task.start_date.format_short(),
+                                    task.end_date.format_short(),
+                                    task.duration_days()
+                                )
+                                .into(),
+                                theme.text_primary,
+                                theme,
+                            )),
+                        )
+                        .child(div().flex_1().min_w_0().child(render_detail_field(
+                            "预计上线",
+                            launch_text,
+                            if at_risk {
+                                theme.danger
+                            } else {
+                                theme.text_primary
+                            },
+                            theme,
+                        ))),
+                ),
+        );
+
+    if !task.stages.is_empty() {
+        card = card.child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .child(render_stage_summary_section(task, None, theme)),
+        );
+    }
+    if let Some(section) = render_expected_delivery_section(task, today, theme) {
+        card = card.child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .child(section),
+        );
+    }
+    if let Some(reason) = wait_reason {
+        card = card.child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .child(render_detail_field(
+                    "等待原因",
+                    reason.into(),
+                    theme.warning.text,
+                    theme,
+                )),
+        );
+    }
+    if let Some(note) = note {
+        card = card.child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .child(render_detail_field(
+                    "备注",
+                    note.into(),
+                    theme.text_primary,
+                    theme,
+                )),
+        );
+    }
+    card = card.child(
+        div()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(theme.grid_line)
+            .text_size(theme.font_px(11.0))
+            .text_color(theme.text_muted)
+            .child("双击阶段块可编辑 · 右键打开更多操作"),
+    );
 
     deferred(
         anchored()
             .position(pos)
             .snap_to_window_with_margin(px(12.0))
-            .child(
-                div()
-                    .w(px(260.0))
-                    .p_2p5()
-                    .rounded(px(9.0))
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .size(px(9.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(accent),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .truncate()
-                                    .child(task.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(4.0))
-                                    .flex_shrink_0()
-                                    .bg(priority_color.opacity(0.14))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(priority_color)
-                                    .child(task.priority.as_str()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_secondary)
-                            .truncate()
-                            .child(format!(
-                                "{stage_label} · 排期 {duration} 天 · 截至 {}",
-                                task.end_date.format_short()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(summary_color)
-                            .truncate()
-                            .child(summary_line),
-                    ),
-            ),
+            .child(card),
     )
     .with_priority(3)
 }
@@ -5998,7 +6076,7 @@ fn render_expected_delivery_section(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .text_size(px(11.0))
+                    .text_size(theme.font_px(11.0))
                     .child(
                         div()
                             .flex()
@@ -6044,7 +6122,7 @@ fn render_expected_delivery_section(
             .gap_1()
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(theme.font_px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_muted)
                     .child("期望交付"),
@@ -6077,7 +6155,7 @@ fn render_stage_summary_section(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(11.0))
+                    .text_size(theme.font_px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_muted)
                     .child("阶段"),
@@ -6197,7 +6275,7 @@ fn render_stage_summary_section(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.0))
+                                .text_size(theme.font_px(11.0))
                                 .text_color(label_color)
                                 .child(stage.stage_key.label()),
                         ),
@@ -6239,7 +6317,7 @@ fn render_stage_summary_section(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.0))
+                                .text_size(theme.font_px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_secondary)
                                 .child("等待合计"),
@@ -6284,7 +6362,7 @@ fn render_stage_summary_section(
         rows.push(
             div()
                 .pl(px(13.0))
-                .text_size(px(11.0))
+                .text_size(theme.font_px(11.0))
                 .text_color(theme.text_secondary)
                 .child(parts.join(" · ")),
         );
@@ -6304,7 +6382,7 @@ fn render_stage_summary_section(
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_muted)
                         .child("交付阶段"),
@@ -6312,7 +6390,7 @@ fn render_stage_summary_section(
                 .when(total_days > 0, |el| {
                     el.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme.font_px(11.0))
                             .text_color(theme.text_muted)
                             .child(format!("合计 {total_days}天")),
                     )

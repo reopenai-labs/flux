@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -19,21 +20,67 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// User-selectable interface font size preset.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontSizePreset {
+    /// Slightly compact (-1 pt).
+    Small,
+    /// Default macOS 13 pt scale.
+    #[default]
+    Medium,
+    /// Comfortable (+1.5 pt).
+    Large,
+    /// Accessibility-friendly (+3 pt).
+    ExtraLarge,
+}
+
+impl FontSizePreset {
+    /// All presets in ascending order.
+    pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Large, Self::ExtraLarge];
+
+    /// Display label in Chinese.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "较小",
+            Self::Medium => "标准",
+            Self::Large => "较大",
+            Self::ExtraLarge => "特大",
+        }
+    }
+
+    /// Point-size offset relative to the default macOS scale.
+    pub const fn delta_px(self) -> f32 {
+        match self {
+            Self::Small => -1.0,
+            Self::Medium => 0.0,
+            Self::Large => 1.5,
+            Self::ExtraLarge => 3.0,
+        }
+    }
+}
+
 /// User-editable application configuration persisted in `~/.config/flux/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     /// Color theme preference.
     pub theme: ThemeMode,
+    /// Interface font size preset.
+    pub font_size: FontSizePreset,
     /// Enable periodic automatic SQLite backups.
     pub auto_backup: bool,
+    /// Custom global keybinding overrides (`action_id -> gpui keystroke string`).
+    pub keybindings: BTreeMap<String, String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            font_size: FontSizePreset::Medium,
             auto_backup: true,
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -65,7 +112,9 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, ThemeMode};
+    use std::collections::BTreeMap;
+
+    use super::{AppConfig, FontSizePreset, ThemeMode};
 
     #[test]
     fn round_trip_config_file() -> Result<(), Box<dyn std::error::Error>> {
@@ -74,9 +123,13 @@ mod tests {
 
         assert_eq!(AppConfig::load_or_default(&path)?, AppConfig::default());
 
+        let mut keybindings = BTreeMap::new();
+        keybindings.insert("new_task".to_string(), "cmd-shift-t".to_string());
         let updated = AppConfig {
             theme: ThemeMode::Dark,
+            font_size: FontSizePreset::Large,
             auto_backup: false,
+            keybindings,
         };
         updated.save(&path)?;
 
