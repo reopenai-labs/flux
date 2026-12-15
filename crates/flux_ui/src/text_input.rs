@@ -4,14 +4,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, ElementInputHandler,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent,
-    ShapedLine, SharedString, Task, TextRun, UTF16Selection, UnderlineStyle, Window, anchored,
-    canvas, deferred, div, fill, point, prelude::*, px,
+    App, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, DispatchPhase,
+    ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollEvent, ShapedLine, SharedString, Task, TextRun, UTF16Selection,
+    UnderlineStyle, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px,
 };
 
 use crate::Theme;
+use crate::actions::{CopyAction, CutAction, PasteAction, RedoAction, SelectAllAction, UndoAction};
 
 /// Events emitted by [`TextInput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,8 +201,8 @@ impl TextInput {
         }
     }
 
-    fn font_size(&self) -> Pixels {
-        if self.in_cell { px(12.5) } else { px(13.0) }
+    fn font_size() -> Pixels {
+        px(13.0)
     }
 
     fn reset_caret_blink(&mut self) {
@@ -318,7 +319,7 @@ impl TextInput {
         };
         Some(window.text_system().shape_line(
             self.value.clone().into(),
-            self.font_size(),
+            Self::font_size(),
             &runs,
             None,
         ))
@@ -335,7 +336,7 @@ impl TextInput {
         };
         window
             .text_system()
-            .shape_line(self.placeholder.clone(), self.font_size(), &[run], None)
+            .shape_line(self.placeholder.clone(), Self::font_size(), &[run], None)
     }
 
     fn ensure_layout(&mut self, window: &mut Window) {
@@ -1238,7 +1239,7 @@ impl TextInput {
             .rounded(px(5.0))
             .flex()
             .items_center()
-            .text_size(px(12.5))
+            .text_size(px(13.0))
             .text_color(if enabled {
                 theme.text_primary
             } else {
@@ -1347,7 +1348,7 @@ impl Render for TextInput {
         let is_empty = self.value.is_empty();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
-        let font_size = self.font_size();
+        let font_size = Self::font_size();
 
         if is_focused {
             if self.caret_blink_task.is_none() {
@@ -1436,6 +1437,42 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(|this, _: &UndoAction, window, cx| {
+                if this.undo() {
+                    window.notify_text_input_changed(&this.focus_handle);
+                    window.notify_text_selection_changed(&this.focus_handle);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
+                if this.redo() {
+                    window.notify_text_input_changed(&this.focus_handle);
+                    window.notify_text_selection_changed(&this.focus_handle);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyAction, _window, cx| {
+                let _ = this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CutAction, window, cx| {
+                if this.cut_selection(cx) {
+                    window.notify_text_input_changed(&this.focus_handle);
+                    window.notify_text_selection_changed(&this.focus_handle);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PasteAction, window, cx| {
+                if this.paste_clipboard(cx) {
+                    window.notify_text_input_changed(&this.focus_handle);
+                    window.notify_text_selection_changed(&this.focus_handle);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllAction, window, cx| {
+                this.select_all();
+                window.notify_text_selection_changed(&this.focus_handle);
+                cx.notify();
+            }))
             .w_full()
             .h(if self.in_cell { px(32.0) } else { px(28.0) })
             .px_2()
@@ -1445,6 +1482,15 @@ impl Render for TextInput {
             .bg(theme.surface)
             .border_1()
             .border_color(border_color)
+            .when(is_active, |el| {
+                el.shadow(vec![BoxShadow {
+                    color: theme.accent.opacity(0.25),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(2.0),
+                    inset: false,
+                }])
+            })
             .text_size(font_size)
             .overflow_hidden()
             .child(
@@ -1756,7 +1802,10 @@ mod tests {
 
     fn with_input(value: &str, test: impl FnOnce(&mut VisualTestContext, Entity<TextInput>)) {
         let mut cx = TestAppContext::single();
-        cx.update(|cx| cx.set_global(Theme::light()));
+        cx.update(|cx| {
+            cx.set_global(Theme::light());
+            crate::actions::register_keybindings(cx);
+        });
         let initial = value.to_string();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let input = cx.new(|cx| {

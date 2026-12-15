@@ -119,7 +119,7 @@ fn render_sidebar_header(theme: Theme, cx: &mut Context<'_, WorkspaceView>) -> D
                         .border_color(theme.border)
                         .flex()
                         .items_center()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
                         .cursor_pointer()
@@ -162,6 +162,37 @@ fn render_sidebar_header(theme: Theme, cx: &mut Context<'_, WorkspaceView>) -> D
         )
 }
 
+struct DragProjectPreview {
+    name: SharedString,
+    color_hex: u32,
+}
+
+impl Render for DragProjectPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let _ = cx;
+        let accent: Hsla = rgb(self.color_hex).into();
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(px(7.0))
+            .bg(rgb(0x00FF_FFFF))
+            .border_1()
+            .border_color(accent)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().size(px(9.0)).rounded_full().bg(accent))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x001D_1D1F))
+                    .child(self.name.clone()),
+            )
+    }
+}
+
 fn render_project_row(
     view: &WorkspaceView,
     project: &Project,
@@ -180,7 +211,6 @@ fn render_project_row(
     let is_selected = view.selected_project_id == Some(project_id);
     let accent: Hsla = rgb(project.color_hex).into();
     let name: SharedString = project.name.clone().into();
-    let desc: SharedString = project.description.clone().into();
     let drag_payload = DraggedProject {
         project_id,
         name: name.clone(),
@@ -191,17 +221,16 @@ fn render_project_row(
         .get(&project_id)
         .copied()
         .unwrap_or_default();
+    let raw_id = u64::try_from(project_id.as_i64()).unwrap_or(0);
+    let group_name: SharedString = format!("project-row-{raw_id}").into();
 
     let version_badge = format_version_badge(&project.current_version, &project.next_version);
     let release_badge = project.next_release_date.map(format_release_countdown);
 
     div()
-        .id((
-            "project-row",
-            u64::try_from(project_id.as_i64()).unwrap_or(0),
-        ))
+        .id(("project-row", raw_id))
+        .group(group_name.clone())
         .w_full()
-        .h(px(132.0))
         .flex_shrink_0()
         .px_2p5()
         .py_2()
@@ -214,7 +243,7 @@ fn render_project_row(
         })
         .flex()
         .flex_col()
-        .justify_between()
+        .gap_1p5()
         .cursor_grab()
         .bg(if is_selected {
             theme.surface_selected
@@ -283,101 +312,49 @@ fn render_project_row(
                                 .child(name),
                         ),
                 )
-                .child(render_project_row_actions(project_id, theme, cx)),
+                .child(render_project_row_actions(
+                    project_id, group_name, theme, cx,
+                )),
         )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .h(px(16.0))
-                .pl(px(18.0))
-                .text_size(px(11.5))
-                .text_color(if project.description.is_empty() {
-                    theme.text_muted.opacity(0.5)
-                } else {
-                    theme.text_muted
-                })
-                .truncate()
-                .child(if project.description.is_empty() {
-                    SharedString::from("暂无简介")
-                } else {
-                    desc
-                }),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(20.0))
-                .pl(px(18.0))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .child(if let Some(ver) = version_badge {
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .bg(theme.surface)
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_secondary)
-                        .whitespace_nowrap()
-                        .child(ver)
-                } else {
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .bg(theme.surface.opacity(0.65))
-                        .border_1()
-                        .border_color(theme.border.opacity(0.6))
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted.opacity(0.6))
-                        .whitespace_nowrap()
-                        .child("未设置版本")
-                }),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(20.0))
-                .pl(px(18.0))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .child(if let Some((label, tone)) = release_badge {
-                    let color = match tone {
-                        ReleaseTone::Overdue => theme.danger,
-                        ReleaseTone::Soon => rgb(0x00D9_7706).into(),
-                        ReleaseTone::Normal => theme.accent_text,
-                    };
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .bg(color.opacity(0.12))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color)
-                        .whitespace_nowrap()
-                        .child(label)
-                } else {
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .bg(theme.surface.opacity(0.65))
-                        .border_1()
-                        .border_color(theme.border.opacity(0.6))
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted.opacity(0.6))
-                        .whitespace_nowrap()
-                        .child("未设置发布日期")
-                }),
-        )
-        .child(render_project_progress_footer(summary, accent, theme))
+        .when(version_badge.is_some() || release_badge.is_some(), |el| {
+            el.child(
+                div()
+                    .pl(px(18.0))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .when_some(version_badge, |row, version| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme.text_secondary)
+                                .child(version),
+                        )
+                    })
+                    .when(
+                        version_badge_option(&project.current_version, &project.next_version)
+                            && release_badge.is_some(),
+                        |row| row.child(div().text_color(theme.text_muted).child("·")),
+                    )
+                    .when_some(release_badge, |row, (label, tone)| {
+                        let color = match tone {
+                            ReleaseTone::Overdue => theme.danger,
+                            ReleaseTone::Soon => theme.warning.text,
+                            ReleaseTone::Normal => theme.accent_text,
+                        };
+                        row.child(div().min_w_0().truncate().text_color(color).child(label))
+                    }),
+            )
+        })
+        .when(summary.total_tasks > 0, |el| {
+            el.child(render_project_progress_footer(summary, accent, theme))
+        })
+}
+
+fn version_badge_option(current: &str, next: &str) -> bool {
+    format_version_badge(current, next).is_some()
 }
 
 fn render_project_progress_footer(summary: ProjectTaskSummary, accent: Hsla, theme: Theme) -> Div {
@@ -387,21 +364,16 @@ fn render_project_progress_footer(summary: ProjectTaskSummary, accent: Hsla, the
     } else {
         0.0
     };
-    let progress_label = if summary.total_tasks > 0 {
-        format!("{}/{} 已完成", summary.done_tasks, summary.total_tasks)
-    } else {
-        "暂无任务".to_string()
-    };
+    let progress_label = format!("{}/{} 已完成", summary.done_tasks, summary.total_tasks);
 
     div()
         .pl(px(18.0))
-        .pt_0p5()
         .flex()
-        .flex_col()
-        .gap_1()
+        .items_center()
+        .gap_2()
         .child(
             div()
-                .w_full()
+                .flex_1()
                 .h(px(3.0))
                 .rounded_full()
                 .bg(theme.border)
@@ -410,28 +382,24 @@ fn render_project_progress_footer(summary: ProjectTaskSummary, accent: Hsla, the
         )
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(10.5))
-                .text_color(if summary.total_tasks > 0 {
-                    theme.text_muted
-                } else {
-                    theme.text_muted.opacity(0.6)
-                })
-                .child(progress_label)
-                .when(summary.open_p0_tasks > 0, |el| {
-                    el.child(
-                        div()
-                            .px_1()
-                            .rounded(px(3.0))
-                            .bg(theme.danger.opacity(0.14))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.danger)
-                            .child(format!("P0 ×{}", summary.open_p0_tasks)),
-                    )
-                }),
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child(progress_label),
         )
+        .when(summary.open_p0_tasks > 0, |el| {
+            el.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .bg(theme.danger.opacity(0.14))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.danger)
+                    .child(format!("P0 ×{}", summary.open_p0_tasks)),
+            )
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -471,6 +439,7 @@ fn format_release_countdown(release_date: SimpleDate) -> (String, ReleaseTone) {
 
 fn render_project_row_actions(
     project_id: ProjectId,
+    group_name: SharedString,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
@@ -478,14 +447,16 @@ fn render_project_row_actions(
 
     div()
         .id(("edit-project", raw_id))
-        .h(px(20.0))
-        .px_1p5()
+        .size(px(24.0))
         .flex_shrink_0()
         .flex()
         .items_center()
-        .rounded(px(4.0))
-        .text_size(px(11.0))
+        .justify_center()
+        .rounded(px(5.0))
+        .text_size(px(13.0))
         .text_color(theme.text_secondary)
+        .opacity(0.0)
+        .group_hover(group_name, |style| style.opacity(1.0))
         .cursor_pointer()
         .hover(move |s| s.bg(theme.surface).text_color(theme.text_primary))
         .active(move |s| s.bg(theme.surface_active))
@@ -496,38 +467,7 @@ fn render_project_row_actions(
                 this.open_edit_project_form(project_id, window, cx);
             }),
         )
-        .child("编辑")
-}
-
-struct DragProjectPreview {
-    name: SharedString,
-    color_hex: u32,
-}
-
-impl Render for DragProjectPreview {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
-        let accent: Hsla = rgb(self.color_hex).into();
-        div()
-            .px_3()
-            .py_1p5()
-            .rounded(px(8.0))
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.accent)
-            .shadow_md()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().size(px(9.0)).rounded_full().bg(accent))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_primary)
-                    .child(self.name.clone()),
-            )
-    }
+        .child("···")
 }
 
 fn render_expanded_project_card(
@@ -585,7 +525,7 @@ fn render_expanded_project_card(
                         .child(div().size(px(10.0)).rounded_full().bg(accent))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
                                 .child(title),
@@ -616,6 +556,14 @@ fn render_expanded_project_card(
             form.name_input.clone(),
             theme,
         ))
+        .when_some(form.error.clone(), |el, error| {
+            el.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.danger)
+                    .child(error),
+            )
+        })
         .child(render_form_field(
             "项目描述",
             form.desc_input.clone(),
@@ -671,7 +619,7 @@ fn render_expanded_project_card(
                         )
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(13.0))
                                 .text_color(if release_date.is_some() {
                                     theme.text_primary
                                 } else {
@@ -739,7 +687,7 @@ fn render_expanded_project_card(
                                 .items_center()
                                 .rounded(px(7.0))
                                 .bg(theme.accent_fill)
-                                .text_size(px(12.5))
+                                .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(0x00FF_FFFF))
                                 .cursor_pointer()
@@ -763,7 +711,7 @@ fn render_expanded_project_card(
                                 .rounded(px(7.0))
                                 .border_1()
                                 .border_color(theme.border)
-                                .text_size(px(12.5))
+                                .text_size(px(13.0))
                                 .text_color(theme.text_secondary)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(theme.surface_hover))
@@ -791,15 +739,16 @@ fn render_expanded_project_card(
                                 .flex()
                                 .items_center()
                                 .rounded(px(7.0))
-                                .text_size(px(12.5))
+                                .text_size(px(13.0))
                                 .text_color(theme.danger)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(theme.surface_hover))
                                 .active(move |s| s.bg(theme.surface_active))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _event, _window, cx| {
-                                        this.delete_project(edit_id, cx);
+                                    cx.listener(move |this, _event, window, cx| {
+                                        cx.stop_propagation();
+                                        this.request_delete_project(edit_id, window, cx);
                                     }),
                                 )
                                 .child("删除"),
@@ -912,7 +861,7 @@ fn render_inline_release_calendar(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.0))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child(*label)

@@ -1,23 +1,29 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
-use flux_config::AppState;
+use flux_config::{AppState, WindowGeometry};
 use flux_core::{
     AppPaths, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
-    ProjectTaskSummary, SimpleDate, StageAction, StageId, TaskId, TaskPriority, TaskStatus,
-    UpdateProject, UpdateStage, UpdateStagePlan, UpdateStageWait, UpdateTask, format_assignees,
-    now_unix_seconds, parse_assignees, unix_day_start,
+    ProjectTaskSummary, SimpleDate, StageAction, StageId, StageKey, TaskId, TaskPriority,
+    TaskStatus, UpdateProject, UpdateStage, UpdateStagePlan, UpdateStageWait, UpdateTask,
+    format_assignees, now_unix_seconds, parse_assignees, unix_day_start,
 };
 use flux_storage::{Database, ProjectRepository, TaskRepository};
 use gpui::{
-    Context, Entity, Focusable, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, ScrollHandle, SharedString, Subscription, Window, div, point, prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString, Subscription,
+    Task, Window, div, point, prelude::*, px,
 };
 use tracing::error;
 
-use crate::actions::{NewProjectAction, NewTaskAction, ToggleSidebar};
-use crate::gantt::render_gantt;
+use crate::Theme;
+use crate::actions::{
+    FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction, NewTaskAction, TimelineDayAction,
+    TimelineMonthAction, TimelineWeekAction, ToggleSidebar, ZoomWindow,
+};
+use crate::gantt::{render_confirm_dialog, render_gantt};
 use crate::sidebar::render_sidebar;
 use crate::text_input::{TextInput, TextInputEvent};
 
@@ -47,6 +53,41 @@ const MAX_TABLE_PANE_WIDTH: f32 = 1200.0;
 
 pub(crate) const DAY_COLUMN_WIDTH: f32 = 52.0;
 
+/// Time-scale density for the timeline axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TimelineScale {
+    #[default]
+    Day,
+    Week,
+    Month,
+}
+
+impl TimelineScale {
+    pub(crate) const fn day_width(self) -> f32 {
+        match self {
+            Self::Day => DAY_COLUMN_WIDTH,
+            Self::Week => 16.0,
+            Self::Month => 5.0,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "week" => Self::Week,
+            "month" => Self::Month,
+            _ => Self::Day,
+        }
+    }
+}
+
 pub(crate) enum ProjectFormMode {
     Create,
     Edit(ProjectId),
@@ -61,6 +102,7 @@ pub(crate) struct ProjectFormState {
     pub next_release_date: Option<SimpleDate>,
     pub release_picker_month: Option<SimpleDate>,
     pub color_hex: u32,
+    pub error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -182,6 +224,7 @@ pub(crate) struct ActiveDatePicker {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TaskContextMenu {
     pub task_id: TaskId,
+    pub date: SimpleDate,
     pub position: Point<Pixels>,
 }
 
@@ -232,6 +275,54 @@ pub(crate) struct DuplicateTaskPrompt {
     pub payload: NewTask,
     pub existing_task_id: TaskId,
     pub existing_title: String,
+}
+
+/// Drag mode for directly moving or resizing a task bar on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarDragMode {
+    Move,
+    ResizeStart,
+    ResizeEnd,
+}
+
+/// Active drag state for a task bar move/resize gesture.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BarDragState {
+    pub task_id: TaskId,
+    pub mode: BarDragMode,
+    pub start_x: f32,
+    pub original_start: SimpleDate,
+    pub original_end: SimpleDate,
+    pub current_start: SimpleDate,
+    pub current_end: SimpleDate,
+}
+
+/// Destructive action awaiting confirmation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ConfirmAction {
+    DeleteProject(ProjectId),
+    DeleteTask(TaskId),
+    DeleteStage {
+        task_id: TaskId,
+        stage_id: StageId,
+    },
+    RollbackStage {
+        task_id: TaskId,
+        target_stage_id: StageId,
+    },
+    ResetStage {
+        task_id: TaskId,
+        stage_id: StageId,
+    },
+}
+
+/// Modal confirmation dialog shown before irreversible operations.
+#[derive(Debug, Clone)]
+pub(crate) struct ConfirmDialog {
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub action: ConfirmAction,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -285,11 +376,71 @@ pub struct WorkspaceView {
     pub(crate) timeline_origin_x: Rc<Cell<f32>>,
     pub(crate) duplicate_prompt: Option<DuplicateTaskPrompt>,
     pub(crate) status_message: Option<String>,
+    pub(crate) timeline_scale: TimelineScale,
+    pub(crate) search_input: Entity<TextInput>,
+    pub(crate) search_query: String,
+    pub(crate) filter_priority: Option<TaskPriority>,
+    pub(crate) filter_stage: Option<StageKey>,
+    pub(crate) filter_assignee: Option<String>,
+    pub(crate) filter_risky_only: bool,
+    pub(crate) filter_menu_open: Option<Point<Pixels>>,
+    pub(crate) confirm_dialog: Option<ConfirmDialog>,
+    pub(crate) bar_drag: Option<BarDragState>,
+    pub(crate) hover_anchor: Point<Pixels>,
+    pub(crate) hover_pending_task: Option<TaskId>,
+    pub(crate) hover_task_timer: Option<Task<()>>,
+    pub(crate) focus_handle: FocusHandle,
+    _search_subscriptions: Vec<Subscription>,
+    appearance_subscription: Option<Subscription>,
+    window_bounds_subscription: Option<Subscription>,
+    persist_task: Option<Task<()>>,
 }
 
 impl WorkspaceView {
     /// Creates the workspace view and triggers asynchronous initial loading from SQLite.
     pub fn new(db: Database, paths: AppPaths, state: AppState, cx: &mut Context<'_, Self>) -> Self {
+        let sidebar_visible = state.sidebar_visible.unwrap_or(true);
+        let sidebar_width = state
+            .sidebar_width
+            .unwrap_or(DEFAULT_SIDEBAR_WIDTH)
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        let mut col_widths = state.col_widths.unwrap_or(DEFAULT_COL_WIDTHS);
+        for (width, min) in col_widths.iter_mut().zip(MIN_COL_WIDTHS.iter()) {
+            *width = width.clamp(*min, MAX_COL_WIDTH);
+        }
+        let mut col_visible = state.col_visible.unwrap_or(DEFAULT_COL_VISIBLE);
+        col_visible[0] = true;
+        let default_pane_width: f32 = col_widths
+            .iter()
+            .zip(col_visible.iter())
+            .filter_map(|(&w, &visible)| visible.then_some(w))
+            .sum();
+        let table_pane_width = state
+            .table_pane_width
+            .unwrap_or(default_pane_width)
+            .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+        let timeline_scale = state
+            .timeline_scale
+            .as_deref()
+            .map_or(TimelineScale::Day, TimelineScale::parse);
+        let search_input = cx.new(|cx| TextInput::new("搜索任务…", cx));
+        let mut search_subscriptions = Vec::new();
+        search_subscriptions.push(cx.observe(&search_input, |this, input, cx| {
+            let query = input.read(cx).value().to_string();
+            if this.search_query != query {
+                this.search_query = query;
+                cx.notify();
+            }
+        }));
+        search_subscriptions.push(cx.subscribe(&search_input, |this, input, event, cx| {
+            if matches!(event, TextInputEvent::Cancel) {
+                input.update(cx, |input, cx| input.set_value("", cx));
+                if !this.search_query.is_empty() {
+                    this.search_query.clear();
+                    cx.notify();
+                }
+            }
+        }));
         let view = Self {
             project_repo: ProjectRepository::new(db.clone()),
             task_repo: TaskRepository::new(db),
@@ -300,14 +451,10 @@ impl WorkspaceView {
             selected_project_id: None,
             tasks: Vec::new(),
             selected_task_id: None,
-            sidebar_visible: true,
-            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_visible,
+            sidebar_width,
             resizing_sidebar: None,
-            table_pane_width: DEFAULT_COL_WIDTHS
-                .iter()
-                .zip(DEFAULT_COL_VISIBLE.iter())
-                .filter_map(|(&w, &visible)| visible.then_some(w))
-                .sum(),
+            table_pane_width,
             resizing_split: None,
             table_h_scroll: ScrollHandle::new(),
             task_v_scroll: ScrollHandle::new(),
@@ -318,8 +465,8 @@ impl WorkspaceView {
             hovered_timeline_task: None,
             hovered_wait_stage: None,
             last_mouse_pos: Point::default(),
-            col_widths: DEFAULT_COL_WIDTHS,
-            col_visible: DEFAULT_COL_VISIBLE,
+            col_widths,
+            col_visible,
             column_picker_open: None,
             resizing_col: None,
             project_form: None,
@@ -337,9 +484,107 @@ impl WorkspaceView {
             timeline_origin_x: Rc::new(Cell::new(0.0)),
             duplicate_prompt: None,
             status_message: None,
+            timeline_scale,
+            search_input,
+            search_query: String::new(),
+            filter_priority: None,
+            filter_stage: None,
+            filter_assignee: None,
+            filter_risky_only: false,
+            filter_menu_open: None,
+            confirm_dialog: None,
+            bar_drag: None,
+            hover_anchor: Point::default(),
+            hover_pending_task: None,
+            hover_task_timer: None,
+            focus_handle: cx.focus_handle(),
+            _search_subscriptions: search_subscriptions,
+            appearance_subscription: None,
+            window_bounds_subscription: None,
+            persist_task: None,
         };
         view.bootstrap_data(cx);
         view
+    }
+
+    /// Stores the live system-appearance observer subscription owned by the workspace.
+    pub fn set_appearance_subscription(&mut self, subscription: Subscription) {
+        self.appearance_subscription = Some(subscription);
+    }
+
+    /// Current horizontal pixels per day based on the active timeline scale.
+    pub(crate) fn day_width(&self) -> f32 {
+        self.timeline_scale.day_width()
+    }
+
+    /// Returns tasks matching the active search query and filter controls.
+    pub(crate) fn visible_tasks(&self) -> Vec<&GanttTask> {
+        self.tasks
+            .iter()
+            .filter(|task| self.task_matches_filters(task))
+            .collect()
+    }
+
+    /// Whether any search/filter control is narrowing the task list.
+    pub(crate) fn filters_active(&self) -> bool {
+        !self.search_query.trim().is_empty()
+            || self.filter_priority.is_some()
+            || self.filter_stage.is_some()
+            || self.filter_assignee.is_some()
+            || self.filter_risky_only
+    }
+
+    fn task_matches_filters(&self, task: &GanttTask) -> bool {
+        let query = self.search_query.trim().to_lowercase();
+        if !query.is_empty() {
+            let haystack = format!(
+                "{} {}",
+                task.title.to_lowercase(),
+                format_assignees(&task.assignees).to_lowercase()
+            );
+            if !haystack.contains(&query) {
+                return false;
+            }
+        }
+        if let Some(priority) = self.filter_priority
+            && task.priority != priority
+        {
+            return false;
+        }
+        if let Some(stage_key) = self.filter_stage {
+            let current_key = task.current_stage().map(|stage| stage.stage_key);
+            if current_key != Some(stage_key) {
+                return false;
+            }
+        }
+        if let Some(assignee) = &self.filter_assignee
+            && !task
+                .assignees
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(assignee))
+        {
+            return false;
+        }
+        !self.filter_risky_only || task.is_launch_at_risk()
+    }
+
+    /// Persists the current workspace layout state to `state.json`.
+    pub(crate) fn persist_ui_state(&mut self, cx: &mut Context<'_, Self>) {
+        self.state.sidebar_visible = Some(self.sidebar_visible);
+        self.state.sidebar_width = Some(self.sidebar_width);
+        self.state.table_pane_width = Some(self.table_pane_width);
+        self.state.col_widths = Some(self.col_widths);
+        self.state.col_visible = Some(self.col_visible);
+        self.state.timeline_scale = Some(self.timeline_scale.as_str().to_string());
+        let state_snapshot = self.state.clone();
+        let state_path = self.paths.state_file();
+        let executor = cx.background_executor().clone();
+        self.persist_task = Some(cx.background_executor().spawn(async move {
+            executor.timer(Duration::from_millis(250)).await;
+            if let Err(err) = state_snapshot.save(&state_path) {
+                error!(error = %err, "failed to persist state.json");
+            }
+        }));
     }
 
     /// Returns the currently selected project, if any.
@@ -382,7 +627,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to load projects from sqlite");
-                        this.status_message = Some(format!("加载数据失败: {err}"));
+                        this.status_message = Some("加载数据失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -413,6 +658,9 @@ impl WorkspaceView {
         self.clear_all_popovers();
         self.active_cell_edit = None;
         self.status_message = None;
+        self.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
+        let cur = self.timeline_h_scroll.offset();
+        self.timeline_h_scroll.set_offset(point(cur.x, px(0.0)));
         self.persist_selected_project(project_id, cx);
         self.reload_tasks_for(project_id, cx);
         cx.notify();
@@ -426,6 +674,7 @@ impl WorkspaceView {
         self.context_menu = None;
         self.column_picker_open = None;
         self.date_cell_menu = None;
+        self.filter_menu_open = None;
     }
 
     pub(crate) fn toggle_column_picker(
@@ -473,6 +722,7 @@ impl WorkspaceView {
         let cur_scroll = (-f32::from(self.table_h_scroll.offset().x)).clamp(0.0, max_scroll);
         self.table_h_scroll
             .set_offset(point(px(-cur_scroll), px(0.0)));
+        self.persist_ui_state(cx);
         cx.notify();
     }
 
@@ -496,7 +746,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to load tasks for project");
-                        this.status_message = Some(format!("加载任务失败: {err}"));
+                        this.status_message = Some("加载任务失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -507,16 +757,7 @@ impl WorkspaceView {
 
     fn persist_selected_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
         self.state.last_project_id = Some(project_id.as_i64());
-        let state_snapshot = self.state.clone();
-        let state_path = self.paths.state_file();
-
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = state_snapshot.save(&state_path) {
-                    error!(error = %err, "failed to persist state.json");
-                }
-            })
-            .detach();
+        self.persist_ui_state(cx);
     }
 
     pub(crate) fn open_create_project_form(
@@ -648,6 +889,7 @@ impl WorkspaceView {
             next_release_date,
             release_picker_month: None,
             color_hex,
+            error: None,
             _subscriptions: subs,
         });
         cx.notify();
@@ -724,13 +966,20 @@ impl WorkspaceView {
         let Some(form) = &self.project_form else {
             return;
         };
-
         let name = form.name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.status_message = Some("项目名称不能为空".into());
+            if let Some(form) = &mut self.project_form {
+                form.error = Some("项目名称不能为空".into());
+            }
             cx.notify();
             return;
         }
+        if let Some(form) = &mut self.project_form {
+            form.error = None;
+        }
+        let Some(form) = &self.project_form else {
+            return;
+        };
         let description = form.desc_input.read(cx).value().trim().to_string();
         let current_version = form
             .current_version_input
@@ -775,7 +1024,7 @@ impl WorkspaceView {
                             }
                             Err(err) => {
                                 error!(error = %err, "failed to create project");
-                                this.status_message = Some(format!("创建项目失败: {err}"));
+                                this.status_message = Some("创建项目失败，请重试".into());
                             }
                         }
                         cx.notify();
@@ -810,7 +1059,7 @@ impl WorkspaceView {
                             }
                             Err(err) => {
                                 error!(error = %err, "failed to update project");
-                                this.status_message = Some(format!("更新项目失败: {err}"));
+                                this.status_message = Some("更新项目失败，请重试".into());
                             }
                         }
                         cx.notify();
@@ -858,7 +1107,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to delete project");
-                        this.status_message = Some(format!("删除项目失败: {err}"));
+                        this.status_message = Some("删除项目失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -899,7 +1148,7 @@ impl WorkspaceView {
             if let Err(err) = result {
                 error!(error = %err, "failed to persist project order");
                 let _ = this.update(cx, |this, cx| {
-                    this.status_message = Some(format!("保存排序失败: {err}"));
+                    this.status_message = Some("保存排序失败，请重试".into());
                     cx.notify();
                 });
             }
@@ -910,6 +1159,74 @@ impl WorkspaceView {
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<'_, Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        self.persist_ui_state(cx);
+        cx.notify();
+    }
+
+    /// Switches the timeline density while preserving the left-most visible date.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub(crate) fn set_timeline_scale(&mut self, scale: TimelineScale, cx: &mut Context<'_, Self>) {
+        if self.timeline_scale == scale {
+            return;
+        }
+        let old_width = self.day_width();
+        let offset = self.timeline_h_scroll.offset();
+        let old_scroll = (-f32::from(offset.x)).max(0.0);
+        let viewed_days = (old_scroll / old_width).round() as i64;
+        self.timeline_scale = scale;
+        let new_width = self.day_width();
+        let (_, total_days) = self.compute_timeline_window();
+        let total_w = (total_days as f32) * new_width;
+        let max_scroll = (total_w - 240.0).max(0.0);
+        let next_scroll = ((viewed_days as f32) * new_width).clamp(0.0, max_scroll);
+        self.timeline_h_scroll
+            .set_offset(point(px(-next_scroll), offset.y));
+        self.persist_ui_state(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_filter_menu(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.filter_menu_open.is_some() {
+            self.filter_menu_open = None;
+        } else {
+            self.clear_all_popovers();
+            self.filter_menu_open = Some(position);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_task_filters(&mut self, cx: &mut Context<'_, Self>) {
+        self.filter_priority = None;
+        self.filter_stage = None;
+        self.filter_assignee = None;
+        self.filter_risky_only = false;
+        self.search_query.clear();
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        cx.notify();
+    }
+
+    pub(crate) fn all_assignees(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for task in &self.tasks {
+            for assignee in &task.assignees {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(assignee)) {
+                    names.push(assignee.clone());
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    pub(crate) fn close_inspector(&mut self, cx: &mut Context<'_, Self>) {
+        self.selected_task_id = None;
+        self.selected_date_cell = None;
+        self.date_cell_menu = None;
         cx.notify();
     }
 
@@ -1373,7 +1690,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to create task");
-                        this.status_message = Some(format!("创建任务失败: {err}"));
+                        this.status_message = Some("创建任务失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -1497,6 +1814,7 @@ impl WorkspaceView {
         let total = self.total_table_columns_width();
         self.table_pane_width = total.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         self.table_h_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.persist_ui_state(cx);
         cx.notify();
     }
 
@@ -1589,13 +1907,15 @@ impl WorkspaceView {
         {
             let row_y = (idx as f32) * 40.0;
             self.task_v_scroll.set_offset(point(px(0.0), px(-row_y)));
+            let timeline_offset = self.timeline_h_scroll.offset();
+            self.timeline_h_scroll
+                .set_offset(point(timeline_offset.x, px(-row_y)));
 
             let (timeline_start, _) = self.compute_timeline_window();
             let focus_date = task.start_date.add_days(-1);
             let offset_days = timeline_start.days_between(focus_date).max(0);
-            let scroll_x = (offset_days as f32) * DAY_COLUMN_WIDTH;
-            self.timeline_h_scroll
-                .set_offset(point(px(-scroll_x), px(0.0)));
+            let scroll_x = (offset_days as f32) * self.day_width();
+            self.set_timeline_horizontal_scroll(scroll_x);
         }
 
         cx.notify();
@@ -1731,6 +2051,7 @@ impl WorkspaceView {
     pub(crate) fn open_task_context_menu(
         &mut self,
         task_id: TaskId,
+        date: SimpleDate,
         position: Point<Pixels>,
         cx: &mut Context<'_, Self>,
     ) {
@@ -1744,7 +2065,11 @@ impl WorkspaceView {
         self.selected_task_id = Some(task_id);
         self.selected_date_cell = None;
         self.date_cell_menu = None;
-        self.context_menu = Some(TaskContextMenu { task_id, position });
+        self.context_menu = Some(TaskContextMenu {
+            task_id,
+            date,
+            position,
+        });
         cx.notify();
     }
 
@@ -1830,7 +2155,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to initialize task stages");
-                        this.status_message = Some(format!("初始化交付阶段失败: {err}"));
+                        this.status_message = Some("初始化交付阶段失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -2207,7 +2532,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to update task stage");
-                        this.status_message = Some(format!("更新阶段失败: {err}"));
+                        this.status_message = Some("更新阶段失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -2252,7 +2577,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to update stage expected delivery");
-                        this.status_message = Some(format!("更新期望交付失败: {err}"));
+                        this.status_message = Some("更新期望交付失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -2296,7 +2621,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to update stage wait info");
-                        this.status_message = Some(format!("更新等待信息失败: {err}"));
+                        this.status_message = Some("更新等待信息失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -2506,7 +2831,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to update task stage");
-                        this.status_message = Some(format!("更新阶段失败: {err}"));
+                        this.status_message = Some("更新阶段失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -2551,7 +2876,7 @@ impl WorkspaceView {
             if let Err(err) = result {
                 error!(error = %err, "failed to persist task order");
                 let _ = this.update(cx, |this, cx| {
-                    this.status_message = Some(format!("保存任务排序失败: {err}"));
+                    this.status_message = Some("保存任务排序失败，请重试".into());
                     cx.notify();
                 });
             }
@@ -2589,7 +2914,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to create task");
-                        this.status_message = Some(format!("创建任务失败: {err}"));
+                        this.status_message = Some("创建任务失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -2631,13 +2956,250 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to update task");
-                        this.status_message = Some(format!("更新任务失败: {err}"));
+                        this.status_message = Some("更新任务失败，请重试".into());
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn begin_new_task(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.selected_project_id.is_none() {
+            return;
+        }
+        if self.filters_active() {
+            self.clear_task_filters(cx);
+        }
+        self.begin_blank_row_edit(0, window, cx);
+    }
+
+    pub(crate) fn duplicate_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let payload = NewTask {
+            project_id,
+            title: format!("{} 副本", task.title),
+            priority: task.priority,
+            assignees: task.assignees.clone(),
+            dependencies: task.dependencies.clone(),
+            expected_launch_date: task.expected_launch_date,
+            start_date: task.start_date,
+            test_submit_date: task.test_submit_date,
+            end_date: task.end_date,
+            status: task.status,
+        };
+        self.create_task_async(project_id, payload, cx);
+    }
+
+    pub(crate) fn request_delete_project(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned() else {
+            return;
+        };
+        let task_count = self
+            .project_summaries
+            .get(&project_id)
+            .map_or(0, |summary| summary.total_tasks);
+        let message = if task_count > 0 {
+            format!(
+                "确定删除项目「{}」及其中的 {task_count} 个任务？此操作无法撤销。",
+                project.name
+            )
+        } else {
+            format!("确定删除项目「{}」？此操作无法撤销。", project.name)
+        };
+        self.open_confirm_dialog(
+            ConfirmDialog {
+                title: "删除项目".into(),
+                message,
+                confirm_label: "删除项目".into(),
+                action: ConfirmAction::DeleteProject(project_id),
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn request_delete_task(
+        &mut self,
+        task_id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let message = format!(
+            "确定删除任务「{}」？其交付阶段记录将一并删除，此操作无法撤销。",
+            task.title
+        );
+        self.open_confirm_dialog(
+            ConfirmDialog {
+                title: "删除任务".into(),
+                message,
+                confirm_label: "删除任务".into(),
+                action: ConfirmAction::DeleteTask(task_id),
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn request_delete_stage_from_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(editor) = &self.stage_editor else {
+            return;
+        };
+        let task_id = editor.task_id;
+        let stage_id = editor.stage_id;
+        let task_title = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .map_or_default(|task| task.title.clone());
+        let stage_label = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .and_then(|task| task.stages.iter().find(|stage| stage.id == stage_id))
+            .map_or_default(|stage| stage.stage_key.label().to_string());
+        self.open_confirm_dialog(
+            ConfirmDialog {
+                title: "删除阶段".into(),
+                message: format!(
+                    "确定删除任务「{task_title}」的「{stage_label}」阶段？此操作无法撤销。"
+                ),
+                confirm_label: "删除阶段".into(),
+                action: ConfirmAction::DeleteStage { task_id, stage_id },
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn request_rollback_to_task_stage(
+        &mut self,
+        task_id: TaskId,
+        target_stage_id: StageId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let Some(target) = task.stages.iter().find(|stage| stage.id == target_stage_id) else {
+            return;
+        };
+        let message = format!(
+            "确定将任务「{}」回退到「{}」阶段？后续阶段进度将被重置，此操作无法撤销。",
+            task.title,
+            target.stage_key.label()
+        );
+        self.open_confirm_dialog(
+            ConfirmDialog {
+                title: "回退阶段".into(),
+                message,
+                confirm_label: "回退阶段".into(),
+                action: ConfirmAction::RollbackStage {
+                    task_id,
+                    target_stage_id,
+                },
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn request_reset_task_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let Some(stage) = task.stages.iter().find(|stage| stage.id == stage_id) else {
+            return;
+        };
+        let message = format!(
+            "确定将任务「{}」的「{}」阶段重置为未开始？当前进度将丢失，此操作无法撤销。",
+            task.title,
+            stage.stage_key.label()
+        );
+        self.open_confirm_dialog(
+            ConfirmDialog {
+                title: "重置阶段".into(),
+                message,
+                confirm_label: "重置阶段".into(),
+                action: ConfirmAction::ResetStage { task_id, stage_id },
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn open_confirm_dialog(
+        &mut self,
+        dialog: ConfirmDialog,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.clear_all_popovers();
+        self.stage_adjust_prompt = None;
+        self.context_menu = None;
+        self.confirm_dialog = Some(dialog);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_confirm_dialog(&mut self, cx: &mut Context<'_, Self>) {
+        if self.confirm_dialog.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn accept_confirm_dialog(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(dialog) = self.confirm_dialog.take() else {
+            return;
+        };
+        match dialog.action {
+            ConfirmAction::DeleteProject(project_id) => self.delete_project(project_id, cx),
+            ConfirmAction::DeleteTask(task_id) => self.delete_task(task_id, cx),
+            ConfirmAction::DeleteStage { task_id, stage_id } => {
+                let matches_editor = self
+                    .stage_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.task_id == task_id && editor.stage_id == stage_id);
+                if matches_editor {
+                    self.delete_stage_from_editor(cx);
+                } else {
+                    self.apply_stage_action_async(task_id, StageAction::Delete { stage_id }, cx);
+                }
+            }
+            ConfirmAction::RollbackStage {
+                task_id,
+                target_stage_id,
+            } => self.rollback_to_task_stage(task_id, target_stage_id, cx),
+            ConfirmAction::ResetStage { task_id, stage_id } => {
+                self.reset_current_task_stage(task_id, stage_id, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -2672,7 +3234,7 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to delete task");
-                        this.status_message = Some(format!("删除任务失败: {err}"));
+                        this.status_message = Some("删除任务失败，请重试".into());
                     }
                 }
                 cx.notify();
@@ -2770,7 +3332,7 @@ impl WorkspaceView {
     fn apply_tasks_and_adapt_timeline(&mut self, new_tasks: Vec<GanttTask>) {
         let (old_start, _) = self.compute_timeline_window();
         let old_scroll_x = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
-        let viewed_days = (old_scroll_x / DAY_COLUMN_WIDTH).round() as i64;
+        let viewed_days = (old_scroll_x / self.day_width()).round() as i64;
         let viewed_date = old_start.add_days(viewed_days);
 
         self.tasks = new_tasks;
@@ -2782,11 +3344,10 @@ impl WorkspaceView {
 
         let (new_start, new_total_days) = self.compute_timeline_window();
         let new_offset_days = new_start.days_between(viewed_date).max(0);
-        let new_total_w = (new_total_days as f32) * DAY_COLUMN_WIDTH;
+        let new_total_w = (new_total_days as f32) * self.day_width();
         let max_scroll = (new_total_w - 240.0).max(0.0);
-        let next_scroll = ((new_offset_days as f32) * DAY_COLUMN_WIDTH).clamp(0.0, max_scroll);
-        self.timeline_h_scroll
-            .set_offset(point(px(-next_scroll), px(0.0)));
+        let next_scroll = ((new_offset_days as f32) * self.day_width()).clamp(0.0, max_scroll);
+        self.set_timeline_horizontal_scroll(next_scroll);
     }
 
     pub(crate) fn set_hovered_wait_stage(
@@ -2811,16 +3372,45 @@ impl WorkspaceView {
         &mut self,
         task_id: TaskId,
         hovered: bool,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if hovered {
-            if self.hovered_timeline_task != Some(task_id) {
-                self.hovered_timeline_task = Some(task_id);
+            if self.hovered_timeline_task == Some(task_id)
+                || self.hover_pending_task == Some(task_id)
+            {
+                return;
+            }
+            self.hover_pending_task = Some(task_id);
+            self.hovered_timeline_task = None;
+            self.hover_anchor = window.mouse_position();
+            self.hover_task_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.hover_pending_task == Some(task_id) {
+                        this.hover_pending_task = None;
+                        this.hovered_timeline_task = Some(task_id);
+                        cx.notify();
+                    }
+                });
+            }));
+            cx.notify();
+        } else {
+            let mut changed = false;
+            if self.hover_pending_task == Some(task_id) {
+                self.hover_pending_task = None;
+                self.hover_task_timer = None;
+                changed = true;
+            }
+            if self.hovered_timeline_task == Some(task_id) {
+                self.hovered_timeline_task = None;
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
-        } else if self.hovered_timeline_task == Some(task_id) {
-            self.hovered_timeline_task = None;
-            cx.notify();
         }
     }
 
@@ -2832,9 +3422,8 @@ impl WorkspaceView {
         let default_left = compute_default_left_date(today, earliest_start);
         let (timeline_start, _) = self.compute_timeline_window();
         let offset_days = timeline_start.days_between(default_left).max(0);
-        let scroll_x = (offset_days as f32) * DAY_COLUMN_WIDTH;
-        self.timeline_h_scroll
-            .set_offset(point(px(-scroll_x), px(0.0)));
+        let scroll_x = (offset_days as f32) * self.day_width();
+        self.set_timeline_horizontal_scroll(scroll_x);
     }
 
     pub(crate) fn start_timeline_pan(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
@@ -2855,6 +3444,59 @@ impl WorkspaceView {
 
     pub(crate) fn jump_timeline_to_today(&mut self, cx: &mut Context<'_, Self>) {
         self.scroll_timeline_to_default();
+        cx.notify();
+    }
+
+    fn set_timeline_horizontal_scroll(&self, next_scroll: f32) {
+        let offset = self.timeline_h_scroll.offset();
+        self.timeline_h_scroll
+            .set_offset(point(px(-next_scroll), offset.y));
+    }
+
+    /// Handles vertical scrolling in the left task table and mirrors it to the timeline.
+    pub(crate) fn on_task_table_scroll(&mut self, cx: &mut Context<'_, Self>) {
+        let y = self.task_v_scroll.offset().y;
+        let current = self.timeline_h_scroll.offset();
+        if current.y != y {
+            self.timeline_h_scroll.set_offset(point(current.x, y));
+        }
+        cx.notify();
+    }
+
+    /// Handles scrolling in the timeline pane and mirrors the vertical offset to the table.
+    pub(crate) fn on_timeline_scroll(&mut self, cx: &mut Context<'_, Self>) {
+        let offset = self.timeline_h_scroll.offset();
+        let current = self.task_v_scroll.offset();
+        if current.y != offset.y {
+            self.task_v_scroll.set_offset(point(current.x, offset.y));
+        }
+        cx.notify();
+    }
+
+    /// Starts dragging a task bar (move body, or resize from an edge handle).
+    pub(crate) fn start_bar_drag(
+        &mut self,
+        task_id: TaskId,
+        mode: BarDragMode,
+        start_x: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
+            return;
+        };
+        let original_start = task.start_date;
+        let original_end = task.end_date.max(task.start_date);
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+        self.bar_drag = Some(BarDragState {
+            task_id,
+            mode,
+            start_x,
+            original_start,
+            original_end,
+            current_start: original_start,
+            current_end: original_end,
+        });
         cx.notify();
     }
 
@@ -2879,13 +3521,43 @@ impl WorkspaceView {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         self.last_mouse_pos = event.position;
         let current_x: f32 = event.position.x.into();
+        let viewport_width = f32::from(window.viewport_size().width);
+        if let Some(mut drag) = self.bar_drag {
+            let day_width = self.day_width();
+            let delta_days = ((current_x - drag.start_x) / day_width).round() as i64;
+            let (start, end) = match drag.mode {
+                BarDragMode::Move => (
+                    drag.original_start.add_days(delta_days),
+                    drag.original_end.add_days(delta_days),
+                ),
+                BarDragMode::ResizeStart => (
+                    drag.original_start
+                        .add_days(delta_days)
+                        .min(drag.original_end),
+                    drag.original_end,
+                ),
+                BarDragMode::ResizeEnd => (
+                    drag.original_start,
+                    drag.original_end
+                        .add_days(delta_days)
+                        .max(drag.original_start),
+                ),
+            };
+            if start != drag.current_start || end != drag.current_end {
+                drag.current_start = start;
+                drag.current_end = end;
+                self.bar_drag = Some(drag);
+                cx.notify();
+            }
+            return;
+        }
         if let Some(mut drag) = self.expected_marker_drag {
-            let delta_days = ((current_x - drag.start_x) / DAY_COLUMN_WIDTH).round() as i64;
+            let delta_days = ((current_x - drag.start_x) / self.day_width()).round() as i64;
             let (timeline_start, total_days) = self.compute_timeline_window();
             let max_offset = i64::try_from(total_days.saturating_sub(1)).unwrap_or(0);
             let next_date = drag
@@ -2905,15 +3577,24 @@ impl WorkspaceView {
             return;
         }
         if let Some((start_x, start_width)) = self.resizing_sidebar {
+            let available_max = (viewport_width - MIN_TABLE_PANE_WIDTH - 240.0)
+                .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
             self.sidebar_width =
-                (start_width + (current_x - start_x)).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                (start_width + (current_x - start_x)).clamp(MIN_SIDEBAR_WIDTH, available_max);
             cx.notify();
             return;
         }
         if let Some((start_x, start_width)) = self.resizing_split {
+            let sidebar_reserved = if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+            let available_max = (viewport_width - sidebar_reserved - 240.0)
+                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
             let max_w = self
                 .total_table_columns_width()
-                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+                .clamp(MIN_TABLE_PANE_WIDTH, available_max);
             self.table_pane_width =
                 (start_width + (current_x - start_x)).clamp(MIN_TABLE_PANE_WIDTH, max_w);
             let max_scroll = (self.total_table_columns_width() - self.table_pane_width).max(0.0);
@@ -2942,8 +3623,7 @@ impl WorkspaceView {
         if let Some((start_x, start_scroll)) = self.panning_timeline {
             let max_scroll = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
             let next_scroll = (start_scroll - (current_x - start_x)).clamp(0.0, max_scroll);
-            self.timeline_h_scroll
-                .set_offset(point(px(-next_scroll), px(0.0)));
+            self.set_timeline_horizontal_scroll(next_scroll);
             cx.notify();
             return;
         }
@@ -2952,15 +3632,14 @@ impl WorkspaceView {
             if max_scroll > 0.0 {
                 let (_, total_days) = self.compute_timeline_window();
                 #[allow(clippy::cast_precision_loss)]
-                let total_w = (total_days as f32) * DAY_COLUMN_WIDTH;
+                let total_w = (total_days as f32) * self.day_width();
                 let viewport_w = (total_w - max_scroll).max(120.0);
                 let track_w = (viewport_w - 64.0).max(80.0);
                 let thumb_w = ((viewport_w / total_w) * track_w).clamp(36.0, track_w);
                 let movable = (track_w - thumb_w).max(1.0);
                 let delta_scroll = ((current_x - start_x) / movable) * max_scroll;
                 let next_scroll = (start_scroll + delta_scroll).clamp(0.0, max_scroll);
-                self.timeline_h_scroll
-                    .set_offset(point(px(-next_scroll), px(0.0)));
+                self.set_timeline_horizontal_scroll(next_scroll);
                 cx.notify();
             }
             return;
@@ -2970,10 +3649,6 @@ impl WorkspaceView {
             let min_w = MIN_COL_WIDTHS[resize.col_index];
             self.col_widths[resize.col_index] =
                 (resize.start_width + delta).clamp(min_w, MAX_COL_WIDTH);
-            cx.notify();
-            return;
-        }
-        if self.hovered_timeline_task.is_some() {
             cx.notify();
         }
     }
@@ -2985,6 +3660,22 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let mut changed = false;
+        let mut layout_changed = false;
+        if let Some(drag) = self.bar_drag.take() {
+            if (drag.current_start != drag.original_start || drag.current_end != drag.original_end)
+                && let Some(task) = self
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == drag.task_id)
+                    .cloned()
+            {
+                let mut payload = update_payload_from(&task);
+                payload.start_date = drag.current_start;
+                payload.end_date = drag.current_end;
+                self.update_task_async(drag.task_id, payload, cx);
+            }
+            changed = true;
+        }
         if let Some(drag) = self.expected_marker_drag.take() {
             if drag.current_date != drag.original_date {
                 self.selected_task_id = Some(drag.task_id);
@@ -3003,9 +3694,11 @@ impl WorkspaceView {
         }
         if self.resizing_sidebar.take().is_some() {
             changed = true;
+            layout_changed = true;
         }
         if self.resizing_split.take().is_some() {
             changed = true;
+            layout_changed = true;
         }
         if self.dragging_table_scrollbar.take().is_some() {
             changed = true;
@@ -3018,6 +3711,10 @@ impl WorkspaceView {
         }
         if self.resizing_col.take().is_some() {
             changed = true;
+            layout_changed = true;
+        }
+        if layout_changed {
+            self.persist_ui_state(cx);
         }
         if changed {
             cx.notify();
@@ -3025,14 +3722,129 @@ impl WorkspaceView {
     }
 }
 
+impl Focusable for WorkspaceView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl WorkspaceView {
+    fn on_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        if event.keystroke.key == "enter" && self.confirm_dialog.is_some() {
+            self.cancel_confirm_dialog(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key != "escape" {
+            return;
+        }
+        if self.confirm_dialog.take().is_some() {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.bar_drag.take().is_some() {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.active_dropdown.is_some()
+            || self.wait_reason_prompt.is_some()
+            || self.stage_adjust_prompt.is_some()
+            || self.active_date_picker.is_some()
+            || self.context_menu.is_some()
+            || self.column_picker_open.is_some()
+            || self.date_cell_menu.is_some()
+            || self.filter_menu_open.is_some()
+        {
+            self.clear_all_popovers();
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.stage_wait_editor.is_some() {
+            self.close_stage_wait_editor(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.stage_editor.is_some() {
+            self.close_stage_editor(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.duplicate_prompt.take().is_some() {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.active_cell_edit.is_some() {
+            self.cancel_cell_edit(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.project_form.is_some() {
+            self.close_project_form(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.selected_task_id.is_some() {
+            self.close_inspector(cx);
+            cx.stop_propagation();
+        }
+    }
+}
+
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        let viewport_width = f32::from(window.viewport_size().width);
+        let max_sidebar = (viewport_width - MIN_TABLE_PANE_WIDTH - 240.0)
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        if self.sidebar_visible && self.sidebar_width > max_sidebar {
+            self.sidebar_width = max_sidebar;
+        }
+        let reserved_sidebar = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let max_pane = (viewport_width - reserved_sidebar - 240.0)
+            .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+        if self.table_pane_width > max_pane {
+            self.table_pane_width = max_pane;
+        }
+        if self.window_bounds_subscription.is_none() {
+            self.window_bounds_subscription =
+                Some(cx.observe_window_bounds(window, |this, window, cx| {
+                    let bounds = window.window_bounds().get_bounds();
+                    let width = f32::from(bounds.size.width);
+                    let height = f32::from(bounds.size.height);
+                    if (this.state.window.width - width).abs() > 1.0
+                        || (this.state.window.height - height).abs() > 1.0
+                    {
+                        this.state.window = WindowGeometry { width, height };
+                        this.persist_ui_state(cx);
+                    }
+                }));
+        }
         div()
+            .relative()
             .size_full()
             .flex()
             .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_root_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
@@ -3041,20 +3853,44 @@ impl Render for WorkspaceView {
             )
             .on_action(cx.listener(|this, _: &NewProjectAction, window, cx| {
                 this.sidebar_visible = true;
+                this.persist_ui_state(cx);
                 this.open_create_project_form(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewTaskAction, window, cx| {
-                if this.selected_project_id.is_some() {
-                    this.begin_blank_row_edit(0, window, cx);
-                }
+                this.begin_new_task(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
                 this.toggle_sidebar(cx);
             }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                let handle = this.search_input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToToday, _window, cx| {
+                this.jump_timeline_to_today(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TimelineDayAction, _window, cx| {
+                this.set_timeline_scale(TimelineScale::Day, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TimelineWeekAction, _window, cx| {
+                this.set_timeline_scale(TimelineScale::Week, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TimelineMonthAction, _window, cx| {
+                this.set_timeline_scale(TimelineScale::Month, cx);
+            }))
+            .on_action(cx.listener(|_this, _: &MinimizeWindow, window, _cx| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_this, _: &ZoomWindow, window, _cx| {
+                window.zoom_window();
+            }))
             .when(self.sidebar_visible, |el| {
                 el.child(render_sidebar(self, cx))
             })
-            .child(render_gantt(self, cx))
+            .child(render_gantt(self, window, cx))
+            .when_some(self.confirm_dialog.as_ref(), |el, dialog| {
+                el.child(render_confirm_dialog(dialog, theme, cx))
+            })
     }
 }
 

@@ -6,11 +6,14 @@ use flux_config::{AppConfig, AppState};
 use flux_core::AppPaths;
 use flux_storage::Database;
 use flux_ui::{
-    NewProjectAction, NewTaskAction, Quit, Theme, ToggleSidebar, WorkspaceView,
+    CopyAction, CutAction, FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction,
+    NewTaskAction, PasteAction, Quit, RedoAction, SelectAllAction, Theme, TimelineDayAction,
+    TimelineMonthAction, TimelineWeekAction, ToggleSidebar, UndoAction, WorkspaceView, ZoomWindow,
     register_keybindings,
 };
 use gpui::{
-    App, AppContext, Bounds, Menu, MenuItem, TaskExt, TitlebarOptions, WindowBounds, WindowOptions,
+    App, AppContext, Bounds, Menu, MenuItem, OsAction, TaskExt, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
 use tracing::{error, info};
 
@@ -64,17 +67,49 @@ fn main() -> Result<()> {
                     disabled: false,
                 },
                 Menu {
+                    name: "编辑".into(),
+                    items: vec![
+                        MenuItem::os_action("撤销", UndoAction, OsAction::Undo),
+                        MenuItem::os_action("重做", RedoAction, OsAction::Redo),
+                        MenuItem::separator(),
+                        MenuItem::os_action("剪切", CutAction, OsAction::Cut),
+                        MenuItem::os_action("复制", CopyAction, OsAction::Copy),
+                        MenuItem::os_action("粘贴", PasteAction, OsAction::Paste),
+                        MenuItem::os_action("全选", SelectAllAction, OsAction::SelectAll),
+                        MenuItem::separator(),
+                        MenuItem::action("查找任务…", FocusSearch),
+                    ],
+                    disabled: false,
+                },
+                Menu {
                     name: "视图".into(),
-                    items: vec![MenuItem::action("切换侧边栏", ToggleSidebar)],
+                    items: vec![
+                        MenuItem::action("切换侧边栏", ToggleSidebar),
+                        MenuItem::action("跳到今天", JumpToToday),
+                        MenuItem::separator(),
+                        MenuItem::action("日视图", TimelineDayAction),
+                        MenuItem::action("周视图", TimelineWeekAction),
+                        MenuItem::action("月视图", TimelineMonthAction),
+                    ],
+                    disabled: false,
+                },
+                Menu {
+                    name: "窗口".into(),
+                    items: vec![
+                        MenuItem::action("最小化", MinimizeWindow),
+                        MenuItem::action("缩放", ZoomWindow),
+                    ],
                     disabled: false,
                 },
             ]);
 
-            let bounds = Bounds::maximized(None, cx);
+            let saved_width = state.window.width.clamp(800.0, 4000.0);
+            let saved_height = state.window.height.clamp(560.0, 3000.0);
+            let bounds = Bounds::centered(None, size(px(saved_width), px(saved_height)), cx);
 
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Maximized(bounds)),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Flux".into()),
                         ..Default::default()
@@ -82,9 +117,20 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let theme = Theme::resolve(config.theme, window.appearance());
+                    let theme_mode = config.theme;
+                    let theme = Theme::resolve(theme_mode, window.appearance());
                     cx.set_global(theme);
-                    cx.new(|cx| WorkspaceView::new(db, paths, state, cx))
+                    let view = cx.new(|cx| WorkspaceView::new(db, paths, state, cx));
+                    let appearance_subscription =
+                        window.observe_window_appearance(move |window, cx| {
+                            let next_theme = Theme::resolve(theme_mode, window.appearance());
+                            cx.set_global(next_theme);
+                            cx.refresh_windows();
+                        });
+                    view.update(cx, |view, _| {
+                        view.set_appearance_subscription(appearance_subscription);
+                    });
+                    view
                 },
             )
             .detach_and_log_err(cx);

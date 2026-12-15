@@ -28,6 +28,12 @@ impl Default for WindowGeometry {
 pub struct AppState {
     pub window: WindowGeometry,
     pub last_project_id: Option<i64>,
+    pub sidebar_visible: Option<bool>,
+    pub sidebar_width: Option<f32>,
+    pub table_pane_width: Option<f32>,
+    pub col_widths: Option<[f32; 8]>,
+    pub col_visible: Option<[bool; 8]>,
+    pub timeline_scale: Option<String>,
 }
 
 impl AppState {
@@ -75,6 +81,7 @@ mod tests {
                 height: 820.0,
             },
             last_project_id: Some(42),
+            ..Default::default()
         };
         state.save(&path)?;
 
