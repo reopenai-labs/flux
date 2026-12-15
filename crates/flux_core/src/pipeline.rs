@@ -195,6 +195,25 @@ pub struct TaskStage {
     pub note: Option<String>,
 }
 
+/// Delivery status of a stage compared against its expected delivery date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedDeliveryStatus {
+    /// No expected delivery date is set.
+    NotSet,
+    /// Expected date is in the future outside the near-due window.
+    Pending,
+    /// Expected date is within `near_days` (including today).
+    NearDue,
+    /// Expected date has passed and the stage is not completed yet.
+    Overdue,
+    /// Stage completed on or before the expected date.
+    DoneOnTime,
+    /// Stage completed after the expected date.
+    DoneLate,
+    /// Stage was skipped/deleted.
+    Skipped,
+}
+
 impl TaskStage {
     /// Derives the stage lifecycle state from its timestamps.
     pub const fn state(&self) -> StageState {
@@ -241,6 +260,35 @@ impl TaskStage {
             Some(started) => ready.days_between(started).saturating_sub(1).max(0),
             None if self.state() == StageState::Waiting => ready.days_between(today).max(0),
             None => 0,
+        }
+    }
+
+    /// Compares `planned_end` (the expected delivery date) against actual
+    /// completion or `today`, using inclusive local calendar days.
+    pub fn expected_delivery_status(
+        &self,
+        today: SimpleDate,
+        near_days: i64,
+    ) -> ExpectedDeliveryStatus {
+        if self.skipped {
+            return ExpectedDeliveryStatus::Skipped;
+        }
+        let Some(planned) = self.planned_end else {
+            return ExpectedDeliveryStatus::NotSet;
+        };
+        if let Some(completed) = self.completed_date() {
+            return if completed <= planned {
+                ExpectedDeliveryStatus::DoneOnTime
+            } else {
+                ExpectedDeliveryStatus::DoneLate
+            };
+        }
+        if today > planned {
+            ExpectedDeliveryStatus::Overdue
+        } else if today.days_between(planned) <= near_days.max(0) {
+            ExpectedDeliveryStatus::NearDue
+        } else {
+            ExpectedDeliveryStatus::Pending
         }
     }
 
@@ -296,6 +344,14 @@ pub struct UpdateStage {
 pub struct UpdateStageWait {
     /// Free-form wait reason text; `None` clears it.
     pub reason: Option<String>,
+}
+
+/// Editable expected delivery date attached to any non-skipped stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateStagePlan {
+    /// Expected delivery date (`None` clears it). This is the inclusive day
+    /// by which the stage is expected to be completed.
+    pub planned_end: Option<SimpleDate>,
 }
 
 /// User-initiated pipeline transition applied atomically by the storage layer.
@@ -427,8 +483,8 @@ impl GanttTask {
 #[cfg(test)]
 mod tests {
     use super::{
-        StageAction, StageId, StageKey, StageState, TaskMilestone, TaskStage, date_from_unix,
-        unix_day_start,
+        ExpectedDeliveryStatus, StageAction, StageId, StageKey, StageState, TaskMilestone,
+        TaskStage, date_from_unix, unix_day_start,
     };
     use crate::{GanttTask, SimpleDate, TaskId, TaskPriority, TaskStatus};
 
@@ -507,6 +563,51 @@ mod tests {
 
         s.skipped = true;
         assert_eq!(s.state(), StageState::Skipped);
+    }
+
+    #[test]
+    fn expected_delivery_status_handles_pending_near_overdue_and_completed() {
+        let date = |offset: i64| SimpleDate::from_epoch_days(20_000 + offset);
+        let mut s = stage(1, StageKey::Dev, 1);
+        assert_eq!(
+            s.expected_delivery_status(date(0), 3),
+            ExpectedDeliveryStatus::NotSet
+        );
+
+        s.planned_end = Some(date(10));
+        assert_eq!(
+            s.expected_delivery_status(date(5), 3),
+            ExpectedDeliveryStatus::Pending
+        );
+        assert_eq!(
+            s.expected_delivery_status(date(7), 3),
+            ExpectedDeliveryStatus::NearDue
+        );
+        assert_eq!(
+            s.expected_delivery_status(date(10), 3),
+            ExpectedDeliveryStatus::NearDue
+        );
+        assert_eq!(
+            s.expected_delivery_status(date(11), 3),
+            ExpectedDeliveryStatus::Overdue
+        );
+
+        s.completed_at = Some(unix_day_start(date(10)));
+        assert_eq!(
+            s.expected_delivery_status(date(11), 3),
+            ExpectedDeliveryStatus::DoneOnTime
+        );
+        s.completed_at = Some(unix_day_start(date(12)));
+        assert_eq!(
+            s.expected_delivery_status(date(12), 3),
+            ExpectedDeliveryStatus::DoneLate
+        );
+
+        s.skipped = true;
+        assert_eq!(
+            s.expected_delivery_status(date(12), 3),
+            ExpectedDeliveryStatus::Skipped
+        );
     }
 
     #[test]

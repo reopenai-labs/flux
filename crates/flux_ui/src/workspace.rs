@@ -1,11 +1,13 @@
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use flux_config::AppState;
 use flux_core::{
     AppPaths, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
     ProjectTaskSummary, SimpleDate, StageAction, StageId, TaskId, TaskPriority, TaskStatus,
-    UpdateProject, UpdateStage, UpdateStageWait, UpdateTask, format_assignees, now_unix_seconds,
-    parse_assignees, unix_day_start,
+    UpdateProject, UpdateStage, UpdateStagePlan, UpdateStageWait, UpdateTask, format_assignees,
+    now_unix_seconds, parse_assignees, unix_day_start,
 };
 use flux_storage::{Database, ProjectRepository, TaskRepository};
 use gpui::{
@@ -183,6 +185,31 @@ pub(crate) struct TaskContextMenu {
     pub position: Point<Pixels>,
 }
 
+/// Selected timeline day cell within the selected task row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectedDateCell {
+    pub task_id: TaskId,
+    pub date: SimpleDate,
+}
+
+/// Right-click menu anchored at a timeline day cell for setting expected delivery dates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DateCellMenu {
+    pub task_id: TaskId,
+    pub date: SimpleDate,
+    pub position: Point<Pixels>,
+}
+
+/// Horizontal drag state for moving a stage's expected-delivery marker.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpectedMarkerDrag {
+    pub task_id: TaskId,
+    pub stage_id: StageId,
+    pub original_date: SimpleDate,
+    pub current_date: SimpleDate,
+    pub start_x: f32,
+}
+
 /// Payload carried during a GPUI task row drag-and-drop reorder operation.
 #[derive(Debug, Clone)]
 pub(crate) struct DraggedTask {
@@ -252,6 +279,10 @@ pub struct WorkspaceView {
     pub(crate) stage_wait_editor: Option<StageWaitEditState>,
     pub(crate) active_date_picker: Option<ActiveDatePicker>,
     pub(crate) context_menu: Option<TaskContextMenu>,
+    pub(crate) selected_date_cell: Option<SelectedDateCell>,
+    pub(crate) date_cell_menu: Option<DateCellMenu>,
+    pub(crate) expected_marker_drag: Option<ExpectedMarkerDrag>,
+    pub(crate) timeline_origin_x: Rc<Cell<f32>>,
     pub(crate) duplicate_prompt: Option<DuplicateTaskPrompt>,
     pub(crate) status_message: Option<String>,
 }
@@ -300,6 +331,10 @@ impl WorkspaceView {
             stage_wait_editor: None,
             active_date_picker: None,
             context_menu: None,
+            selected_date_cell: None,
+            date_cell_menu: None,
+            expected_marker_drag: None,
+            timeline_origin_x: Rc::new(Cell::new(0.0)),
             duplicate_prompt: None,
             status_message: None,
         };
@@ -371,6 +406,9 @@ impl WorkspaceView {
         self.hovered_wait_stage = None;
         self.stage_editor = None;
         self.stage_wait_editor = None;
+        self.selected_date_cell = None;
+        self.date_cell_menu = None;
+        self.expected_marker_drag = None;
         self.duplicate_prompt = None;
         self.clear_all_popovers();
         self.active_cell_edit = None;
@@ -387,6 +425,7 @@ impl WorkspaceView {
         self.active_date_picker = None;
         self.context_menu = None;
         self.column_picker_open = None;
+        self.date_cell_menu = None;
     }
 
     pub(crate) fn toggle_column_picker(
@@ -598,6 +637,7 @@ impl WorkspaceView {
             ];
 
         let focus_handle = name_input.read(cx).focus_handle(cx);
+        name_input.update(cx, TextInput::select_all_text);
         window.focus(&focus_handle, cx);
         self.project_form = Some(ProjectFormState {
             mode,
@@ -876,8 +916,88 @@ impl WorkspaceView {
     pub(crate) fn select_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
         if self.selected_task_id != Some(task_id) {
             self.selected_task_id = Some(task_id);
+            self.selected_date_cell = None;
+            self.date_cell_menu = None;
             cx.notify();
         }
+    }
+
+    pub(crate) fn select_date_cell(
+        &mut self,
+        task_id: TaskId,
+        date: SimpleDate,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.selected_task_id = Some(task_id);
+        let selection = SelectedDateCell { task_id, date };
+        if self.selected_date_cell != Some(selection) {
+            self.selected_date_cell = Some(selection);
+            self.date_cell_menu = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_date_cell_menu(
+        &mut self,
+        task_id: TaskId,
+        date: SimpleDate,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+        self.selected_date_cell = Some(SelectedDateCell { task_id, date });
+        self.date_cell_menu = Some(DateCellMenu {
+            task_id,
+            date,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_date_cell_menu(&mut self, cx: &mut Context<'_, Self>) {
+        if self.date_cell_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_stage_planned_end(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        planned_end: Option<SimpleDate>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.date_cell_menu = None;
+        if let Some(date) = planned_end {
+            self.selected_task_id = Some(task_id);
+            self.selected_date_cell = Some(SelectedDateCell { task_id, date });
+        }
+        self.update_stage_plan_async(task_id, stage_id, planned_end, cx);
+    }
+
+    pub(crate) fn start_expected_marker_drag(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        date: SimpleDate,
+        start_x: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+        self.selected_date_cell = Some(SelectedDateCell { task_id, date });
+        self.expected_marker_drag = Some(ExpectedMarkerDrag {
+            task_id,
+            stage_id,
+            original_date: date,
+            current_date: date,
+            start_x,
+        });
+        cx.notify();
     }
 
     /// Starts inline editing directly inside an existing task cell.
@@ -1622,6 +1742,8 @@ impl WorkspaceView {
         self.stage_adjust_prompt = None;
         self.active_date_picker = None;
         self.selected_task_id = Some(task_id);
+        self.selected_date_cell = None;
+        self.date_cell_menu = None;
         self.context_menu = Some(TaskContextMenu { task_id, position });
         cx.notify();
     }
@@ -1634,17 +1756,24 @@ impl WorkspaceView {
             || self.active_date_picker.is_some()
             || self.context_menu.is_some()
             || self.column_picker_open.is_some()
+            || self.date_cell_menu.is_some()
         {
             self.clear_all_popovers();
             changed = true;
         }
-        if self.project_form.take().is_some() {
+        if self.project_form.is_some() {
+            self.submit_project_form(cx);
             changed = true;
         }
-        if self.stage_editor.take().is_some() {
+        if self.stage_editor.is_some() {
+            self.submit_stage_editor(cx);
             changed = true;
         }
-        if self.stage_wait_editor.take().is_some() {
+        if self.stage_wait_editor.is_some() {
+            self.submit_stage_wait_editor(cx);
+            changed = true;
+        }
+        if self.selected_date_cell.take().is_some() {
             changed = true;
         }
         if self.selected_task_id.take().is_some() {
@@ -1759,24 +1888,31 @@ impl WorkspaceView {
             cx.subscribe_in(
                 &note_input,
                 window,
-                |this, _, event, _window, cx| match event {
+                |this, _, event, window, cx| match event {
                     TextInputEvent::Submit => this.submit_stage_editor(cx),
                     TextInputEvent::Cancel => this.close_stage_editor(cx),
-                    TextInputEvent::NextField => {
-                        this.toggle_stage_editor_picker(StageEditorDateField::Start, cx);
-                    }
-                    TextInputEvent::PrevField => {
-                        this.toggle_stage_editor_picker(StageEditorDateField::End, cx);
+                    TextInputEvent::NextField | TextInputEvent::PrevField => {
+                        if this
+                            .stage_editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.ready_date.is_some())
+                        {
+                            this.focus_stage_editor_input(true, window, cx);
+                        } else {
+                            this.submit_stage_editor(cx);
+                        }
                     }
                 },
             ),
             cx.subscribe_in(
                 &wait_input,
                 window,
-                |this, _, event, _window, cx| match event {
+                |this, _, event, window, cx| match event {
                     TextInputEvent::Submit => this.submit_stage_editor(cx),
                     TextInputEvent::Cancel => this.close_stage_editor(cx),
-                    TextInputEvent::NextField | TextInputEvent::PrevField => {}
+                    TextInputEvent::NextField | TextInputEvent::PrevField => {
+                        this.focus_stage_editor_input(false, window, cx);
+                    }
                 },
             ),
         ];
@@ -1873,6 +2009,26 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn focus_stage_editor_input(
+        &self,
+        wait: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(editor) = self.stage_editor.as_ref() else {
+            return;
+        };
+        if wait && editor.ready_date.is_none() {
+            return;
+        }
+        let handle = if wait {
+            editor.wait_input.read(cx).focus_handle(cx)
+        } else {
+            editor.note_input.read(cx).focus_handle(cx)
+        };
+        window.focus(&handle, cx);
+    }
+
     pub(crate) fn submit_stage_editor(&mut self, cx: &mut Context<'_, Self>) {
         let Some(editor) = self.stage_editor.as_ref() else {
             return;
@@ -1954,7 +2110,9 @@ impl WorkspaceView {
             cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
                 TextInputEvent::Submit => this.submit_stage_wait_editor(cx),
                 TextInputEvent::Cancel => this.close_stage_wait_editor(cx),
-                TextInputEvent::NextField | TextInputEvent::PrevField => {}
+                TextInputEvent::NextField | TextInputEvent::PrevField => {
+                    this.submit_stage_wait_editor(cx);
+                }
             });
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
@@ -2050,6 +2208,51 @@ impl WorkspaceView {
                     Err(err) => {
                         error!(error = %err, "failed to update task stage");
                         this.status_message = Some(format!("更新阶段失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn update_stage_plan_async(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        planned_end: Option<SimpleDate>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let task_repo = self.task_repo.clone();
+        let now = now_unix_seconds();
+        let payload = UpdateStagePlan { planned_end };
+        self.status_message = None;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.update_stage_plan(task_id, stage_id, &payload, now)?;
+                    task_repo.list_by_project(project_id)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to update stage expected delivery");
+                        this.status_message = Some(format!("更新期望交付失败: {err}"));
                     }
                 }
                 cx.notify();
@@ -2232,7 +2435,9 @@ impl WorkspaceView {
             cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
                 TextInputEvent::Submit => this.confirm_wait_reason(cx),
                 TextInputEvent::Cancel => this.cancel_wait_reason_prompt(cx),
-                TextInputEvent::NextField | TextInputEvent::PrevField => {}
+                TextInputEvent::NextField | TextInputEvent::PrevField => {
+                    this.confirm_wait_reason(cx);
+                }
             });
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
@@ -2514,6 +2719,7 @@ impl WorkspaceView {
         let stage_dates = self.tasks.iter().flat_map(|task| {
             task.stages.iter().flat_map(|stage| {
                 [
+                    stage.planned_end,
                     stage.ready_date(),
                     stage.started_date(),
                     stage.completed_date(),
@@ -2669,6 +2875,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -2677,6 +2884,26 @@ impl WorkspaceView {
     ) {
         self.last_mouse_pos = event.position;
         let current_x: f32 = event.position.x.into();
+        if let Some(mut drag) = self.expected_marker_drag {
+            let delta_days = ((current_x - drag.start_x) / DAY_COLUMN_WIDTH).round() as i64;
+            let (timeline_start, total_days) = self.compute_timeline_window();
+            let max_offset = i64::try_from(total_days.saturating_sub(1)).unwrap_or(0);
+            let next_date = drag
+                .original_date
+                .add_days(delta_days)
+                .clamp(timeline_start, timeline_start.add_days(max_offset));
+            if next_date != drag.current_date {
+                drag.current_date = next_date;
+                self.expected_marker_drag = Some(drag);
+                if let Some(selection) = &mut self.selected_date_cell
+                    && selection.task_id == drag.task_id
+                {
+                    selection.date = next_date;
+                }
+                cx.notify();
+            }
+            return;
+        }
         if let Some((start_x, start_width)) = self.resizing_sidebar {
             self.sidebar_width =
                 (start_width + (current_x - start_x)).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
@@ -2758,6 +2985,22 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let mut changed = false;
+        if let Some(drag) = self.expected_marker_drag.take() {
+            if drag.current_date != drag.original_date {
+                self.selected_task_id = Some(drag.task_id);
+                self.selected_date_cell = Some(SelectedDateCell {
+                    task_id: drag.task_id,
+                    date: drag.current_date,
+                });
+                self.update_stage_plan_async(
+                    drag.task_id,
+                    drag.stage_id,
+                    Some(drag.current_date),
+                    cx,
+                );
+            }
+            changed = true;
+        }
         if self.resizing_sidebar.take().is_some() {
             changed = true;
         }

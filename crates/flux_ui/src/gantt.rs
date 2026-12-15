@@ -1,16 +1,21 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use flux_core::{
-    GanttTask, Project, SimpleDate, StageState, TaskId, TaskPriority, format_assignees,
+    ExpectedDeliveryStatus, GanttTask, Project, SimpleDate, StageState, TaskId, TaskPriority,
+    format_assignees,
 };
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString,
-    Stateful, Window, anchored, deferred, div, img, point, prelude::*, px, rgb, svg,
+    Stateful, Window, anchored, canvas, deferred, div, img, point, prelude::*, px, rgb, svg,
 };
 
 use crate::Theme;
 use crate::workspace::{
-    ActiveDatePicker, ActiveDropdown, CellEditTarget, DAY_COLUMN_WIDTH, DateField, DraggedTask,
-    DropdownKind, DuplicateTaskPrompt, EditableField, StageAdjustPrompt, StageEditState,
-    StageEditorDateField, StageWaitEditState, TaskContextMenu, WaitReasonPrompt, WorkspaceView,
+    ActiveDatePicker, ActiveDropdown, CellEditTarget, DAY_COLUMN_WIDTH, DateCellMenu, DateField,
+    DraggedTask, DropdownKind, DuplicateTaskPrompt, EditableField, SelectedDateCell,
+    StageAdjustPrompt, StageEditState, StageEditorDateField, StageWaitEditState, TaskContextMenu,
+    WaitReasonPrompt, WorkspaceView,
 };
 
 const HEADER_HEIGHT: f32 = 46.0;
@@ -20,6 +25,9 @@ const RELEASE_MILESTONE_HEX: u32 = 0x007C_3AED;
 const GANTT_BAR_PADDING_X: f32 = 5.0;
 /// Inner inset for every pipeline segment; adjacent segments keep a 2px gap.
 const SEGMENT_INSET_X: f32 = 1.0;
+/// Days within which an uncompleted expected delivery date is considered near due.
+const EXPECTED_NEAR_DAYS: i64 = 3;
+const NEAR_DUE_HEX: u32 = 0x00D9_7706;
 
 #[derive(Clone)]
 struct ProjectReleaseMilestone {
@@ -191,6 +199,9 @@ pub(crate) fn render_gantt(view: &WorkspaceView, cx: &mut Context<'_, WorkspaceV
         .when_some(view.stage_adjust_prompt.as_ref(), |el, prompt| {
             el.child(render_stage_adjust_prompt(view, prompt, theme, cx))
         })
+        .when_some(view.date_cell_menu, |el, menu| {
+            el.child(render_date_cell_menu(view, menu, theme, cx))
+        })
         .when_some(
             view.hovered_timeline_task
                 .or_else(|| view.hovered_wait_stage.map(|(task_id, _)| task_id))
@@ -222,6 +233,7 @@ fn timeline_hover_busy(view: &WorkspaceView) -> bool {
         || view.active_date_picker.is_some()
         || view.context_menu.is_some()
         || view.column_picker_open.is_some()
+        || view.date_cell_menu.is_some()
         || view.duplicate_prompt.is_some()
         || view.panning_timeline.is_some()
         || view.resizing_split.is_some()
@@ -440,6 +452,7 @@ fn render_gantt_body(
     let today = SimpleDate::today();
     let total_timeline_width = f32_from_usize(total_days) * day_width;
     let blank_rows = 10_usize.saturating_sub(view.tasks.len()).max(4);
+    let content_height = HEADER_HEIGHT + f32_from_usize(view.tasks.len() + blank_rows) * ROW_HEIGHT;
     let release_milestone = view.selected_project().and_then(|project| {
         let date = project.next_release_date?;
         let ver = project.next_version.trim();
@@ -490,9 +503,24 @@ fn render_gantt_body(
                         )
                         .child(
                             div()
+                                .relative()
                                 .w(px(total_timeline_width))
                                 .flex()
                                 .flex_col()
+                                .child({
+                                    let origin_cell = Rc::clone(&view.timeline_origin_x);
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, (), _window, _cx| {
+                                            origin_cell.set(f32::from(bounds.origin.x));
+                                        },
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .w(px(total_timeline_width))
+                                    .h(px(content_height))
+                                })
                                 .child(render_timeline_header(
                                     timeline_start,
                                     total_days,
@@ -2401,6 +2429,147 @@ fn render_column_picker_popover(
     .with_priority(3)
 }
 
+fn render_date_cell_menu(
+    view: &WorkspaceView,
+    menu: DateCellMenu,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let stages = view
+        .tasks
+        .iter()
+        .find(|task| task.id == menu.task_id)
+        .map_or_else(Vec::new, |task| task.stages.clone());
+
+    let rows: Vec<Stateful<Div>> = stages
+        .iter()
+        .enumerate()
+        .map(|(idx, stage)| {
+            let label = stage.stage_key.label();
+            let color: Hsla = rgb(stage.stage_key.color_hex()).into();
+            let skipped = stage.skipped;
+            let current = stage.planned_end;
+            let same_day = current == Some(menu.date);
+            let (text, text_color, action_date, clickable) = if skipped {
+                (format!("{label} · 已跳过"), theme.text_muted, None, false)
+            } else if same_day {
+                (format!("删除「{label}」期望交付"), theme.danger, None, true)
+            } else if let Some(existing) = current {
+                (
+                    format!(
+                        "将「{label}」从 {} 改到 {}",
+                        existing.format_short(),
+                        menu.date.format_short()
+                    ),
+                    theme.text_primary,
+                    Some(menu.date),
+                    true,
+                )
+            } else {
+                (
+                    format!("设置「{label}」期望交付为 {}", menu.date.format_short()),
+                    theme.text_primary,
+                    Some(menu.date),
+                    true,
+                )
+            };
+            let task_id = menu.task_id;
+            let stage_id = stage.id;
+            let mut row = div()
+                .id(("date-cell-menu-item", idx))
+                .h(px(28.0))
+                .px_2()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(12.0))
+                .text_color(text_color)
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(if skipped { theme.border } else { color }),
+                )
+                .child(div().min_w_0().truncate().child(text));
+            if clickable {
+                row = row
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.set_stage_planned_end(task_id, stage_id, action_date, cx);
+                        }),
+                    );
+            }
+            row
+        })
+        .collect();
+
+    deferred(
+        anchored()
+            .position(menu.position)
+            .snap_to_window_with_margin(px(8.0))
+            .child(
+                div()
+                    .w(px(256.0))
+                    .p_1()
+                    .rounded(px(8.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_muted)
+                                    .child(format!("期望交付 · {}", menu.date.format_iso())),
+                            )
+                            .child(
+                                div()
+                                    .id("date-cell-menu-close")
+                                    .px_1()
+                                    .rounded(px(4.0))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_date_cell_menu(cx);
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    .children(rows),
+            ),
+    )
+    .with_priority(3)
+}
+
 fn render_task_context_menu(
     menu: TaskContextMenu,
     theme: Theme,
@@ -2686,6 +2855,14 @@ fn render_timeline_row(
 ) -> Stateful<Div> {
     let task_id = task.id;
     let is_selected = view.selected_task_id == Some(task_id);
+    let selected_cell_date = view
+        .selected_date_cell
+        .filter(|selection| selection.task_id == task_id)
+        .map(|selection| selection.date);
+    let selected_cell_offset = selected_cell_date.and_then(|date| {
+        let offset = timeline_start.days_between(date);
+        (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then_some(offset)
+    });
     let release_color: Hsla = rgb(RELEASE_MILESTONE_HEX).into();
     let color_idx = usize::try_from(task_id.as_i64().rem_euclid(6)).unwrap_or(0);
     let bar_color: Hsla = rgb(GANTT_BAR_COLORS[color_idx]).into();
@@ -2735,10 +2912,22 @@ fn render_timeline_row(
     };
 
     let fills = if has_pipeline_segments {
-        build_pipeline_fills(task, bar_start_date, day_width, today, theme, cx)
+        build_pipeline_fills(
+            task,
+            bar_start_date,
+            timeline_start,
+            day_width,
+            today,
+            &view.timeline_origin_x,
+            theme,
+            cx,
+        )
     } else {
         Vec::new()
     };
+    let origin_cell_left = Rc::clone(&view.timeline_origin_x);
+    let origin_cell_right = Rc::clone(&view.timeline_origin_x);
+    let origin_cell_bar = Rc::clone(&view.timeline_origin_x);
 
     div()
         .id(("timeline-row", u64::try_from(task_id.as_i64()).unwrap_or(0)))
@@ -2757,18 +2946,39 @@ fn render_timeline_row(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                this.dismiss_overlays(cx);
-                this.select_task(task_id, cx);
-                let start_x: f32 = event.position.x.into();
-                this.start_timeline_pan(start_x, cx);
                 cx.stop_propagation();
+                let date = timeline_date_at_x(
+                    origin_cell_left.get(),
+                    f32::from(event.position.x),
+                    timeline_start,
+                    day_width,
+                );
+                let was_selected = this.selected_task_id == Some(task_id);
+                this.dismiss_overlays(cx);
+                if was_selected {
+                    this.select_date_cell(task_id, date, cx);
+                } else {
+                    this.select_task(task_id, cx);
+                    let start_x: f32 = event.position.x.into();
+                    this.start_timeline_pan(start_x, cx);
+                }
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
-                this.open_task_context_menu(task_id, event.position, cx);
+                let date = timeline_date_at_x(
+                    origin_cell_right.get(),
+                    f32::from(event.position.x),
+                    timeline_start,
+                    day_width,
+                );
+                if this.selected_task_id == Some(task_id) {
+                    this.open_date_cell_menu(task_id, date, event.position, cx);
+                } else {
+                    this.open_task_context_menu(task_id, event.position, cx);
+                }
             }),
         )
         .children((0..total_days).map(|offset| {
@@ -2827,9 +3037,32 @@ fn render_timeline_row(
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.begin_task_cell_edit(task_id, EditableField::Title, None, window, cx);
+                        if event.click_count >= 2 {
+                            this.dismiss_overlays(cx);
+                            this.begin_task_cell_edit(
+                                task_id,
+                                EditableField::Title,
+                                None,
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        let date = timeline_date_at_x(
+                            origin_cell_bar.get(),
+                            f32::from(event.position.x),
+                            timeline_start,
+                            day_width,
+                        );
+                        let was_selected = this.selected_task_id == Some(task_id);
+                        this.dismiss_overlays(cx);
+                        if was_selected {
+                            this.select_date_cell(task_id, date, cx);
+                        } else {
+                            this.select_task(task_id, cx);
+                        }
                     }),
                 )
                 .when(!has_pipeline_segments, |el| {
@@ -2884,6 +3117,29 @@ fn render_timeline_row(
                     )
                 }),
         )
+        .when_some(selected_cell_offset, |el, offset| {
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(f32_from_i64(offset) * day_width))
+                    .w(px(day_width))
+                    .h_full()
+                    .bg(theme.accent.opacity(0.10))
+                    .border_1()
+                    .border_color(theme.accent),
+            )
+        })
+        .children(render_expected_delivery_markers(
+            view,
+            task,
+            timeline_start,
+            total_days,
+            day_width,
+            today,
+            theme,
+            cx,
+        ))
         .when_some(launch_marker_left, |el, left| {
             el.child(
                 div()
@@ -2896,6 +3152,198 @@ fn render_timeline_row(
                     .bg(launch_color),
             )
         })
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn timeline_date_at_x(
+    content_origin_x: f32,
+    x: f32,
+    timeline_start: SimpleDate,
+    day_width: f32,
+) -> SimpleDate {
+    let offset = ((x - content_origin_x) / day_width).floor() as i64;
+    timeline_start.add_days(offset)
+}
+
+fn expected_status_color_and_glow(
+    status: ExpectedDeliveryStatus,
+    stage_color: Hsla,
+    theme: Theme,
+) -> (Hsla, Option<BoxShadow>) {
+    let near_color: Hsla = rgb(NEAR_DUE_HEX).into();
+    match status {
+        ExpectedDeliveryStatus::Pending => (stage_color.opacity(0.65), None),
+        ExpectedDeliveryStatus::NearDue => (
+            near_color,
+            Some(BoxShadow {
+                color: near_color.opacity(0.45),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(5.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }),
+        ),
+        ExpectedDeliveryStatus::Overdue => (
+            theme.danger,
+            Some(BoxShadow {
+                color: theme.danger.opacity(0.55),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }),
+        ),
+        ExpectedDeliveryStatus::DoneOnTime => (theme.success, None),
+        ExpectedDeliveryStatus::DoneLate => (
+            theme.danger,
+            Some(BoxShadow {
+                color: theme.danger.opacity(0.32),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(4.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }),
+        ),
+        ExpectedDeliveryStatus::NotSet | ExpectedDeliveryStatus::Skipped => (theme.border, None),
+    }
+}
+
+fn expected_status_text(stage: &flux_core::TaskStage, today: SimpleDate) -> Option<String> {
+    let planned = stage.planned_end?;
+    match stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS) {
+        ExpectedDeliveryStatus::NotSet | ExpectedDeliveryStatus::Skipped => None,
+        ExpectedDeliveryStatus::Pending => Some(format!("剩 {} 天", today.days_between(planned))),
+        ExpectedDeliveryStatus::NearDue => {
+            let days = today.days_between(planned);
+            Some(if days == 0 {
+                "今日到期".to_string()
+            } else {
+                format!("剩 {days} 天")
+            })
+        }
+        ExpectedDeliveryStatus::Overdue => {
+            Some(format!("已延期 {} 天", planned.days_between(today)))
+        }
+        ExpectedDeliveryStatus::DoneOnTime => {
+            let completed = stage.completed_date()?;
+            let early = completed.days_between(planned);
+            Some(if early > 0 {
+                format!("提前 {early} 天完成")
+            } else {
+                "按期完成".to_string()
+            })
+        }
+        ExpectedDeliveryStatus::DoneLate => {
+            let completed = stage.completed_date().unwrap_or(today);
+            Some(format!("延期 {} 天完成", planned.days_between(completed)))
+        }
+    }
+}
+
+fn render_expected_delivery_markers(
+    view: &WorkspaceView,
+    task: &GanttTask,
+    timeline_start: SimpleDate,
+    total_days: usize,
+    day_width: f32,
+    today: SimpleDate,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Vec<Stateful<Div>> {
+    let task_id = task.id;
+    let mut entries: Vec<(usize, SimpleDate)> = Vec::new();
+    for (stage_index, stage) in task.stages.iter().enumerate() {
+        if stage.skipped {
+            continue;
+        }
+        let Some(planned) = stage.planned_end else {
+            continue;
+        };
+        let display_date = view
+            .expected_marker_drag
+            .filter(|drag| drag.task_id == task_id && drag.stage_id == stage.id)
+            .map_or(planned, |drag| drag.current_date);
+        let offset = timeline_start.days_between(display_date);
+        if offset >= 0 && usize::try_from(offset).is_ok_and(|offset| offset < total_days) {
+            entries.push((stage_index, display_date));
+        }
+    }
+
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(entry_index, (stage_index, display_date))| {
+            let stage = task.stages.get(*stage_index)?;
+            let planned = stage.planned_end?;
+            let status = stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS);
+            let stage_color: Hsla = rgb(stage.stage_key.color_hex()).into();
+            let (status_color, glow) = expected_status_color_and_glow(status, stage_color, theme);
+            let count = entries
+                .iter()
+                .filter(|(_, date)| date == display_date)
+                .count()
+                .max(1);
+            let slot = entries
+                .iter()
+                .take(entry_index)
+                .filter(|(_, date)| date == display_date)
+                .count();
+            let offset = timeline_start.days_between(*display_date);
+            let slot_spacing = if count > 1 { 11.0 } else { 0.0 };
+            let slot_offset =
+                (f32_from_usize(slot) - (f32_from_usize(count) - 1.0) / 2.0) * slot_spacing;
+            let left = (f32_from_i64(offset) + 0.5) * day_width + slot_offset - 8.0;
+            let stage_id = stage.id;
+            let display_date = *display_date;
+            let marker_key = u64::try_from(stage_id.as_i64()).unwrap_or(0);
+            let origin_cell_right = Rc::clone(&view.timeline_origin_x);
+            let mut marker = div()
+                .id(("expected-marker", marker_key))
+                .absolute()
+                .top(px(11.0))
+                .left(px(left))
+                .size(px(16.0))
+                .rounded(px(4.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(status_color)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        let start_x: f32 = event.position.x.into();
+                        this.start_expected_marker_drag(task_id, stage_id, planned, start_x, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        let date = timeline_date_at_x(
+                            origin_cell_right.get(),
+                            f32::from(event.position.x),
+                            timeline_start,
+                            day_width,
+                        );
+                        let date = if date == display_date {
+                            date
+                        } else {
+                            display_date
+                        };
+                        this.open_date_cell_menu(task_id, date, event.position, cx);
+                    }),
+                )
+                .child(div().text_size(px(10.0)).text_color(stage_color).child("◆"));
+            if let Some(glow) = glow {
+                marker = marker.shadow(vec![glow]);
+            }
+            Some(marker)
+        })
+        .collect()
 }
 
 fn compute_pipeline_bar_bounds(task: &GanttTask, today: SimpleDate) -> (SimpleDate, SimpleDate) {
@@ -2999,11 +3447,14 @@ fn stage_active_spans(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pipeline_fills(
     task: &GanttTask,
     bar_start: SimpleDate,
+    timeline_start: SimpleDate,
     day_width: f32,
     today: SimpleDate,
+    origin_x: &Rc<Cell<f32>>,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Vec<Stateful<Div>> {
@@ -3035,6 +3486,7 @@ fn build_pipeline_fills(
                 };
                 let stage_id = stage.id;
                 let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
+                let origin_cell = Rc::clone(origin_x);
                 views.push(
                     div()
                         .id(("wait-fill", fill_id))
@@ -3055,9 +3507,22 @@ fn build_pipeline_fills(
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, _event, window, cx| {
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.open_stage_wait_editor(task_id, stage_id, window, cx);
+                                let date = timeline_date_at_x(
+                                    origin_cell.get(),
+                                    f32::from(event.position.x),
+                                    timeline_start,
+                                    day_width,
+                                );
+                                if this.selected_task_id == Some(task_id)
+                                    && this.selected_date_cell
+                                        == Some(SelectedDateCell { task_id, date })
+                                {
+                                    this.open_date_cell_menu(task_id, date, event.position, cx);
+                                } else {
+                                    this.open_stage_wait_editor(task_id, stage_id, window, cx);
+                                }
                             }),
                         )
                         .when_some(wait_label, |el, text| {
@@ -3087,6 +3552,7 @@ fn build_pipeline_fills(
             let is_active = stage.state() == StageState::InProgress;
             let fill_id = u64::try_from(stage.id.as_i64()).unwrap_or(0);
             let stage_id = stage.id;
+            let origin_cell = Rc::clone(origin_x);
             let mut block = div()
                 .id(("stage-fill", fill_id))
                 .absolute()
@@ -3107,9 +3573,21 @@ fn build_pipeline_fills(
                 .items_center()
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _event, window, cx| {
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.open_stage_editor(task_id, stage_id, window, cx);
+                        let date = timeline_date_at_x(
+                            origin_cell.get(),
+                            f32::from(event.position.x),
+                            timeline_start,
+                            day_width,
+                        );
+                        if this.selected_task_id == Some(task_id)
+                            && this.selected_date_cell == Some(SelectedDateCell { task_id, date })
+                        {
+                            this.open_date_cell_menu(task_id, date, event.position, cx);
+                        } else {
+                            this.open_stage_editor(task_id, stage_id, window, cx);
+                        }
                     }),
                 );
             if width >= 38.0 {
@@ -3579,7 +4057,7 @@ fn render_stage_editor(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     cx.stop_propagation();
-                    this.close_stage_editor(cx);
+                    this.submit_stage_editor(cx);
                 }),
             )
             .child(
@@ -3970,7 +4448,7 @@ fn render_stage_wait_editor(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     cx.stop_propagation();
-                    this.close_stage_wait_editor(cx);
+                    this.submit_stage_wait_editor(cx);
                 }),
             )
             .child(
@@ -4139,6 +4617,7 @@ fn render_timeline_hover_card(
         None => "未设置".into(),
     };
     let duration = task.duration_days();
+    let today = SimpleDate::today();
     let pos = point(cursor.x + px(14.0), cursor.y + px(16.0));
 
     deferred(
@@ -4215,6 +4694,10 @@ fn render_timeline_hover_card(
                             theme,
                         ))
                     })
+                    .when_some(
+                        render_expected_delivery_section(task, today, theme),
+                        ParentElement::child,
+                    )
                     .child(
                         div()
                             .pt_1p5()
@@ -4260,6 +4743,88 @@ fn render_timeline_hover_card(
             ),
     )
     .with_priority(3)
+}
+
+fn render_expected_delivery_section(
+    task: &GanttTask,
+    today: SimpleDate,
+    theme: Theme,
+) -> Option<Div> {
+    let stages: Vec<&flux_core::TaskStage> = task
+        .stages
+        .iter()
+        .filter(|stage| !stage.skipped && stage.planned_end.is_some())
+        .collect();
+    if stages.is_empty() {
+        return None;
+    }
+    let rows: Vec<Div> = stages
+        .into_iter()
+        .filter_map(|stage| {
+            let planned = stage.planned_end?;
+            let status = stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS);
+            let stage_color: Hsla = rgb(stage.stage_key.color_hex()).into();
+            let (status_color, _) = expected_status_color_and_glow(status, stage_color, theme);
+            let status_text = expected_status_text(stage, today).unwrap_or_default();
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(stage_color),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.text_secondary)
+                                    .child(stage.stage_key.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_color(theme.text_muted)
+                                    .child(planned.format_short()),
+                            )
+                            .child(div().text_color(status_color).child(status_text)),
+                    ),
+            )
+        })
+        .collect();
+    Some(
+        div()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(theme.grid_line)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("期望交付"),
+            )
+            .children(rows),
+    )
 }
 
 fn render_stage_summary_section(

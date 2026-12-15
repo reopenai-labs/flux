@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use flux_core::{
     GanttTask, MilestoneKey, NewTask, ProjectId, SimpleDate, StageAction, StageId, StageKey,
     StageState, TaskId, TaskMilestone, TaskPriority, TaskStage, TaskStatus, UpdateStage,
-    UpdateStageWait, UpdateTask,
+    UpdateStagePlan, UpdateStageWait, UpdateTask,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -327,6 +327,42 @@ impl TaskRepository {
             }
             insert_stage_event(tx, task_id, stage.id, "stage_edited", now, "")?;
             sync_task_status(tx, task_id, now)?;
+            fetch_task_with_pipeline(tx, task_id)
+        })
+    }
+
+    /// Updates the expected delivery date (`planned_end`) of any non-skipped
+    /// stage, whether it is not started, waiting, in progress, or done.
+    /// Timestamps and stage state are left untouched.
+    pub fn update_stage_plan(
+        &self,
+        task_id: TaskId,
+        stage_id: StageId,
+        input: &UpdateStagePlan,
+        now: i64,
+    ) -> Result<GanttTask, StorageError> {
+        self.db.with_transaction(|tx| {
+            let stage = load_stage(tx, task_id, stage_id)?;
+            if stage.skipped {
+                return Err(StorageError::InvalidData(format!(
+                    "stage {} is skipped",
+                    stage_id.as_i64()
+                )));
+            }
+            tx.execute(
+                "UPDATE task_stages SET planned_end = ?1
+                 WHERE id = ?2 AND task_id = ?3",
+                params![
+                    input.planned_end.map(SimpleDate::format_iso),
+                    stage.id.as_i64(),
+                    task_id.as_i64(),
+                ],
+            )?;
+            let note = match input.planned_end {
+                Some(date) => format!("期望交付 {}", date.format_iso()),
+                None => "清除期望交付日期".to_string(),
+            };
+            insert_stage_event(tx, task_id, stage.id, "stage_plan_updated", now, &note)?;
             fetch_task_with_pipeline(tx, task_id)
         })
     }
@@ -1954,6 +1990,66 @@ mod tests {
             .ok_or("dev stage")?;
         assert_eq!(dev_stage.ready_date(), Some(day(3)));
         assert_eq!(dev_stage.wait_days(day(5)), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_expected_delivery_can_be_set_updated_and_cleared()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let project_repo = ProjectRepository::new(db.clone());
+        let task_repo = TaskRepository::new(db);
+
+        let project = project_repo.create(&NewProject {
+            name: "Expected".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[0],
+            current_version: String::new(),
+            next_version: String::new(),
+            next_release_date: None,
+        })?;
+        let task = task_repo.create(&NewTask {
+            project_id: project.id,
+            title: "Task".into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            dependencies: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            test_submit_date: None,
+            end_date: day(5),
+            status: TaskStatus::Pending,
+        })?;
+        let design = task.stages[0].id;
+        assert_eq!(task.stages[0].planned_end, None);
+
+        let updated = task_repo.update_stage_plan(
+            task.id,
+            design,
+            &flux_core::UpdateStagePlan {
+                planned_end: Some(day(4)),
+            },
+            day_ts(1),
+        )?;
+        assert_eq!(updated.stages[0].planned_end, Some(day(4)));
+
+        let moved = task_repo.update_stage_plan(
+            task.id,
+            design,
+            &flux_core::UpdateStagePlan {
+                planned_end: Some(day(6)),
+            },
+            day_ts(2),
+        )?;
+        assert_eq!(moved.stages[0].planned_end, Some(day(6)));
+
+        let cleared = task_repo.update_stage_plan(
+            task.id,
+            design,
+            &flux_core::UpdateStagePlan { planned_end: None },
+            day_ts(3),
+        )?;
+        assert_eq!(cleared.stages[0].planned_end, None);
         Ok(())
     }
 

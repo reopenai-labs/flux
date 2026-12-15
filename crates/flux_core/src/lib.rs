@@ -13,8 +13,9 @@ pub use gantt::{
 };
 pub use paths::AppPaths;
 pub use pipeline::{
-    MilestoneKey, StageAction, StageId, StageKey, StageState, TaskMilestone, TaskStage,
-    UpdateStage, UpdateStageWait, date_from_unix, now_unix_seconds, unix_day_start,
+    ExpectedDeliveryStatus, MilestoneKey, StageAction, StageId, StageKey, StageState,
+    TaskMilestone, TaskStage, UpdateStage, UpdateStagePlan, UpdateStageWait, date_from_unix,
+    now_unix_seconds, unix_day_start,
 };
 pub use project::{
     NewProject, PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, UpdateProject,
