@@ -259,6 +259,8 @@ fn timeline_hover_busy(view: &WorkspaceView) -> bool {
         || view.resizing_split.is_some()
         || view.resizing_col.is_some()
         || view.resizing_sidebar.is_some()
+        || view.bar_drag.is_some()
+        || view.stage_drag.is_some()
 }
 
 fn render_status_banner(message: String, theme: Theme, cx: &mut Context<'_, WorkspaceView>) -> Div {
@@ -3865,21 +3867,45 @@ fn render_timeline_row(
     let release_color: Hsla = theme.release.fill;
     let color_idx = usize::try_from(task_id.as_i64().rem_euclid(6)).unwrap_or(0);
     let bar_color: Hsla = theme.gantt_bar_color(color_idx);
-    let has_pipeline_segments = task
+    let can_drag_bar = task.status != flux_core::TaskStatus::Done;
+    let drag_preview = view
+        .bar_drag
+        .filter(|drag| drag.task_id == task_id && can_drag_bar);
+    let stage_drag_preview = view.stage_drag.filter(|drag| drag.task_id == task_id);
+
+    // Apply live drag previews onto a lightweight task clone so bar bounds,
+    // stage spans, and wait blocks stay in exact sync while dragging.
+    let preview_task_owned: Option<GanttTask> =
+        if drag_preview.is_some() || stage_drag_preview.is_some() {
+            let mut cloned = task.clone();
+            if let Some(drag) = drag_preview {
+                cloned.start_date = drag.current_start;
+                cloned.end_date = drag.current_end;
+            }
+            if let Some(drag) = stage_drag_preview
+                && let Some(stage) = cloned.stages.iter_mut().find(|s| s.id == drag.stage_id)
+            {
+                stage.started_at = Some(flux_core::unix_day_start(drag.current_start) + 43_200);
+            }
+            Some(cloned)
+        } else {
+            None
+        };
+    let effective_task = preview_task_owned.as_ref().unwrap_or(task);
+
+    let has_pipeline_segments = effective_task
         .stages
         .iter()
         .any(|stage| stage.started_date().is_some() || stage.ready_date().is_some());
     let track_color = theme.gantt_bar_track(bar_color, has_pipeline_segments);
     let bar_border_color = theme.gantt_bar_border(bar_color, has_pipeline_segments);
-    let drag_preview = view
-        .bar_drag
-        .filter(|drag| drag.task_id == task_id && !has_pipeline_segments);
     let (bar_start_date, bar_end_date) = if has_pipeline_segments {
-        compute_pipeline_bar_bounds(task, today)
-    } else if let Some(drag) = drag_preview {
-        (drag.current_start, drag.current_end)
+        compute_pipeline_bar_bounds(effective_task, today)
     } else {
-        (task.start_date, task.end_date.max(task.start_date))
+        (
+            effective_task.start_date,
+            effective_task.end_date.max(effective_task.start_date),
+        )
     };
 
     let start_offset = timeline_start.days_between(bar_start_date).max(0);
@@ -3918,7 +3944,7 @@ fn render_timeline_row(
 
     let fills = if has_pipeline_segments {
         build_pipeline_fills(
-            task,
+            effective_task,
             bar_start_date,
             timeline_start,
             day_width,
@@ -3932,14 +3958,26 @@ fn render_timeline_row(
     };
     let origin_cell_right = Rc::clone(&view.timeline_origin_x);
 
-    let bar_drag_preview = drag_preview.map(|drag| {
-        format!(
-            "{} → {} ({}天)",
-            drag.current_start.format_short(),
-            drag.current_end.format_short(),
-            drag.current_start.days_between(drag.current_end) + 1
-        )
-    });
+    let bar_drag_preview = if let Some(drag) = stage_drag_preview {
+        let stage_label = effective_task
+            .stages
+            .iter()
+            .find(|s| s.id == drag.stage_id)
+            .map_or("阶段", |s| s.stage_key.label());
+        Some(format!(
+            "{stage_label}开始：{}",
+            drag.current_start.format_short()
+        ))
+    } else {
+        drag_preview.map(|drag| {
+            format!(
+                "{} → {} ({}天)",
+                drag.current_start.format_short(),
+                drag.current_end.format_short(),
+                drag.current_start.days_between(drag.current_end) + 1
+            )
+        })
+    };
 
     div()
         .id(("timeline-row", raw_id))
@@ -4063,7 +4101,7 @@ fn render_timeline_row(
                         }
                         this.dismiss_overlays(cx);
                         this.select_task(task_id, cx);
-                        if !has_pipeline_segments {
+                        if can_drag_bar {
                             let start_x: f32 = event.position.x.into();
                             this.start_bar_drag(task_id, BarDragMode::Move, start_x, cx);
                         }
@@ -4169,14 +4207,73 @@ fn render_timeline_row(
                             .h_full()
                             .bg(bar_color),
                     )
+                })
+                .when(has_pipeline_segments && can_drag_bar, |el| {
+                    el.child(
+                        div()
+                            .id(("bar-resize-start-pipe", raw_id))
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(6.0))
+                            .h_full()
+                            .cursor_ew_resize()
+                            .hover(move |s| s.bg(theme.accent.opacity(0.28)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.start_bar_drag(
+                                            task_id,
+                                            BarDragMode::ResizeStart,
+                                            f32::from(event.position.x),
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("bar-resize-end-pipe", raw_id))
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .w(px(7.0))
+                            .h_full()
+                            .cursor_ew_resize()
+                            .hover(move |s| s.bg(theme.accent.opacity(0.28)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.start_bar_drag(
+                                            task_id,
+                                            BarDragMode::ResizeEnd,
+                                            f32::from(event.position.x),
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            ),
+                    )
                 }),
         )
         .when(has_pipeline_segments, |el| {
+            let mut title_left = bar_left + bar_width + 8.0;
+            if let Some(marker_x) = launch_marker_left
+                && marker_x >= bar_left + bar_width - 2.0
+                && marker_x <= title_left + 120.0
+            {
+                title_left = title_left.max(marker_x + 9.0);
+            }
             el.child(
                 div()
                     .absolute()
                     .top(px(11.0))
-                    .left(px(bar_left + bar_width + 8.0))
+                    .left(px(title_left))
                     .h(px(18.0))
                     .max_w(px(180.0))
                     .overflow_hidden()
@@ -4701,12 +4798,21 @@ fn build_pipeline_fills(
                 .overflow_hidden()
                 .flex()
                 .items_center()
+                .when(is_active, gpui::Styled::cursor_grab)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         if event.click_count >= 2 {
                             cx.stop_propagation();
                             this.open_stage_editor(task_id, stage_id, window, cx);
+                        } else if is_active {
+                            cx.stop_propagation();
+                            this.start_stage_drag(
+                                task_id,
+                                stage_id,
+                                f32::from(event.position.x),
+                                cx,
+                            );
                         }
                     }),
                 )

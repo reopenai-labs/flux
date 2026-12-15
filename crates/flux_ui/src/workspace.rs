@@ -6,9 +6,9 @@ use std::time::Duration;
 use flux_config::{AppConfig, AppState, FontSizePreset, ThemeMode, WindowGeometry};
 use flux_core::{
     AppPaths, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
-    ProjectTaskSummary, SimpleDate, StageAction, StageId, StageKey, TaskId, TaskPriority,
-    TaskStatus, UpdateProject, UpdateStage, UpdateStagePlan, UpdateStageWait, UpdateTask,
-    format_assignees, now_unix_seconds, parse_assignees, unix_day_start,
+    ProjectTaskSummary, SimpleDate, StageAction, StageId, StageKey, StageState, TaskId,
+    TaskPriority, TaskStatus, UpdateProject, UpdateStage, UpdateStagePlan, UpdateStageWait,
+    UpdateTask, format_assignees, now_unix_seconds, parse_assignees, unix_day_start,
 };
 use flux_storage::{Database, ProjectRepository, TaskRepository};
 use gpui::{
@@ -294,6 +294,18 @@ pub(crate) struct BarDragState {
     pub current_end: SimpleDate,
 }
 
+/// Horizontal drag state for adjusting an in-progress stage's start date.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageDragState {
+    pub task_id: TaskId,
+    pub stage_id: StageId,
+    pub start_x: f32,
+    pub original_start: SimpleDate,
+    pub current_start: SimpleDate,
+    pub min_start: Option<SimpleDate>,
+    pub max_start: SimpleDate,
+}
+
 /// Destructive action awaiting confirmation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ConfirmAction {
@@ -391,6 +403,7 @@ pub struct WorkspaceView {
     pub(crate) recording_shortcut_id: Option<&'static str>,
     pub(crate) settings_error: Option<String>,
     pub(crate) bar_drag: Option<BarDragState>,
+    pub(crate) stage_drag: Option<StageDragState>,
     pub(crate) hover_anchor: Point<Pixels>,
     pub(crate) hover_pending_task: Option<TaskId>,
     pub(crate) hover_task_timer: Option<Task<()>>,
@@ -513,6 +526,7 @@ impl WorkspaceView {
             recording_shortcut_id: None,
             settings_error: None,
             bar_drag: None,
+            stage_drag: None,
             hover_anchor: Point::default(),
             hover_pending_task: None,
             hover_task_timer: None,
@@ -3565,6 +3579,9 @@ impl WorkspaceView {
         let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
             return;
         };
+        if task.status == TaskStatus::Done {
+            return;
+        }
         let original_start = task.start_date;
         let original_end = task.end_date.max(task.start_date);
         self.clear_all_popovers();
@@ -3577,6 +3594,48 @@ impl WorkspaceView {
             original_end,
             current_start: original_start,
             current_end: original_end,
+        });
+        cx.notify();
+    }
+
+    /// Starts dragging an in-progress pipeline stage block to adjust its start date.
+    pub(crate) fn start_stage_drag(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        start_x: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
+            return;
+        };
+        let Some(stage_idx) = task.stages.iter().position(|stage| stage.id == stage_id) else {
+            return;
+        };
+        let stage = &task.stages[stage_idx];
+        if stage.state() != StageState::InProgress {
+            return;
+        }
+        let Some(original_start) = stage.started_date() else {
+            return;
+        };
+        let prev_completed = task.stages[..stage_idx]
+            .iter()
+            .rev()
+            .find_map(|prev| (!prev.skipped).then(|| prev.completed_date()).flatten());
+        let min_start = stage.ready_date().or(prev_completed);
+        let max_start = SimpleDate::today().max(original_start);
+
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+        self.stage_drag = Some(StageDragState {
+            task_id,
+            stage_id,
+            start_x,
+            original_start,
+            current_start: original_start,
+            min_start,
+            max_start,
         });
         cx.notify();
     }
@@ -3611,6 +3670,19 @@ impl WorkspaceView {
         }
         let current_x: f32 = event.position.x.into();
         let viewport_width = f32::from(window.viewport_size().width);
+        if let Some(mut drag) = self.stage_drag {
+            let delta_days = ((current_x - drag.start_x) / self.day_width()).round() as i64;
+            let mut next = drag.original_start.add_days(delta_days).min(drag.max_start);
+            if let Some(min_start) = drag.min_start {
+                next = next.max(min_start);
+            }
+            if next != drag.current_start {
+                drag.current_start = next;
+                self.stage_drag = Some(drag);
+                cx.notify();
+            }
+            return;
+        }
         if let Some(mut drag) = self.bar_drag {
             let day_width = self.day_width();
             let delta_days = ((current_x - drag.start_x) / day_width).round() as i64;
@@ -3749,6 +3821,24 @@ impl WorkspaceView {
     ) {
         let mut changed = false;
         let mut layout_changed = false;
+        if let Some(drag) = self.stage_drag.take() {
+            if drag.current_start != drag.original_start
+                && let Some(stage) = self
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == drag.task_id)
+                    .and_then(|task| task.stages.iter().find(|s| s.id == drag.stage_id))
+                    .cloned()
+            {
+                let payload = UpdateStage {
+                    started_at: Some(noon_timestamp(drag.current_start)),
+                    completed_at: None,
+                    note: stage.note,
+                };
+                self.update_stage_async(drag.task_id, drag.stage_id, payload, None, cx);
+            }
+            changed = true;
+        }
         if let Some(drag) = self.bar_drag.take() {
             if (drag.current_start != drag.original_start || drag.current_end != drag.original_end)
                 && let Some(task) = self
@@ -4022,7 +4112,7 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        if self.bar_drag.take().is_some() {
+        if self.bar_drag.take().is_some() || self.stage_drag.take().is_some() {
             cx.notify();
             cx.stop_propagation();
             return;
