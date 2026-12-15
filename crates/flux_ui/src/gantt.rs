@@ -1,5 +1,5 @@
 use flux_core::{
-    GanttTask, Project, SimpleDate, StageState, TaskId, TaskPriority, WaitReason, format_assignees,
+    GanttTask, Project, SimpleDate, StageState, TaskId, TaskPriority, format_assignees,
 };
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString,
@@ -10,12 +10,16 @@ use crate::Theme;
 use crate::workspace::{
     ActiveDatePicker, ActiveDropdown, CellEditTarget, DAY_COLUMN_WIDTH, DateField, DraggedTask,
     DropdownKind, DuplicateTaskPrompt, EditableField, StageAdjustPrompt, StageEditState,
-    StageEditorDateField, TaskContextMenu, WaitReasonPrompt, WorkspaceView,
+    StageEditorDateField, StageWaitEditState, TaskContextMenu, WaitReasonPrompt, WorkspaceView,
 };
 
 const HEADER_HEIGHT: f32 = 46.0;
 const ROW_HEIGHT: f32 = 40.0;
 const RELEASE_MILESTONE_HEX: u32 = 0x007C_3AED;
+/// Horizontal padding between the date range edges and the outer capsule.
+const GANTT_BAR_PADDING_X: f32 = 5.0;
+/// Inner inset for every pipeline segment; adjacent segments keep a 2px gap.
+const SEGMENT_INSET_X: f32 = 1.0;
 
 #[derive(Clone)]
 struct ProjectReleaseMilestone {
@@ -178,6 +182,9 @@ pub(crate) fn render_gantt(view: &WorkspaceView, cx: &mut Context<'_, WorkspaceV
         .when_some(view.stage_editor.as_ref(), |el, editor| {
             el.child(render_stage_editor(editor, theme, cx))
         })
+        .when_some(view.stage_wait_editor.as_ref(), |el, editor| {
+            el.child(render_stage_wait_editor(editor, theme, cx))
+        })
         .when_some(view.wait_reason_prompt.as_ref(), |el, prompt| {
             el.child(render_wait_reason_prompt(view, prompt, theme, cx))
         })
@@ -210,6 +217,7 @@ pub(crate) fn render_gantt(view: &WorkspaceView, cx: &mut Context<'_, WorkspaceV
 fn timeline_hover_busy(view: &WorkspaceView) -> bool {
     view.active_dropdown.is_some()
         || view.wait_reason_prompt.is_some()
+        || view.stage_wait_editor.is_some()
         || view.stage_adjust_prompt.is_some()
         || view.active_date_picker.is_some()
         || view.context_menu.is_some()
@@ -1748,13 +1756,14 @@ fn render_stage_menu(
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
+                            cx.listener(move |this, _event, window, cx| {
                                 cx.stop_propagation();
                                 this.open_wait_reason_prompt(
                                     task_id,
                                     stage_id,
                                     next_stage_id,
                                     prompt_pos,
+                                    window,
                                     cx,
                                 );
                             }),
@@ -1806,6 +1815,24 @@ fn render_stage_menu(
         } else {
             current.sort_order
         };
+        if current.ready_date().is_some() {
+            menu = menu.child(
+                stage_menu_item(
+                    "stage-menu-edit-wait",
+                    raw_id,
+                    "编辑等待信息…".into(),
+                    theme.accent_text,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.open_stage_wait_editor(task_id, stage_id, window, cx);
+                    }),
+                ),
+            );
+        }
         let jump_targets: Vec<(flux_core::StageId, &'static str, Hsla)> = task
             .stages
             .iter()
@@ -2117,81 +2144,14 @@ fn render_wait_reason_prompt(
         })
         .unwrap_or("下一阶段");
 
-    let dependencies = task.map_or_else(Vec::new, |task| task.dependencies.clone());
-    let counterparty_chips: Vec<Stateful<Div>> = dependencies
-        .into_iter()
-        .enumerate()
-        .map(|(idx, dep)| {
-            let selected = prompt.counterparty.as_deref() == Some(dep.as_str());
-            let dep_for_click = dep.clone();
-            let next_value = if selected { None } else { Some(dep_for_click) };
-            let chip = div()
-                .id(("wait-counterparty-chip", idx))
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(if selected { theme.accent } else { theme.border })
-                .bg(if selected {
-                    theme.surface_selected
-                } else {
-                    theme.surface
-                })
-                .text_size(px(11.5))
-                .text_color(if selected {
-                    theme.accent_text
-                } else {
-                    theme.text_secondary
-                })
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.surface_hover))
-                .child(dep);
-            chip.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.set_wait_prompt_counterparty(next_value.clone(), cx);
-                }),
-            )
-        })
-        .collect();
-
-    let reason_rows = WaitReason::ALL
-        .into_iter()
-        .enumerate()
-        .map(|(idx, reason)| {
-            div()
-                .id(("wait-reason-item", idx))
-                .h(px(30.0))
-                .px_2()
-                .rounded(px(5.0))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.surface_hover))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.confirm_wait_reason(reason, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(theme.text_primary)
-                        .child(reason.label()),
-                )
-        });
-
     deferred(
         anchored()
             .position(prompt.position)
             .snap_to_window_with_margin(px(8.0))
             .child(
                 div()
-                    .w(px(232.0))
-                    .p_2()
+                    .w(px(270.0))
+                    .p_2p5()
                     .rounded(px(10.0))
                     .bg(theme.surface)
                     .border_1()
@@ -2199,7 +2159,7 @@ fn render_wait_reason_prompt(
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap_2()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_this, _event, _window, cx| {
@@ -2208,35 +2168,71 @@ fn render_wait_reason_prompt(
                     )
                     .child(
                         div()
-                            .px_1()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_muted)
                             .child(format!("等待「{next_label}」开始的原因")),
                     )
-                    .when(!counterparty_chips.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px_1()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child("等待对象（可选，来自外部依赖）"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_1()
-                                        .children(counterparty_chips),
-                                ),
-                        )
-                    })
-                    .child(div().flex().flex_col().gap_0p5().children(reason_rows)),
+                    .child(prompt.input.clone())
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child("可选，用一句话说明等待原因"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("wait-prompt-cancel-btn")
+                                    .h(px(26.0))
+                                    .px_2p5()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.cancel_wait_reason_prompt(cx);
+                                        }),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("wait-prompt-confirm-btn")
+                                    .h(px(26.0))
+                                    .px_2p5()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent_fill)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0x00FF_FFFF))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.accent_fill_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.confirm_wait_reason(cx);
+                                        }),
+                                    )
+                                    .child("确认等待"),
+                            ),
+                    ),
             ),
     )
     .with_priority(2)
@@ -2708,8 +2704,8 @@ fn render_timeline_row(
     let duration = bar_start_date.days_between(bar_end_date) + 1;
     // The capsule extends 5px beyond the date range on both sides so its inner
     // blocks keep a symmetric gap from the border and the left accent rail.
-    let bar_left = f32_from_i64(start_offset) * day_width - 5.0;
-    let bar_width = (f32_from_i64(duration) * day_width + 10.0).max(20.0);
+    let bar_left = f32_from_i64(start_offset) * day_width - GANTT_BAR_PADDING_X;
+    let bar_width = (f32_from_i64(duration) * day_width + GANTT_BAR_PADDING_X * 2.0).max(20.0);
     let fill_width = bar_width * (f32::from(task.status.progress_percent()) / 100.0);
 
     let bar_label: SharedString = if task.assignees.is_empty() {
@@ -2911,8 +2907,10 @@ fn compute_pipeline_bar_bounds(task: &GanttTask, today: SimpleDate) -> (SimpleDa
         }
         if let Some(ready) = stage.ready_date() {
             start = start.min(ready);
+            // Waiting occupies `(ready, started)`; the ready day already belongs
+            // to the previous stage's completion day.
             let wait_end = if let Some(started) = stage.started_date() {
-                started
+                started.add_days(-1)
             } else if stage.state() == StageState::Waiting {
                 today
             } else {
@@ -2922,11 +2920,83 @@ fn compute_pipeline_bar_bounds(task: &GanttTask, today: SimpleDate) -> (SimpleDa
         }
         if let Some(started) = stage.started_date() {
             start = start.min(started);
+            // Active work includes its completion day; `today` is included while in progress.
             let stage_end = stage.completed_date().unwrap_or(today).max(started);
             end = end.max(stage_end);
         }
     }
     (start, end.max(start))
+}
+
+#[derive(Clone, Copy)]
+struct StageActiveSpan {
+    start_day: f32,
+    end_day_exclusive: f32,
+}
+
+/// Computes fractional day spans for active stage blocks.
+///
+/// A stage's start and end dates are both inclusive. Normally each stage owns
+/// whole day cells, but when the next stage starts on the same day the previous
+/// one ends, both stages include that boundary day; that shared cell is split
+/// evenly between them so every adjacent block keeps the same visual gutter.
+fn stage_active_spans(
+    task: &GanttTask,
+    bar_start: SimpleDate,
+    today: SimpleDate,
+) -> Vec<Option<StageActiveSpan>> {
+    let ranges: Vec<Option<(i64, i64)>> = task
+        .stages
+        .iter()
+        .map(|stage| {
+            if stage.skipped {
+                return None;
+            }
+            let started = stage.started_date()?;
+            let days = stage.active_span_days(today).max(1);
+            let start = bar_start.days_between(started);
+            Some((start, start + days - 1))
+        })
+        .collect();
+
+    let shared_fraction = |day: i64, index: usize, from_end: bool| -> f32 {
+        let mut position = 0_usize;
+        let mut count = 0_usize;
+        for (idx, range) in ranges.iter().enumerate() {
+            if let Some((start, end)) = *range
+                && start <= day
+                && day <= end
+            {
+                if idx < index {
+                    position += 1;
+                }
+                count += 1;
+            }
+        }
+        if count <= 1 {
+            return 0.0;
+        }
+        let numerator = if from_end {
+            count - 1 - position
+        } else {
+            position
+        };
+        f32_from_usize(numerator) / f32_from_usize(count)
+    };
+
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(index, range)| {
+            let (start, end) = (*range)?;
+            let start_fraction = shared_fraction(start, index, false);
+            let end_fraction = shared_fraction(end, index, true);
+            Some(StageActiveSpan {
+                start_day: f32_from_i64(start) + start_fraction,
+                end_day_exclusive: f32_from_i64(end + 1) - end_fraction,
+            })
+        })
+        .collect()
 }
 
 fn build_pipeline_fills(
@@ -2939,24 +3009,23 @@ fn build_pipeline_fills(
 ) -> Vec<Stateful<Div>> {
     let white: Hsla = rgb(0x00FF_FFFF).into();
     let task_id = task.id;
+    let active_spans = stage_active_spans(task, bar_start, today);
     let mut views: Vec<Stateful<Div>> = Vec::new();
-    for stage in &task.stages {
+    for (stage_index, stage) in task.stages.iter().enumerate() {
         if stage.skipped {
             continue;
         }
 
         if let Some(ready) = stage.ready_date() {
-            let is_waiting_now =
-                stage.started_date().is_none() && stage.state() == StageState::Waiting;
-            let end_exclusive = match stage.started_date() {
-                Some(started) => started,
-                None if is_waiting_now => today.add_days(1),
-                None => ready,
-            };
-            let days = ready.days_between(end_exclusive);
+            // Waiting starts the day after the previous stage completed and
+            // ends the day before this stage started (or through today while waiting).
+            let wait_start = ready.add_days(1);
+            let days = stage.wait_days(today);
             if days > 0 {
-                let left = f32_from_i64(bar_start.days_between(ready)) * day_width + 5.0;
-                let width = (f32_from_i64(days) * day_width - 2.0).max(4.0);
+                let left = f32_from_i64(bar_start.days_between(wait_start)) * day_width
+                    + GANTT_BAR_PADDING_X
+                    + SEGMENT_INSET_X;
+                let width = (f32_from_i64(days) * day_width - SEGMENT_INSET_X * 2.0).max(4.0);
                 let wait_label: Option<String> = if width >= 48.0 {
                     Some(format!("等待{days}天"))
                 } else if width >= 22.0 {
@@ -2977,22 +3046,30 @@ fn build_pipeline_fills(
                         .rounded(px(4.0))
                         .bg(theme.surface.opacity(0.62))
                         .border_1()
-                        .border_color(theme.text_muted.opacity(0.22))
+                        .border_color(theme.text_muted.opacity(0.28))
                         .overflow_hidden()
                         .flex()
                         .items_center()
                         .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                             this.set_hovered_wait_stage(task_id, stage_id, *hovered, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.open_stage_wait_editor(task_id, stage_id, window, cx);
+                            }),
+                        )
                         .when_some(wait_label, |el, text| {
                             el.child(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .px_1()
+                                    .pl(px(6.0))
+                                    .pr_1()
                                     .truncate()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_secondary)
                                     .child(text),
                             )
@@ -3001,14 +3078,11 @@ fn build_pipeline_fills(
             }
         }
 
-        if let Some(started) = stage.started_date() {
-            let end_exclusive = match stage.completed_date() {
-                Some(completed) => completed.max(started.add_days(1)),
-                None => today.add_days(1).max(started.add_days(1)),
-            };
-            let days = started.days_between(end_exclusive).max(1);
-            let left = f32_from_i64(bar_start.days_between(started)) * day_width + 5.0;
-            let width = (f32_from_i64(days) * day_width - 2.0).max(4.0);
+        if let Some(span) = active_spans.get(stage_index).copied().flatten() {
+            let left = span.start_day * day_width + GANTT_BAR_PADDING_X + SEGMENT_INSET_X;
+            let width = ((span.end_day_exclusive - span.start_day) * day_width
+                - SEGMENT_INSET_X * 2.0)
+                .max(4.0);
             let stage_color: Hsla = rgb(stage.stage_key.color_hex()).into();
             let is_active = stage.state() == StageState::InProgress;
             let fill_id = u64::try_from(stage.id.as_i64()).unwrap_or(0);
@@ -3022,8 +3096,11 @@ fn build_pipeline_fills(
                 .h(px(20.0))
                 .rounded(px(4.0))
                 .bg(stage_color)
-                .when(is_active, |el| {
-                    el.border_1().border_color(white.opacity(0.9))
+                .border_1()
+                .border_color(if is_active {
+                    white.opacity(0.9)
+                } else {
+                    white.opacity(0.18)
                 })
                 .overflow_hidden()
                 .flex()
@@ -3539,7 +3616,7 @@ fn render_stage_editor(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(theme.text_muted)
-                                    .child("可调整实际起止日期与备注"),
+                                    .child("可调整实际起止日期、备注与等待信息"),
                             ),
                     )
                     .child(render_stage_editor_date_field(
@@ -3558,6 +3635,9 @@ fn render_stage_editor(
                         theme,
                         cx,
                     ))
+                    .when_some(editor.ready_date, |el, ready_date| {
+                        el.child(render_stage_editor_wait_section(editor, ready_date, theme))
+                    })
                     .child(field("备注", editor.note_input.clone(), theme))
                     .when_some(editor.error.clone(), |el, error| {
                         el.child(
@@ -3658,6 +3738,257 @@ fn render_stage_editor(
                                     ),
                             ),
                     ),
+            ),
+    )
+    .with_priority(4)
+}
+
+fn render_stage_editor_wait_section(
+    editor: &StageEditState,
+    ready_date: SimpleDate,
+    theme: Theme,
+) -> Div {
+    let today = SimpleDate::today();
+    let wait_days = match editor.start_date {
+        Some(started) => ready_date.days_between(started).saturating_sub(1).max(0),
+        None => ready_date.days_between(today).max(0),
+    };
+    let status = if editor.start_date.is_some() {
+        format!("已结束 · 等待 {wait_days} 天")
+    } else {
+        format!("等待中 · 已等待 {wait_days} 天")
+    };
+    div()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme.grid_line)
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child("等待信息"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child(status),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .child("等待原因"),
+        )
+        .child(editor.wait_input.clone())
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme.text_muted)
+                .child("可选，用一句话说明等待原因"),
+        )
+}
+
+fn render_stage_wait_editor(
+    editor: &StageWaitEditState,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let today = SimpleDate::today();
+    let wait_start = editor.ready_date.add_days(1);
+    let range_text = match editor.started_date {
+        Some(started) => {
+            if editor.wait_days > 0 {
+                format!(
+                    "{} ~ {} · {} 天",
+                    wait_start.format_iso(),
+                    started.add_days(-1).format_iso(),
+                    editor.wait_days
+                )
+            } else {
+                format!(
+                    "{} 结束，{} 开始 · 无等待天数",
+                    editor.ready_date.format_iso(),
+                    started.format_iso()
+                )
+            }
+        }
+        None => {
+            if editor.wait_days > 0 {
+                format!(
+                    "{} ~ {} · 已等待 {} 天",
+                    wait_start.format_iso(),
+                    today.format_iso(),
+                    editor.wait_days
+                )
+            } else {
+                format!("{} 就绪 · 等待中", editor.ready_date.format_iso())
+            }
+        }
+    };
+
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child("编辑等待信息"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child(format!("阶段：{}", editor.stage_label)),
+                ),
+        )
+        .child(
+            div()
+                .px_2p5()
+                .py_2()
+                .rounded(px(8.0))
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.grid_line)
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("等待区间"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_primary)
+                        .child(range_text),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .child("等待原因"),
+        )
+        .child(editor.input.clone())
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme.text_muted)
+                .child("可选，用一句话说明等待原因"),
+        )
+        .child(
+            div()
+                .pt_1()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    div()
+                        .id("wait-editor-cancel-btn")
+                        .h(px(28.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(move |s| s.bg(theme.surface_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.close_stage_wait_editor(cx);
+                            }),
+                        )
+                        .child("取消"),
+                )
+                .child(
+                    div()
+                        .id("wait-editor-save-btn")
+                        .h(px(28.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.0))
+                        .bg(theme.accent_fill)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0x00FF_FFFF))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.accent_fill_hover))
+                        .active(move |s| s.bg(theme.accent_fill_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.submit_stage_wait_editor(cx);
+                            }),
+                        )
+                        .child("保存"),
+                ),
+        );
+
+    deferred(
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.32))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.close_stage_wait_editor(cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(360.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(body),
             ),
     )
     .with_priority(4)
@@ -4155,12 +4486,9 @@ fn render_stage_summary_section(
         if wait_days > 0 {
             parts.push(format!("本次等待 {wait_days}天"));
         }
-        parts.push(match stage.wait_reason {
-            Some(reason) => reason.label().to_string(),
-            None => "未记录原因".to_string(),
-        });
-        if let Some(counterparty) = &stage.wait_counterparty {
-            parts.push(format!("对象: {counterparty}"));
+        match stage.wait_reason.as_deref().map(str::trim) {
+            Some(text) if !text.is_empty() => parts.push(text.to_string()),
+            _ => parts.push("未记录原因".to_string()),
         }
         rows.push(
             div()
@@ -4313,4 +4641,104 @@ fn f32_from_usize(value: usize) -> f32 {
 #[allow(clippy::cast_precision_loss)]
 fn f32_from_i64(value: i64) -> f32 {
     value as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use flux_core::{
+        GanttTask, ProjectId, SimpleDate, StageId, StageKey, TaskId, TaskPriority, TaskStage,
+        TaskStatus, unix_day_start,
+    };
+
+    use super::stage_active_spans;
+
+    const BASE_DAY: i64 = 20_000;
+
+    fn day(offset: i64) -> SimpleDate {
+        SimpleDate::from_epoch_days(BASE_DAY + offset)
+    }
+
+    fn stage(
+        id: i64,
+        key: StageKey,
+        sort_order: i64,
+        started: Option<i64>,
+        completed: Option<i64>,
+    ) -> TaskStage {
+        TaskStage {
+            id: StageId(id),
+            task_id: TaskId(1),
+            stage_key: key,
+            round: 1,
+            sort_order,
+            planned_start: None,
+            planned_end: None,
+            ready_at: None,
+            started_at: started.map(|offset| unix_day_start(day(offset))),
+            completed_at: completed.map(|offset| unix_day_start(day(offset))),
+            skipped: false,
+            wait_reason: None,
+            note: None,
+        }
+    }
+
+    fn task(stages: Vec<TaskStage>) -> GanttTask {
+        GanttTask {
+            id: TaskId(1),
+            project_id: ProjectId(1),
+            title: "Task".into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            dependencies: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            test_submit_date: None,
+            end_date: day(10),
+            status: TaskStatus::InProgress,
+            sort_order: 0,
+            stages,
+            milestones: Vec::new(),
+        }
+    }
+
+    fn assert_span(span: Option<super::StageActiveSpan>, start: f32, end: f32) -> bool {
+        span.is_some_and(|span| {
+            (span.start_day - start).abs() < 1e-4 && (span.end_day_exclusive - end).abs() < 1e-4
+        })
+    }
+
+    #[test]
+    fn same_day_handoff_splits_shared_day_between_stages() {
+        let task = task(vec![
+            stage(1, StageKey::Design, 0, Some(0), Some(2)),
+            stage(2, StageKey::Dev, 1, Some(2), Some(4)),
+        ]);
+        let spans = stage_active_spans(&task, day(0), day(10));
+        assert!(assert_span(spans[0], 0.0, 2.5));
+        assert!(assert_span(spans[1], 2.5, 5.0));
+    }
+
+    #[test]
+    fn next_day_handoff_keeps_whole_day_spans() {
+        let task = task(vec![
+            stage(1, StageKey::Design, 0, Some(0), Some(1)),
+            stage(2, StageKey::Dev, 1, Some(2), Some(3)),
+        ]);
+        let spans = stage_active_spans(&task, day(0), day(10));
+        assert!(assert_span(spans[0], 0.0, 2.0));
+        assert!(assert_span(spans[1], 2.0, 4.0));
+    }
+
+    #[test]
+    fn multiple_handoffs_on_one_day_partition_the_day_evenly() {
+        let task = task(vec![
+            stage(1, StageKey::Design, 0, Some(0), Some(1)),
+            stage(2, StageKey::Dev, 1, Some(1), Some(1)),
+            stage(3, StageKey::Integration, 2, Some(1), Some(2)),
+        ]);
+        let spans = stage_active_spans(&task, day(0), day(10));
+        assert!(assert_span(spans[0], 0.0, 4.0 / 3.0));
+        assert!(assert_span(spans[1], 4.0 / 3.0, 5.0 / 3.0));
+        assert!(assert_span(spans[2], 5.0 / 3.0, 3.0));
+    }
 }

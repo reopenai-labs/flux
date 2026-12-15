@@ -4,7 +4,7 @@ use flux_config::AppState;
 use flux_core::{
     AppPaths, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
     ProjectTaskSummary, SimpleDate, StageAction, StageId, TaskId, TaskPriority, TaskStatus,
-    UpdateProject, UpdateStage, UpdateTask, WaitReason, format_assignees, now_unix_seconds,
+    UpdateProject, UpdateStage, UpdateStageWait, UpdateTask, format_assignees, now_unix_seconds,
     parse_assignees, unix_day_start,
 };
 use flux_storage::{Database, ProjectRepository, TaskRepository};
@@ -117,11 +117,29 @@ pub(crate) struct StageEditState {
     pub stage_id: StageId,
     pub start_date: Option<SimpleDate>,
     pub end_date: Option<SimpleDate>,
+    pub ready_date: Option<SimpleDate>,
+    pub wait_input: Entity<TextInput>,
+    pub initial_wait_text: String,
     pub active_date_field: Option<StageEditorDateField>,
     pub picker_month: SimpleDate,
     pub note_input: Entity<TextInput>,
     pub error: Option<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Modal editor for the wait reason text of a stage that has a wait record.
+///
+/// This works for both a stage that is currently waiting and one whose wait has
+/// already ended (in progress / done).
+pub(crate) struct StageWaitEditState {
+    pub task_id: TaskId,
+    pub stage_id: StageId,
+    pub stage_label: String,
+    pub ready_date: SimpleDate,
+    pub started_date: Option<SimpleDate>,
+    pub wait_days: i64,
+    pub input: Entity<TextInput>,
+    _subscription: Subscription,
 }
 
 /// Popover for manually adjusting/rolling back a task's current pipeline stage.
@@ -131,14 +149,14 @@ pub(crate) struct StageAdjustPrompt {
     pub position: Point<Pixels>,
 }
 
-/// Popover asking why the next pipeline stage must wait before starting.
-#[derive(Debug, Clone)]
+/// Popover asking for the optional wait reason text before starting the next stage.
 pub(crate) struct WaitReasonPrompt {
     pub task_id: TaskId,
     pub stage_id: StageId,
     pub next_stage_id: StageId,
     pub position: Point<Pixels>,
-    pub counterparty: Option<String>,
+    pub input: Entity<TextInput>,
+    _subscription: Subscription,
 }
 
 /// Date columns edited via the visual calendar picker.
@@ -231,6 +249,7 @@ pub struct WorkspaceView {
     pub(crate) wait_reason_prompt: Option<WaitReasonPrompt>,
     pub(crate) stage_adjust_prompt: Option<StageAdjustPrompt>,
     pub(crate) stage_editor: Option<StageEditState>,
+    pub(crate) stage_wait_editor: Option<StageWaitEditState>,
     pub(crate) active_date_picker: Option<ActiveDatePicker>,
     pub(crate) context_menu: Option<TaskContextMenu>,
     pub(crate) duplicate_prompt: Option<DuplicateTaskPrompt>,
@@ -278,6 +297,7 @@ impl WorkspaceView {
             wait_reason_prompt: None,
             stage_adjust_prompt: None,
             stage_editor: None,
+            stage_wait_editor: None,
             active_date_picker: None,
             context_menu: None,
             duplicate_prompt: None,
@@ -350,6 +370,7 @@ impl WorkspaceView {
         self.hovered_timeline_task = None;
         self.hovered_wait_stage = None;
         self.stage_editor = None;
+        self.stage_wait_editor = None;
         self.duplicate_prompt = None;
         self.clear_all_popovers();
         self.active_cell_edit = None;
@@ -1623,6 +1644,9 @@ impl WorkspaceView {
         if self.stage_editor.take().is_some() {
             changed = true;
         }
+        if self.stage_wait_editor.take().is_some() {
+            changed = true;
+        }
         if self.selected_task_id.take().is_some() {
             changed = true;
         }
@@ -1698,11 +1722,14 @@ impl WorkspaceView {
             self.commit_cell_edit(cx);
         }
         self.clear_all_popovers();
-        let Some(stage) = self
-            .tasks
+        self.stage_wait_editor = None;
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let Some(stage) = task
+            .stages
             .iter()
-            .find(|task| task.id == task_id)
-            .and_then(|task| task.stages.iter().find(|stage| stage.id == stage_id))
+            .find(|stage| stage.id == stage_id)
             .cloned()
         else {
             return;
@@ -1710,6 +1737,8 @@ impl WorkspaceView {
 
         let start_date = stage.started_date();
         let end_date = stage.completed_date();
+        let ready_date = stage.ready_date();
+        let wait_text = stage.wait_reason.clone().unwrap_or_default();
         let picker_month = start_date
             .or(end_date)
             .unwrap_or_else(SimpleDate::today)
@@ -1720,9 +1749,14 @@ impl WorkspaceView {
             input.set_value(&note_value, cx);
             input
         });
+        let wait_input = cx.new(|cx| {
+            let mut input = TextInput::new("等待原因（可选）", cx);
+            input.set_value(&wait_text, cx);
+            input
+        });
 
-        let subs =
-            vec![cx.subscribe_in(
+        let subs = vec![
+            cx.subscribe_in(
                 &note_input,
                 window,
                 |this, _, event, _window, cx| match event {
@@ -1735,7 +1769,17 @@ impl WorkspaceView {
                         this.toggle_stage_editor_picker(StageEditorDateField::End, cx);
                     }
                 },
-            )];
+            ),
+            cx.subscribe_in(
+                &wait_input,
+                window,
+                |this, _, event, _window, cx| match event {
+                    TextInputEvent::Submit => this.submit_stage_editor(cx),
+                    TextInputEvent::Cancel => this.close_stage_editor(cx),
+                    TextInputEvent::NextField | TextInputEvent::PrevField => {}
+                },
+            ),
+        ];
 
         let focus_handle = note_input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
@@ -1744,6 +1788,9 @@ impl WorkspaceView {
             stage_id,
             start_date,
             end_date,
+            ready_date,
+            wait_input,
+            initial_wait_text: wait_text,
             active_date_field: None,
             picker_month,
             note_input,
@@ -1798,8 +1845,9 @@ impl WorkspaceView {
             StageEditorDateField::Start => {
                 if let Some(date) = chosen {
                     editor.start_date = Some(date);
+                    // Keep the range inclusive and valid: a stage may start and end on the same day.
                     if editor.end_date.is_some_and(|end| end < date) {
-                        editor.end_date = None;
+                        editor.end_date = Some(date);
                     }
                 }
             }
@@ -1834,6 +1882,14 @@ impl WorkspaceView {
         let start_date = editor.start_date;
         let end_date = editor.end_date;
         let note_raw = editor.note_input.read(cx).value().trim().to_string();
+        let wait_raw = editor.wait_input.read(cx).value().trim().to_string();
+        let wait_update = if editor.ready_date.is_some() && wait_raw != editor.initial_wait_text {
+            Some(UpdateStageWait {
+                reason: (!wait_raw.is_empty()).then_some(wait_raw),
+            })
+        } else {
+            None
+        };
 
         let Some(start_date) = start_date else {
             self.set_stage_editor_error("请选择开始日期".into(), cx);
@@ -1855,7 +1911,84 @@ impl WorkspaceView {
             },
         };
         self.stage_editor = None;
-        self.update_stage_async(task_id, stage_id, payload, cx);
+        self.update_stage_async(task_id, stage_id, payload, wait_update, cx);
+    }
+
+    pub(crate) fn open_stage_wait_editor(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.stage_editor = None;
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let Some(stage) = task
+            .stages
+            .iter()
+            .find(|stage| stage.id == stage_id)
+            .cloned()
+        else {
+            return;
+        };
+        if stage.skipped {
+            return;
+        }
+        let Some(ready_date) = stage.ready_date() else {
+            return;
+        };
+        let today = SimpleDate::today();
+        let wait_text = stage.wait_reason.clone().unwrap_or_default();
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("等待原因（可选）", cx);
+            input.set_value(&wait_text, cx);
+            input
+        });
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
+                TextInputEvent::Submit => this.submit_stage_wait_editor(cx),
+                TextInputEvent::Cancel => this.close_stage_wait_editor(cx),
+                TextInputEvent::NextField | TextInputEvent::PrevField => {}
+            });
+        let focus_handle = input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        self.stage_wait_editor = Some(StageWaitEditState {
+            task_id,
+            stage_id,
+            stage_label: stage.stage_key.label().to_string(),
+            ready_date,
+            started_date: stage.started_date(),
+            wait_days: stage.wait_days(today).max(0),
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_stage_wait_editor(&mut self, cx: &mut Context<'_, Self>) {
+        self.stage_wait_editor = None;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_stage_wait_editor(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(editor) = self.stage_wait_editor.take() else {
+            return;
+        };
+        let text = editor.input.read(cx).value().trim().to_string();
+        self.update_stage_wait_async(
+            editor.task_id,
+            editor.stage_id,
+            UpdateStageWait {
+                reason: (!text.is_empty()).then_some(text),
+            },
+            cx,
+        );
     }
 
     fn set_stage_editor_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
@@ -1883,6 +2016,7 @@ impl WorkspaceView {
         task_id: TaskId,
         stage_id: StageId,
         payload: UpdateStage,
+        wait_update: Option<UpdateStageWait>,
         cx: &mut Context<'_, Self>,
     ) {
         let Some(project_id) = self.selected_project_id else {
@@ -1897,6 +2031,9 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move {
                     task_repo.update_stage(task_id, stage_id, &payload, now)?;
+                    if let Some(wait_update) = &wait_update {
+                        task_repo.update_stage_wait(task_id, stage_id, wait_update, now)?;
+                    }
                     task_repo.list_by_project(project_id)
                 })
                 .await;
@@ -1913,6 +2050,50 @@ impl WorkspaceView {
                     Err(err) => {
                         error!(error = %err, "failed to update task stage");
                         this.status_message = Some(format!("更新阶段失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn update_stage_wait_async(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        payload: UpdateStageWait,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let task_repo = self.task_repo.clone();
+        let now = now_unix_seconds();
+        self.status_message = None;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.update_stage_wait(task_id, stage_id, &payload, now)?;
+                    task_repo.list_by_project(project_id)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to update stage wait info");
+                        this.status_message = Some(format!("更新等待信息失败: {err}"));
                     }
                 }
                 cx.notify();
@@ -2040,42 +2221,48 @@ impl WorkspaceView {
         stage_id: StageId,
         next_stage_id: StageId,
         position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         self.active_dropdown = None;
         self.stage_adjust_prompt = None;
+        self.wait_reason_prompt = None;
+        let input = cx.new(|cx| TextInput::new("等待原因（可选）", cx));
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
+                TextInputEvent::Submit => this.confirm_wait_reason(cx),
+                TextInputEvent::Cancel => this.cancel_wait_reason_prompt(cx),
+                TextInputEvent::NextField | TextInputEvent::PrevField => {}
+            });
+        let focus_handle = input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
         self.wait_reason_prompt = Some(WaitReasonPrompt {
             task_id,
             stage_id,
             next_stage_id,
             position,
-            counterparty: None,
+            input,
+            _subscription: subscription,
         });
         cx.notify();
     }
 
-    pub(crate) fn set_wait_prompt_counterparty(
-        &mut self,
-        counterparty: Option<String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(prompt) = &mut self.wait_reason_prompt {
-            prompt.counterparty = counterparty;
-            cx.notify();
-        }
+    pub(crate) fn cancel_wait_reason_prompt(&mut self, cx: &mut Context<'_, Self>) {
+        self.wait_reason_prompt = None;
+        cx.notify();
     }
 
-    pub(crate) fn confirm_wait_reason(&mut self, reason: WaitReason, cx: &mut Context<'_, Self>) {
+    pub(crate) fn confirm_wait_reason(&mut self, cx: &mut Context<'_, Self>) {
         let Some(prompt) = self.wait_reason_prompt.take() else {
             return;
         };
+        let text = prompt.input.read(cx).value().trim().to_string();
         self.apply_stage_action_async(
             prompt.task_id,
             StageAction::CompleteAndWait {
                 stage_id: prompt.stage_id,
                 next_stage_id: prompt.next_stage_id,
-                reason,
-                counterparty: prompt.counterparty,
+                reason: (!text.is_empty()).then_some(text),
             },
             cx,
         );

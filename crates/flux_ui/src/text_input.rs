@@ -24,7 +24,9 @@ pub enum TextInputEvent {
 }
 
 /// Full-featured single-line text input with macOS IME, uppercase, selection,
-/// copy/cut/paste, and `Cmd+A` select-all support.
+/// copy/cut/paste, `Cmd+A` select-all, and standard macOS caret/selection
+/// shortcuts (`Shift+Arrow`, `Option/Ctrl+Arrow`, `Cmd+Arrow`, word deletion,
+/// and Emacs-style Control bindings).
 pub struct TextInput {
     focus_handle: FocusHandle,
     value: String,
@@ -125,42 +127,124 @@ impl TextInput {
         self.marked_range = None;
     }
 
+    fn delete_range(&mut self, range: Range<usize>) {
+        let start = clamp_char_boundary(&self.value, range.start);
+        let end = clamp_char_boundary(&self.value, range.end.max(start));
+        if start >= end {
+            return;
+        }
+        self.value.replace_range(start..end, "");
+        self.selected_range = start..start;
+        self.selection_reversed = false;
+        self.marked_range = None;
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if self.selected_range.is_empty() {
+            return false;
+        }
+        self.delete_range(self.selected_range.clone());
+        true
+    }
+
     fn delete_selection_or_prev_char(&mut self) {
-        if !self.selected_range.is_empty() {
-            let range = self.selected_range.clone();
-            self.value.replace_range(range.clone(), "");
-            self.selected_range = range.start..range.start;
-            self.selection_reversed = false;
-            self.marked_range = None;
+        if self.delete_selection() {
             return;
         }
         let cursor = self.cursor_offset();
         if cursor > 0 {
             let prev = prev_char_boundary(&self.value, cursor);
-            self.value.replace_range(prev..cursor, "");
-            self.selected_range = prev..prev;
-            self.selection_reversed = false;
-            self.marked_range = None;
+            self.delete_range(prev..cursor);
         }
     }
 
     fn delete_selection_or_next_char(&mut self) {
-        if !self.selected_range.is_empty() {
-            let range = self.selected_range.clone();
-            self.value.replace_range(range.clone(), "");
-            self.selected_range = range.start..range.start;
-            self.selection_reversed = false;
-            self.marked_range = None;
+        if self.delete_selection() {
             return;
         }
         let cursor = self.cursor_offset();
         if cursor < self.value.len() {
             let next = next_char_boundary(&self.value, cursor);
-            self.value.replace_range(cursor..next, "");
-            self.selected_range = cursor..cursor;
-            self.selection_reversed = false;
-            self.marked_range = None;
+            self.delete_range(cursor..next);
         }
+    }
+
+    fn delete_prev_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let cursor = self.cursor_offset();
+        let target = prev_word_boundary(&self.value, cursor);
+        if target < cursor {
+            self.delete_range(target..cursor);
+        }
+    }
+
+    fn delete_next_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let cursor = self.cursor_offset();
+        let target = next_word_boundary(&self.value, cursor);
+        if target > cursor {
+            self.delete_range(cursor..target);
+        }
+    }
+
+    fn delete_to_start(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let cursor = self.cursor_offset();
+        if cursor > 0 {
+            self.delete_range(0..cursor);
+        }
+    }
+
+    fn delete_to_end(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let cursor = self.cursor_offset();
+        if cursor < self.value.len() {
+            self.delete_range(cursor..self.value.len());
+        }
+    }
+
+    fn move_left(&mut self, extend_selection: bool) {
+        let target = if !extend_selection && !self.selected_range.is_empty() {
+            self.selected_range.start
+        } else {
+            prev_char_boundary(&self.value, self.cursor_offset())
+        };
+        self.move_to(target, extend_selection);
+    }
+
+    fn move_right(&mut self, extend_selection: bool) {
+        let target = if !extend_selection && !self.selected_range.is_empty() {
+            self.selected_range.end
+        } else {
+            next_char_boundary(&self.value, self.cursor_offset())
+        };
+        self.move_to(target, extend_selection);
+    }
+
+    fn move_word_left(&mut self, extend_selection: bool) {
+        let target = if !extend_selection && !self.selected_range.is_empty() {
+            self.selected_range.start
+        } else {
+            prev_word_boundary(&self.value, self.cursor_offset())
+        };
+        self.move_to(target, extend_selection);
+    }
+
+    fn move_word_right(&mut self, extend_selection: bool) {
+        let target = if !extend_selection && !self.selected_range.is_empty() {
+            self.selected_range.end
+        } else {
+            next_word_boundary(&self.value, self.cursor_offset())
+        };
+        self.move_to(target, extend_selection);
     }
 
     fn replace_utf8_range(&mut self, range: Range<usize>, text: &str) {
@@ -192,6 +276,7 @@ impl TextInput {
     ) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        let extend = mods.shift;
 
         if mods.platform {
             match key {
@@ -235,10 +320,75 @@ impl TextInput {
                     cx.stop_propagation();
                     return;
                 }
+                "left" | "up" | "home" => {
+                    self.move_to(0, extend);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" | "down" | "end" => {
+                    self.move_to(self.value.len(), extend);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    self.delete_to_start();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "delete" => {
+                    self.delete_to_end();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 _ => return,
             }
         }
 
+        // Emacs-style Control shortcuts that macOS text fields support.
+        if mods.control {
+            let handled = match key {
+                "a" | "p" => {
+                    self.move_to(0, extend);
+                    true
+                }
+                "e" | "n" => {
+                    self.move_to(self.value.len(), extend);
+                    true
+                }
+                "b" => {
+                    self.move_left(extend);
+                    true
+                }
+                "f" => {
+                    self.move_right(extend);
+                    true
+                }
+                "d" => {
+                    self.delete_selection_or_next_char();
+                    true
+                }
+                "h" => {
+                    self.delete_selection_or_prev_char();
+                    true
+                }
+                "k" => {
+                    self.delete_to_end();
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        let word_modifier = mods.alt || mods.control;
         match key {
             "enter" => {
                 if self.marked_range.is_none() {
@@ -266,42 +416,48 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "backspace" => {
-                self.delete_selection_or_prev_char();
+                if word_modifier {
+                    self.delete_prev_word();
+                } else {
+                    self.delete_selection_or_prev_char();
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
             "delete" => {
-                self.delete_selection_or_next_char();
+                if word_modifier {
+                    self.delete_next_word();
+                } else {
+                    self.delete_selection_or_next_char();
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
             "left" => {
-                let target = if !mods.shift && !self.selected_range.is_empty() {
-                    self.selected_range.start
+                if word_modifier {
+                    self.move_word_left(extend);
                 } else {
-                    prev_char_boundary(&self.value, self.cursor_offset())
-                };
-                self.move_to(target, mods.shift);
+                    self.move_left(extend);
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
             "right" => {
-                let target = if !mods.shift && !self.selected_range.is_empty() {
-                    self.selected_range.end
+                if word_modifier {
+                    self.move_word_right(extend);
                 } else {
-                    next_char_boundary(&self.value, self.cursor_offset())
-                };
-                self.move_to(target, mods.shift);
+                    self.move_right(extend);
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
-            "home" => {
-                self.move_to(0, mods.shift);
+            "up" | "home" => {
+                self.move_to(0, extend);
                 cx.notify();
                 cx.stop_propagation();
             }
-            "end" => {
-                self.move_to(self.value.len(), mods.shift);
+            "down" | "end" => {
+                self.move_to(self.value.len(), extend);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -600,6 +756,50 @@ fn next_char_boundary(s: &str, offset: usize) -> usize {
         .map_or(s.len(), |ch| clamped + ch.len_utf8())
 }
 
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn prev_word_boundary(s: &str, offset: usize) -> usize {
+    let mut idx = clamp_char_boundary(s, offset);
+    while idx > 0 {
+        let Some((prev, ch)) = s[..idx].char_indices().next_back() else {
+            break;
+        };
+        if is_word_char(ch) {
+            break;
+        }
+        idx = prev;
+    }
+    while idx > 0 {
+        let Some((prev, ch)) = s[..idx].char_indices().next_back() else {
+            break;
+        };
+        if !is_word_char(ch) {
+            break;
+        }
+        idx = prev;
+    }
+    idx
+}
+
+fn next_word_boundary(s: &str, offset: usize) -> usize {
+    let mut idx = clamp_char_boundary(s, offset);
+    while let Some(ch) = s[idx..].chars().next() {
+        if is_word_char(ch) {
+            break;
+        }
+        idx += ch.len_utf8();
+    }
+    while let Some(ch) = s[idx..].chars().next() {
+        if !is_word_char(ch) {
+            break;
+        }
+        idx += ch.len_utf8();
+    }
+    idx
+}
+
 fn utf8_offset_to_utf16(s: &str, offset: usize) -> usize {
     let clamped = clamp_char_boundary(s, offset);
     s[..clamped].encode_utf16().count()
@@ -626,7 +826,74 @@ fn utf16_range_to_utf8(s: &str, range: Range<usize>) -> Range<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dedup_delimited_input, utf8_range_to_utf16, utf16_range_to_utf8};
+    use super::{
+        TextInput, dedup_delimited_input, next_word_boundary, prev_word_boundary,
+        utf8_range_to_utf16, utf16_range_to_utf8,
+    };
+    use crate::Theme;
+    use gpui::{
+        Context, Entity, Focusable, IntoElement, Render, TestAppContext, VisualTestContext, Window,
+        div, prelude::*,
+    };
+
+    struct InputHarness {
+        input: Entity<TextInput>,
+    }
+
+    impl Render for InputHarness {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<'_, Self>,
+        ) -> impl IntoElement {
+            div().size_full().child(self.input.clone())
+        }
+    }
+
+    fn with_input(value: &str, test: impl FnOnce(&mut VisualTestContext, Entity<TextInput>)) {
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let initial = value.to_string();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| {
+                let mut input = TextInput::new("", cx);
+                input.set_value(initial, cx);
+                input
+            });
+            let focus_handle = input.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+            InputHarness { input }
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let input = cx.read(|cx| view.read(cx).input.clone());
+        test(cx, input);
+    }
+
+    fn state(
+        cx: &VisualTestContext,
+        input: &Entity<TextInput>,
+    ) -> (String, std::ops::Range<usize>) {
+        cx.read(|cx| {
+            let input = input.read(cx);
+            (input.value.clone(), input.selected_range.clone())
+        })
+    }
+
+    #[test]
+    fn word_boundaries_handle_ascii_and_cjk() {
+        assert_eq!(prev_word_boundary("hello world", 11), 6);
+        assert_eq!(prev_word_boundary("hello world", 6), 0);
+        assert_eq!(prev_word_boundary("hello, world!", 12), 7);
+        assert_eq!(next_word_boundary("hello world", 0), 5);
+        assert_eq!(next_word_boundary("hello world", 5), 11);
+        assert_eq!(next_word_boundary("hello, world!", 0), 5);
+
+        let cjk = "张三, 李四";
+        assert_eq!(prev_word_boundary(cjk, cjk.len()), cjk.len() - 6);
+        assert_eq!(next_word_boundary(cjk, 0), 6);
+    }
 
     #[test]
     fn utf8_utf16_conversion_handles_cjk_and_uppercase() {
@@ -642,5 +909,74 @@ mod tests {
         assert_eq!(dedup_delimited_input("张三, 张三,"), "张三, ");
         assert_eq!(dedup_delimited_input("Alice, Bob, alice"), "Alice, Bob");
         assert_eq!(dedup_delimited_input("张三、李四，张三，"), "张三, 李四, ");
+    }
+
+    #[test]
+    fn keyboard_shortcuts_support_macos_movement_and_selection() {
+        with_input("hello world", |cx, input| {
+            // Alt/Ctrl+Arrow move by word; Shift extends selection; Cmd jumps to edges.
+            cx.simulate_keystrokes("alt-left");
+            assert_eq!(state(cx, &input).1, 6..6);
+
+            cx.simulate_keystrokes("ctrl-left");
+            assert_eq!(state(cx, &input).1, 0..0);
+
+            cx.simulate_keystrokes("ctrl-right");
+            assert_eq!(state(cx, &input).1, 5..5);
+
+            cx.simulate_keystrokes("ctrl-right shift-left");
+            assert_eq!(state(cx, &input).1, 10..11);
+            cx.simulate_keystrokes("shift-left");
+            assert_eq!(state(cx, &input).1, 9..11);
+
+            cx.simulate_keystrokes("cmd-left");
+            assert_eq!(state(cx, &input).1, 0..0);
+            cx.simulate_keystrokes("cmd-shift-right");
+            assert_eq!(state(cx, &input).1, 0..11);
+            cx.simulate_keystrokes("shift-left");
+            assert_eq!(state(cx, &input).1, 0..10);
+
+            cx.simulate_keystrokes("cmd-left shift-right");
+            assert_eq!(state(cx, &input).1, 0..1);
+
+            cx.simulate_keystrokes("ctrl-a ctrl-d");
+            let (value, range) = state(cx, &input);
+            assert_eq!(value, "ello world");
+            assert_eq!(range, 0..0);
+
+            cx.simulate_keystrokes("ctrl-e");
+            assert_eq!(state(cx, &input).1, 10..10);
+            cx.simulate_keystrokes("ctrl-a ctrl-k");
+            let (value, range) = state(cx, &input);
+            assert_eq!(value, "");
+            assert_eq!(range, 0..0);
+        });
+    }
+
+    #[test]
+    fn keyboard_shortcuts_delete_words_and_to_line_edges() {
+        with_input("hello world", |cx, input| {
+            cx.simulate_keystrokes("alt-backspace");
+            let (value, range) = state(cx, &input);
+            assert_eq!(value, "hello ");
+            assert_eq!(range, 6..6);
+
+            cx.simulate_keystrokes("ctrl-backspace");
+            let (value, range) = state(cx, &input);
+            assert_eq!(value, "");
+            assert_eq!(range, 0..0);
+
+            cx.update(|_, cx| input.update(cx, |input, cx| input.set_value("hello world", cx)));
+            cx.simulate_keystrokes("cmd-backspace");
+            assert_eq!(state(cx, &input).0, "");
+
+            cx.update(|_, cx| input.update(cx, |input, cx| input.set_value("hello world", cx)));
+            cx.simulate_keystrokes("cmd-left cmd-delete");
+            assert_eq!(state(cx, &input).0, "");
+
+            cx.update(|_, cx| input.update(cx, |input, cx| input.set_value("hello world", cx)));
+            cx.simulate_keystrokes("cmd-left alt-delete");
+            assert_eq!(state(cx, &input).0, " world");
+        });
     }
 }

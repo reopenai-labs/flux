@@ -1,7 +1,15 @@
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Lightweight calendar date (`YYYY-MM-DD`) with zero external dependencies.
+use time::{Date, OffsetDateTime, UtcOffset};
+
+/// Julian day number of the Unix epoch (`1970-01-01`).
+const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
+
+/// Lightweight calendar date (`YYYY-MM-DD`) in the system's local timezone.
+///
+/// Date ranges in Flux are inclusive on both ends: a start date is the day work
+/// begins and an end date is the day work finishes, so `[d, d]` is one day and
+/// `days_between(start, end) + 1` is the inclusive day count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SimpleDate {
     year: i32,
@@ -22,13 +30,10 @@ impl SimpleDate {
         Some(Self { year, month, day })
     }
 
-    /// Returns today's date (UTC).
+    /// Returns today's date in the system's local timezone.
     pub fn today() -> Self {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let days = i64::try_from(secs / 86_400).unwrap_or(0);
-        Self::from_epoch_days(days)
+        let local = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        simple_date_from_time_date(local.date())
     }
 
     /// Year component (e.g. `2026`).
@@ -160,6 +165,51 @@ impl fmt::Display for SimpleDate {
     }
 }
 
+fn simple_date_from_time_date(date: Date) -> SimpleDate {
+    SimpleDate::from_epoch_days(i64::from(date.to_julian_day()) - i64::from(UNIX_EPOCH_JULIAN_DAY))
+}
+
+fn local_offset_seconds(unix_timestamp: i64) -> i64 {
+    OffsetDateTime::from_unix_timestamp(unix_timestamp)
+        .ok()
+        .and_then(|dt| UtcOffset::local_offset_at(dt).ok())
+        .map_or(0, |offset| i64::from(offset.whole_seconds()))
+}
+
+/// Converts a Unix timestamp (seconds) to the local calendar date containing it.
+pub(crate) fn local_date_from_timestamp(seconds: i64) -> SimpleDate {
+    let dt = OffsetDateTime::from_unix_timestamp(seconds).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let offset = UtcOffset::local_offset_at(dt).unwrap_or(UtcOffset::UTC);
+    simple_date_from_time_date(dt.to_offset(offset).date())
+}
+
+/// Returns a Unix timestamp at the start of `date` in the local timezone.
+pub(crate) fn local_day_start_timestamp(date: SimpleDate) -> i64 {
+    let base = date.to_epoch_days().saturating_mul(86_400);
+    let offset = local_offset_seconds(base.saturating_add(43_200));
+    let mut ts = base.saturating_sub(offset);
+    for _ in 0..48 {
+        let local = local_date_from_timestamp(ts);
+        if local == date {
+            break;
+        }
+        if local < date {
+            ts = ts.saturating_add(3_600);
+        } else {
+            ts = ts.saturating_sub(3_600);
+        }
+    }
+    for _ in 0..48 {
+        let prev = ts.saturating_sub(3_600);
+        if local_date_from_timestamp(prev) == date {
+            ts = prev;
+        } else {
+            break;
+        }
+    }
+    ts
+}
+
 const fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
@@ -203,6 +253,22 @@ mod tests {
         assert_eq!(jan31.add_months(-1).format_iso(), "2025-12-31");
         assert_eq!(jan31.first_of_month().format_iso(), "2026-01-01");
         assert_eq!(jan31.days_in_month(), 31);
+        Ok(())
+    }
+
+    #[test]
+    fn local_day_boundaries_cover_the_whole_local_calendar_day()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let date = SimpleDate::parse_iso("2026-07-15").ok_or("valid date")?;
+        let start = super::local_day_start_timestamp(date);
+        let next_start = super::local_day_start_timestamp(date.add_days(1));
+        assert!(next_start > start);
+        assert_eq!(super::local_date_from_timestamp(start), date);
+        assert_eq!(super::local_date_from_timestamp(next_start - 1), date);
+        assert_eq!(
+            super::local_date_from_timestamp(next_start),
+            date.add_days(1)
+        );
         Ok(())
     }
 }

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use flux_core::{
     GanttTask, MilestoneKey, NewTask, ProjectId, SimpleDate, StageAction, StageId, StageKey,
     StageState, TaskId, TaskMilestone, TaskPriority, TaskStage, TaskStatus, UpdateStage,
-    UpdateTask, WaitReason,
+    UpdateStageWait, UpdateTask,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -14,7 +14,7 @@ const TASK_SELECT_COLUMNS: &str = "id, project_id, title, priority, assignees_js
 
 const STAGE_SELECT_COLUMNS: &str = "id, task_id, stage_key, round, sort_order,
      planned_start, planned_end, ready_at, started_at, completed_at, skipped,
-     wait_reason, wait_counterparty, wait_expected_at, wait_note, note";
+     wait_reason, note";
 
 const MILESTONE_SELECT_COLUMNS: &str = "task_id, key, planned_date, actual_at";
 
@@ -276,6 +276,41 @@ impl TaskRepository {
                     task_id.as_i64(),
                 ],
             )?;
+
+            // The next stage becomes ready on the previous stage's completion day.
+            // Keep its wait anchor in sync when the user corrects this stage's dates.
+            let next_stage: Option<(i64, Option<i64>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT id, ready_at, started_at
+                     FROM task_stages
+                     WHERE task_id = ?1 AND sort_order > ?2 AND skipped = 0
+                     ORDER BY sort_order ASC, id ASC
+                     LIMIT 1",
+                    params![task_id.as_i64(), stage.sort_order],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((next_id, next_ready_at, next_started_at)) = next_stage {
+                match input.completed_at {
+                    Some(completed_at) if next_ready_at.is_some() || next_started_at.is_some() => {
+                        tx.execute(
+                            "UPDATE task_stages SET ready_at = ?1
+                             WHERE id = ?2 AND task_id = ?3",
+                            params![completed_at, next_id, task_id.as_i64()],
+                        )?;
+                    }
+                    None if next_started_at.is_none() && next_ready_at.is_some() => {
+                        tx.execute(
+                            "UPDATE task_stages
+                             SET ready_at = NULL,
+                                 wait_reason = NULL
+                             WHERE id = ?1 AND task_id = ?2",
+                            params![next_id, task_id.as_i64()],
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
             if let Some(key) = stage.stage_key.milestone() {
                 match input.completed_at {
                     Some(completed_at) => {
@@ -292,6 +327,47 @@ impl TaskRepository {
             }
             insert_stage_event(tx, task_id, stage.id, "stage_edited", now, "")?;
             sync_task_status(tx, task_id, now)?;
+            fetch_task_with_pipeline(tx, task_id)
+        })
+    }
+
+    /// Updates the free-form wait reason text attached to a stage that has a
+    /// wait record, whether it is still waiting or the wait has already ended.
+    /// Timestamps and stage state are left untouched.
+    pub fn update_stage_wait(
+        &self,
+        task_id: TaskId,
+        stage_id: StageId,
+        input: &UpdateStageWait,
+        now: i64,
+    ) -> Result<GanttTask, StorageError> {
+        self.db.with_transaction(|tx| {
+            let stage = load_stage(tx, task_id, stage_id)?;
+            if stage.skipped {
+                return Err(StorageError::InvalidData(format!(
+                    "stage {} is skipped and has no wait record",
+                    stage_id.as_i64()
+                )));
+            }
+            if stage.ready_at.is_none() {
+                return Err(StorageError::InvalidData(format!(
+                    "stage {} has no wait record",
+                    stage_id.as_i64()
+                )));
+            }
+            let reason = input
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            tx.execute(
+                "UPDATE task_stages
+                 SET wait_reason = ?1
+                 WHERE id = ?2 AND task_id = ?3",
+                params![reason, stage.id.as_i64(), task_id.as_i64()],
+            )?;
+            let note = reason.unwrap_or("未记录原因");
+            insert_stage_event(tx, task_id, stage.id, "wait_info_edited", now, note)?;
             fetch_task_with_pipeline(tx, task_id)
         })
     }
@@ -347,10 +423,7 @@ impl TaskRepository {
                         "UPDATE task_stages
                          SET started_at = ?1,
                              ready_at = NULL,
-                             wait_reason = NULL,
-                             wait_counterparty = NULL,
-                             wait_expected_at = NULL,
-                             wait_note = NULL
+                             wait_reason = NULL
                          WHERE id = ?2 AND task_id = ?3",
                         params![now, next.id.as_i64(), task_id.as_i64()],
                     )?;
@@ -360,13 +433,12 @@ impl TaskRepository {
                     stage_id,
                     next_stage_id,
                     reason,
-                    counterparty,
                 } => {
                     let stage = load_stage(tx, task_id, *stage_id)?;
                     let next = load_stage(tx, task_id, *next_stage_id)?;
                     validate_next_stage(&stage, &next)?;
                     complete_stage(tx, task_id, &stage, now)?;
-                    let counterparty = counterparty
+                    let reason = reason
                         .as_deref()
                         .map(str::trim)
                         .filter(|value| !value.is_empty());
@@ -375,24 +447,18 @@ impl TaskRepository {
                          SET ready_at = ?1,
                              started_at = NULL,
                              completed_at = NULL,
-                             wait_reason = ?2,
-                             wait_counterparty = ?3,
-                             wait_expected_at = NULL,
-                             wait_note = NULL
-                         WHERE id = ?4 AND task_id = ?5",
-                        params![
-                            now,
-                            reason.as_str(),
-                            counterparty,
-                            next.id.as_i64(),
-                            task_id.as_i64(),
-                        ],
+                             wait_reason = ?2
+                         WHERE id = ?3 AND task_id = ?4",
+                        params![now, reason, next.id.as_i64(), task_id.as_i64()],
                     )?;
-                    let note = match counterparty {
-                        Some(person) => format!("{} · {person}", reason.label()),
-                        None => reason.label().to_string(),
-                    };
-                    insert_stage_event(tx, task_id, next.id, "wait_started", now, &note)?;
+                    insert_stage_event(
+                        tx,
+                        task_id,
+                        next.id,
+                        "wait_started",
+                        now,
+                        reason.unwrap_or(""),
+                    )?;
                 }
                 StageAction::CompleteFinal { stage_id } => {
                     let stage = load_stage(tx, task_id, *stage_id)?;
@@ -484,10 +550,7 @@ impl TaskRepository {
                              started_at = NULL,
                              completed_at = NULL,
                              skipped = 0,
-                             wait_reason = NULL,
-                             wait_counterparty = NULL,
-                             wait_expected_at = NULL,
-                             wait_note = NULL
+                             wait_reason = NULL
                          WHERE task_id = ?1 AND sort_order > ?2",
                         params![task_id.as_i64(), target.sort_order],
                     )?;
@@ -539,10 +602,7 @@ impl TaskRepository {
                              started_at = NULL,
                              completed_at = NULL,
                              skipped = 0,
-                             wait_reason = NULL,
-                             wait_counterparty = NULL,
-                             wait_expected_at = NULL,
-                             wait_note = NULL
+                             wait_reason = NULL
                          WHERE id = ?1 AND task_id = ?2",
                         params![stage.id.as_i64(), task_id.as_i64()],
                     )?;
@@ -562,10 +622,7 @@ impl TaskRepository {
                              ready_at = NULL,
                              started_at = NULL,
                              completed_at = NULL,
-                             wait_reason = NULL,
-                             wait_counterparty = NULL,
-                             wait_expected_at = NULL,
-                             wait_note = NULL
+                             wait_reason = NULL
                          WHERE id = ?1 AND task_id = ?2",
                         params![stage.id.as_i64(), task_id.as_i64()],
                     )?;
@@ -659,8 +716,7 @@ fn map_stage_row(row: &Row<'_>) -> rusqlite::Result<TaskStage> {
     let planned_end_raw: Option<String> = row.get(6)?;
     let planned_end = planned_end_raw.as_deref().and_then(SimpleDate::parse_iso);
 
-    let wait_reason_raw: Option<String> = row.get(11)?;
-    let wait_reason = wait_reason_raw.as_deref().and_then(WaitReason::parse);
+    let wait_reason: Option<String> = row.get(11)?;
 
     let skipped_raw: i64 = row.get(10)?;
 
@@ -677,10 +733,7 @@ fn map_stage_row(row: &Row<'_>) -> rusqlite::Result<TaskStage> {
         completed_at: row.get(9)?,
         skipped: skipped_raw != 0,
         wait_reason,
-        wait_counterparty: row.get(12)?,
-        wait_expected_at: row.get(13)?,
-        wait_note: row.get(14)?,
-        note: row.get(15)?,
+        note: row.get(12)?,
     })
 }
 
@@ -704,8 +757,7 @@ fn query_stages_for_project(
 ) -> Result<HashMap<TaskId, Vec<TaskStage>>, StorageError> {
     let sql = "SELECT s.id, s.task_id, s.stage_key, s.round, s.sort_order,
                 s.planned_start, s.planned_end, s.ready_at, s.started_at, s.completed_at,
-                s.skipped, s.wait_reason, s.wait_counterparty, s.wait_expected_at,
-                s.wait_note, s.note
+                s.skipped, s.wait_reason, s.note
          FROM task_stages s
          JOIN gantt_tasks t ON t.id = s.task_id
          WHERE t.project_id = ?1
@@ -918,10 +970,7 @@ fn skip_stage(
         "UPDATE task_stages
          SET skipped = 1,
              ready_at = NULL,
-             wait_reason = NULL,
-             wait_counterparty = NULL,
-             wait_expected_at = NULL,
-             wait_note = NULL
+             wait_reason = NULL
          WHERE id = ?1 AND task_id = ?2",
         params![stage.id.as_i64(), task_id.as_i64()],
     )?;
@@ -1032,7 +1081,8 @@ fn sync_task_status(conn: &Connection, task_id: TaskId, now: i64) -> Result<(), 
 mod tests {
     use flux_core::{
         MilestoneKey, NewProject, NewTask, PROJECT_COLORS, SimpleDate, StageAction, StageKey,
-        StageState, TaskPriority, TaskStatus, UpdateStage, UpdateTask, WaitReason, unix_day_start,
+        StageState, TaskPriority, TaskStatus, UpdateStage, UpdateStageWait, UpdateTask,
+        unix_day_start,
     };
 
     use crate::{Database, ProjectRepository, TaskRepository};
@@ -1211,8 +1261,7 @@ mod tests {
             &StageAction::CompleteAndWait {
                 stage_id: dev,
                 next_stage_id: integration,
-                reason: WaitReason::PartnerNotReady,
-                counterparty: Some("支付网关组".into()),
+                reason: Some("等待支付网关组".into()),
             },
             day_ts(3),
         )?;
@@ -1225,12 +1274,8 @@ mod tests {
         assert_eq!(integration_stage.state(), StageState::Waiting);
         assert_eq!(integration_stage.ready_date(), Some(day(3)));
         assert_eq!(
-            integration_stage.wait_reason,
-            Some(WaitReason::PartnerNotReady)
-        );
-        assert_eq!(
-            integration_stage.wait_counterparty.as_deref(),
-            Some("支付网关组")
+            integration_stage.wait_reason.as_deref(),
+            Some("等待支付网关组")
         );
         assert_eq!(integration_stage.wait_days(day(6)), 3);
         assert_eq!(
@@ -1255,7 +1300,8 @@ mod tests {
             .ok_or("integration stage")?;
         assert_eq!(integration_stage.state(), StageState::InProgress);
         assert_eq!(integration_stage.started_date(), Some(day(6)));
-        assert_eq!(integration_stage.wait_days(day(6)), 3);
+        // Ready on day 3, started on day 6: only days 4 and 5 were waiting days.
+        assert_eq!(integration_stage.wait_days(day(6)), 2);
 
         // Complete the remaining stages through release.
         let test = stage_id(StageKey::Test)?;
@@ -1774,6 +1820,239 @@ mod tests {
             .ok_or("dev stage")?;
         assert_eq!(dev_stage.state(), StageState::Skipped);
         assert_eq!(deleted.stage_display_label(), "待联调");
+        Ok(())
+    }
+
+    #[test]
+    fn editing_stage_completion_resyncs_next_stage_wait_anchor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let project_repo = ProjectRepository::new(db.clone());
+        let task_repo = TaskRepository::new(db);
+
+        let project = project_repo.create(&NewProject {
+            name: "Wait anchor".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[0],
+            current_version: String::new(),
+            next_version: String::new(),
+            next_release_date: None,
+        })?;
+        let task = task_repo.create(&NewTask {
+            project_id: project.id,
+            title: "Task".into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            dependencies: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            test_submit_date: None,
+            end_date: day(5),
+            status: TaskStatus::Pending,
+        })?;
+        let design = task.stages[0].id;
+        let dev = task.stages[1].id;
+
+        task_repo.apply_stage_action(
+            task.id,
+            &StageAction::Start { stage_id: design },
+            day_ts(1),
+        )?;
+        task_repo.apply_stage_action(
+            task.id,
+            &StageAction::CompleteAndWait {
+                stage_id: design,
+                next_stage_id: dev,
+                reason: Some("等待环境就绪".into()),
+            },
+            day_ts(2),
+        )?;
+
+        let noon = |n: i64| unix_day_start(day(n)).saturating_add(43_200);
+        let edited = task_repo.update_stage(
+            task.id,
+            design,
+            &UpdateStage {
+                started_at: Some(noon(1)),
+                completed_at: Some(noon(3)),
+                note: None,
+            },
+            day_ts(4),
+        )?;
+        let dev_stage = edited
+            .stages
+            .iter()
+            .find(|s| s.stage_key == StageKey::Dev)
+            .ok_or("dev stage")?;
+        assert_eq!(dev_stage.ready_date(), Some(day(3)));
+        assert_eq!(dev_stage.state(), StageState::Waiting);
+
+        // Reopening the completed stage clears the waiting successor's wait state.
+        let reopened = task_repo.update_stage(
+            task.id,
+            design,
+            &UpdateStage {
+                started_at: Some(noon(1)),
+                completed_at: None,
+                note: None,
+            },
+            day_ts(4),
+        )?;
+        let dev_stage = reopened
+            .stages
+            .iter()
+            .find(|s| s.stage_key == StageKey::Dev)
+            .ok_or("dev stage")?;
+        assert_eq!(dev_stage.ready_date(), None);
+        assert_eq!(dev_stage.state(), StageState::NotStarted);
+        assert_eq!(dev_stage.wait_reason, None);
+
+        // Re-complete design, then backdate/forward-date its completion after dev started.
+        task_repo.update_stage(
+            task.id,
+            design,
+            &UpdateStage {
+                started_at: Some(noon(1)),
+                completed_at: Some(noon(3)),
+                note: None,
+            },
+            day_ts(4),
+        )?;
+        task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: dev }, day_ts(5))?;
+        let resynced = task_repo.update_stage(
+            task.id,
+            design,
+            &UpdateStage {
+                started_at: Some(noon(1)),
+                completed_at: Some(noon(4)),
+                note: None,
+            },
+            day_ts(5),
+        )?;
+        let dev_stage = resynced
+            .stages
+            .iter()
+            .find(|s| s.stage_key == StageKey::Dev)
+            .ok_or("dev stage")?;
+        assert_eq!(dev_stage.ready_date(), Some(day(4)));
+        assert_eq!(dev_stage.wait_days(day(5)), 0);
+
+        let resynced = task_repo.update_stage(
+            task.id,
+            design,
+            &UpdateStage {
+                started_at: Some(noon(1)),
+                completed_at: Some(noon(3)),
+                note: None,
+            },
+            day_ts(5),
+        )?;
+        let dev_stage = resynced
+            .stages
+            .iter()
+            .find(|s| s.stage_key == StageKey::Dev)
+            .ok_or("dev stage")?;
+        assert_eq!(dev_stage.ready_date(), Some(day(3)));
+        assert_eq!(dev_stage.wait_days(day(5)), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn wait_info_can_be_updated_before_and_after_wait_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let project_repo = ProjectRepository::new(db.clone());
+        let task_repo = TaskRepository::new(db);
+
+        let project = project_repo.create(&NewProject {
+            name: "Wait info".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[0],
+            current_version: String::new(),
+            next_version: String::new(),
+            next_release_date: None,
+        })?;
+        let task = task_repo.create(&NewTask {
+            project_id: project.id,
+            title: "Task".into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            dependencies: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            test_submit_date: None,
+            end_date: day(5),
+            status: TaskStatus::Pending,
+        })?;
+        let design = task.stages[0].id;
+        let dev = task.stages[1].id;
+        let integration = task.stages[2].id;
+
+        task_repo.apply_stage_action(
+            task.id,
+            &StageAction::Start { stage_id: design },
+            day_ts(1),
+        )?;
+        task_repo.apply_stage_action(
+            task.id,
+            &StageAction::CompleteAndWait {
+                stage_id: design,
+                next_stage_id: dev,
+                reason: Some("等待环境就绪".into()),
+            },
+            day_ts(2),
+        )?;
+
+        // Edit while still waiting.
+        let waiting = task_repo.update_stage_wait(
+            task.id,
+            dev,
+            &UpdateStageWait {
+                reason: Some("  等支付网关组联调环境  ".into()),
+            },
+            day_ts(3),
+        )?;
+        let dev_stage = waiting
+            .stages
+            .iter()
+            .find(|stage| stage.stage_key == StageKey::Dev)
+            .ok_or("dev stage")?;
+        assert_eq!(
+            dev_stage.wait_reason.as_deref(),
+            Some("等支付网关组联调环境")
+        );
+        assert_eq!(dev_stage.ready_date(), Some(day(2)));
+        assert_eq!(dev_stage.state(), StageState::Waiting);
+
+        // Wait has ended; the historical wait info stays editable.
+        task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: dev }, day_ts(4))?;
+        let edited = task_repo.update_stage_wait(
+            task.id,
+            dev,
+            &UpdateStageWait {
+                reason: Some("等待发布窗口".into()),
+            },
+            day_ts(5),
+        )?;
+        let dev_stage = edited
+            .stages
+            .iter()
+            .find(|stage| stage.stage_key == StageKey::Dev)
+            .ok_or("dev stage")?;
+        assert_eq!(dev_stage.wait_reason.as_deref(), Some("等待发布窗口"));
+        assert_eq!(dev_stage.started_date(), Some(day(4)));
+        assert_eq!(dev_stage.wait_days(day(5)), 1);
+
+        // A stage without a wait record cannot be edited through this path.
+        let rejected = task_repo.update_stage_wait(
+            task.id,
+            integration,
+            &UpdateStageWait {
+                reason: Some("其他原因".into()),
+            },
+            day_ts(5),
+        );
+        assert!(rejected.is_err());
         Ok(())
     }
 

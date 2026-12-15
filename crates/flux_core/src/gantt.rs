@@ -175,6 +175,9 @@ pub struct GanttTask {
 
 impl GanttTask {
     /// Inclusive duration in days (minimum 1 day).
+    ///
+    /// Both `start_date` and `end_date` are included, so a task starting and
+    /// ending on the same day still spans one day.
     pub fn duration_days(&self) -> i64 {
         (self.start_date.days_between(self.end_date) + 1).max(1)
     }

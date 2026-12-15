@@ -135,61 +135,6 @@ impl StageState {
     }
 }
 
-/// Reason a stage is ready but waiting for an external condition before starting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WaitReason {
-    PartnerNotReady,
-    Environment,
-    TestResource,
-    ReleaseWindow,
-    Other,
-}
-
-impl WaitReason {
-    /// All preset wait reasons in display order.
-    pub const ALL: [Self; 5] = [
-        Self::PartnerNotReady,
-        Self::Environment,
-        Self::TestResource,
-        Self::ReleaseWindow,
-        Self::Other,
-    ];
-
-    /// Canonical storage identifier.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PartnerNotReady => "partner_not_ready",
-            Self::Environment => "environment",
-            Self::TestResource => "test_resource",
-            Self::ReleaseWindow => "release_window",
-            Self::Other => "other",
-        }
-    }
-
-    /// Parses a stored wait reason.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
-            "partner_not_ready" => Some(Self::PartnerNotReady),
-            "environment" => Some(Self::Environment),
-            "test_resource" => Some(Self::TestResource),
-            "release_window" => Some(Self::ReleaseWindow),
-            "other" => Some(Self::Other),
-            _ => None,
-        }
-    }
-
-    /// Human-readable Chinese label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::PartnerNotReady => "等待对方就绪",
-            Self::Environment => "等待环境就绪",
-            Self::TestResource => "等待测试资源",
-            Self::ReleaseWindow => "等待发布窗口",
-            Self::Other => "其他原因",
-        }
-    }
-}
-
 /// Key milestones along the delivery pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MilestoneKey {
@@ -245,10 +190,8 @@ pub struct TaskStage {
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
     pub skipped: bool,
-    pub wait_reason: Option<WaitReason>,
-    pub wait_counterparty: Option<String>,
-    pub wait_expected_at: Option<i64>,
-    pub wait_note: Option<String>,
+    /// Free-form text describing why this stage waited (similar to a note).
+    pub wait_reason: Option<String>,
     pub note: Option<String>,
 }
 
@@ -269,27 +212,33 @@ impl TaskStage {
     }
 
     /// Calendar date when the stage became ready to start.
+    ///
+    /// This is normally the previous stage's completion day; waiting therefore
+    /// starts on the following calendar day.
     pub fn ready_date(&self) -> Option<SimpleDate> {
         self.ready_at.map(date_from_unix)
     }
 
-    /// Calendar date when the stage actually started.
+    /// Calendar date when the stage actually started. This day is counted as active.
     pub fn started_date(&self) -> Option<SimpleDate> {
         self.started_at.map(date_from_unix)
     }
 
-    /// Calendar date when the stage completed.
+    /// Calendar date when the stage completed. This day is counted as active (inclusive).
     pub fn completed_date(&self) -> Option<SimpleDate> {
         self.completed_at.map(date_from_unix)
     }
 
     /// Number of calendar days spent waiting before this stage started (or up to `today` while waiting).
+    ///
+    /// The ready day itself is excluded: it belongs to the previous stage's
+    /// completion day, so starting the next day means zero waiting days.
     pub fn wait_days(&self, today: SimpleDate) -> i64 {
         let Some(ready) = self.ready_date() else {
             return 0;
         };
         match self.started_date() {
-            Some(started) => ready.days_between(started).max(0),
+            Some(started) => ready.days_between(started).saturating_sub(1).max(0),
             None if self.state() == StageState::Waiting => ready.days_between(today).max(0),
             None => 0,
         }
@@ -297,15 +246,15 @@ impl TaskStage {
 
     /// Calendar-day span of active work, matching the Gantt block width.
     ///
-    /// Completed stages occupy `[started, completed)` with a minimum of one day;
-    /// in-progress stages include today's cell.
+    /// Completed stages include their completion day (`[started, completed]`),
+    /// with a minimum of one day; in-progress stages include today's cell.
     pub fn active_span_days(&self, today: SimpleDate) -> i64 {
         let Some(started) = self.started_date() else {
             return 0;
         };
         let min_end = started.add_days(1);
         let end = match self.completed_date() {
-            Some(completed) => completed.max(min_end),
+            Some(completed) => completed.add_days(1).max(min_end),
             None => today.add_days(1).max(min_end),
         };
         started.days_between(end).max(1)
@@ -339,6 +288,16 @@ pub struct UpdateStage {
     pub note: Option<String>,
 }
 
+/// Editable wait metadata attached to a stage that has a wait record.
+///
+/// Updating wait info never changes `ready_at`, `started_at`, `completed_at`,
+/// or the stage lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateStageWait {
+    /// Free-form wait reason text; `None` clears it.
+    pub reason: Option<String>,
+}
+
 /// User-initiated pipeline transition applied atomically by the storage layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageAction {
@@ -353,8 +312,8 @@ pub enum StageAction {
     CompleteAndWait {
         stage_id: StageId,
         next_stage_id: StageId,
-        reason: WaitReason,
-        counterparty: Option<String>,
+        /// Optional free-form text describing the wait reason.
+        reason: Option<String>,
     },
     /// Completes the final stage (`release`).
     CompleteFinal { stage_id: StageId },
@@ -376,14 +335,14 @@ pub enum StageAction {
     Delete { stage_id: StageId },
 }
 
-/// Converts a Unix timestamp (seconds) to its UTC calendar date.
+/// Converts a Unix timestamp (seconds) to its local calendar date.
 pub fn date_from_unix(seconds: i64) -> SimpleDate {
-    SimpleDate::from_epoch_days(seconds.div_euclid(86_400))
+    crate::date::local_date_from_timestamp(seconds)
 }
 
-/// Returns the Unix timestamp (seconds) for 00:00 UTC of `date`.
+/// Returns the Unix timestamp (seconds) for the start of `date` in the local timezone.
 pub fn unix_day_start(date: SimpleDate) -> i64 {
-    date.to_epoch_days().saturating_mul(86_400)
+    crate::date::local_day_start_timestamp(date)
 }
 
 /// Returns the current Unix timestamp in seconds.
@@ -468,8 +427,8 @@ impl GanttTask {
 #[cfg(test)]
 mod tests {
     use super::{
-        StageAction, StageId, StageKey, StageState, TaskMilestone, TaskStage, WaitReason,
-        date_from_unix, unix_day_start,
+        StageAction, StageId, StageKey, StageState, TaskMilestone, TaskStage, date_from_unix,
+        unix_day_start,
     };
     use crate::{GanttTask, SimpleDate, TaskId, TaskPriority, TaskStatus};
 
@@ -487,9 +446,6 @@ mod tests {
             completed_at: None,
             skipped: false,
             wait_reason: None,
-            wait_counterparty: None,
-            wait_expected_at: None,
-            wait_note: None,
             note: None,
         }
     }
@@ -518,9 +474,6 @@ mod tests {
         for key in StageKey::ALL {
             assert_eq!(StageKey::parse(key.as_str()), Some(key));
         }
-        for reason in WaitReason::ALL {
-            assert_eq!(WaitReason::parse(reason.as_str()), Some(reason));
-        }
         assert_eq!(StageKey::ALL[0], StageKey::Design);
         assert_eq!(StageKey::ALL[5], StageKey::Release);
     }
@@ -537,12 +490,20 @@ mod tests {
 
         s.started_at = Some(unix_day_start(SimpleDate::from_epoch_days(12)));
         assert_eq!(s.state(), StageState::InProgress);
-        assert_eq!(s.wait_days(SimpleDate::from_epoch_days(14)), 2);
+        // Ready on day 10, started on day 12: only day 11 was a waiting day.
+        assert_eq!(s.wait_days(SimpleDate::from_epoch_days(14)), 1);
         assert_eq!(s.active_span_days(SimpleDate::from_epoch_days(14)), 3);
 
         s.completed_at = Some(unix_day_start(SimpleDate::from_epoch_days(15)));
         assert_eq!(s.state(), StageState::Done);
-        assert_eq!(s.active_span_days(SimpleDate::from_epoch_days(20)), 3);
+        // Completion day itself is included: days 12, 13, 14, 15.
+        assert_eq!(s.active_span_days(SimpleDate::from_epoch_days(20)), 4);
+
+        // Starting on the day after ready means there was no waiting day at all.
+        let mut adjacent = stage(2, StageKey::Integration, 3);
+        adjacent.ready_at = Some(unix_day_start(SimpleDate::from_epoch_days(10)));
+        adjacent.started_at = Some(unix_day_start(SimpleDate::from_epoch_days(11)));
+        assert_eq!(adjacent.wait_days(SimpleDate::from_epoch_days(14)), 0);
 
         s.skipped = true;
         assert_eq!(s.state(), StageState::Skipped);
@@ -583,8 +544,7 @@ mod tests {
         let action = StageAction::CompleteAndWait {
             stage_id: StageId(2),
             next_stage_id: StageId(3),
-            reason: WaitReason::PartnerNotReady,
-            counterparty: Some("支付网关组".into()),
+            reason: Some("等待支付网关组".into()),
         };
         assert!(matches!(action, StageAction::CompleteAndWait { .. }));
     }
