@@ -1,4 +1,4 @@
-use crate::{ProjectId, SimpleDate};
+use crate::{ProjectId, SimpleDate, TaskMilestone, TaskStage};
 
 /// Strongly typed identifier for a `GanttTask`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -167,6 +167,10 @@ pub struct GanttTask {
     pub end_date: SimpleDate,
     pub status: TaskStatus,
     pub sort_order: i64,
+    /// Delivery pipeline stages ordered by `sort_order`.
+    pub stages: Vec<TaskStage>,
+    /// Planned/actual milestone dates for this task.
+    pub milestones: Vec<TaskMilestone>,
 }
 
 impl GanttTask {

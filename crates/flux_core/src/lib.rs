@@ -2,6 +2,7 @@ pub mod date;
 pub mod error;
 pub mod gantt;
 pub mod paths;
+pub mod pipeline;
 pub mod project;
 
 pub use date::SimpleDate;
@@ -11,6 +12,10 @@ pub use gantt::{
     parse_assignees,
 };
 pub use paths::AppPaths;
+pub use pipeline::{
+    MilestoneKey, StageAction, StageId, StageKey, StageState, TaskMilestone, TaskStage,
+    UpdateStage, WaitReason, date_from_unix, now_unix_seconds, unix_day_start,
+};
 pub use project::{
     NewProject, PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, UpdateProject,
 };

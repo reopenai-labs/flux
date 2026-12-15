@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use flux_config::AppState;
 use flux_core::{
     AppPaths, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
-    ProjectTaskSummary, SimpleDate, TaskId, TaskPriority, TaskStatus, UpdateProject, UpdateTask,
-    format_assignees, parse_assignees,
+    ProjectTaskSummary, SimpleDate, StageAction, StageId, TaskId, TaskPriority, TaskStatus,
+    UpdateProject, UpdateStage, UpdateTask, WaitReason, format_assignees, now_unix_seconds,
+    parse_assignees, unix_day_start,
 };
 use flux_storage::{Database, ProjectRepository, TaskRepository};
 use gpui::{
@@ -18,17 +19,16 @@ use crate::gantt::render_gantt;
 use crate::sidebar::render_sidebar;
 use crate::text_input::{TextInput, TextInputEvent};
 
-/// Default widths (in logical px) for the 9 Gantt table columns:
-/// `[任务名称, 优先级, 负责人, 状态, 预计上线, 开始日期, 提测日期, 结束日期, 外部依赖]`.
-pub(crate) const DEFAULT_COL_WIDTHS: [f32; 9] =
-    [180.0, 72.0, 120.0, 88.0, 112.0, 108.0, 108.0, 108.0, 120.0];
+/// Default widths (in logical px) for the 8 Gantt table columns:
+/// `[任务名称, 优先级, 负责人, 当前阶段, 预计上线, 开始日期, 结束日期, 外部依赖]`.
+pub(crate) const DEFAULT_COL_WIDTHS: [f32; 8] =
+    [180.0, 72.0, 120.0, 104.0, 112.0, 108.0, 108.0, 120.0];
 
 /// Minimum allowed width (in logical px) for each column when dragging dividers.
-pub(crate) const MIN_COL_WIDTHS: [f32; 9] = [96.0, 56.0, 76.0, 72.0, 96.0, 96.0, 96.0, 96.0, 76.0];
+pub(crate) const MIN_COL_WIDTHS: [f32; 8] = [96.0, 56.0, 76.0, 84.0, 96.0, 96.0, 96.0, 76.0];
 
-/// Default visibility for the 9 Gantt table columns (`外部依赖` hidden by default).
-pub(crate) const DEFAULT_COL_VISIBLE: [bool; 9] =
-    [true, true, true, true, true, true, true, true, false];
+/// Default visibility for the 8 Gantt table columns (`外部依赖` hidden by default).
+pub(crate) const DEFAULT_COL_VISIBLE: [bool; 8] = [true, true, true, true, true, true, true, false];
 
 /// Feature switch controlling whether the left project sidebar can be resized by dragging.
 pub(crate) const SIDEBAR_RESIZABLE: bool = true;
@@ -90,11 +90,11 @@ pub(crate) struct ActiveCellEdit {
     _subscription: Subscription,
 }
 
-/// Dropdown selector columns (`优先级` / `状态`).
+/// Dropdown selector columns (`优先级` / `当前阶段`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DropdownKind {
     Priority,
-    Status,
+    Stage,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,12 +104,48 @@ pub(crate) struct ActiveDropdown {
     pub position: Point<Pixels>,
 }
 
+/// Which date picker inside the stage editor modal is currently open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageEditorDateField {
+    Start,
+    End,
+}
+
+/// Modal editor for a single stage's editable attributes (type is immutable).
+pub(crate) struct StageEditState {
+    pub task_id: TaskId,
+    pub stage_id: StageId,
+    pub start_date: Option<SimpleDate>,
+    pub end_date: Option<SimpleDate>,
+    pub active_date_field: Option<StageEditorDateField>,
+    pub picker_month: SimpleDate,
+    pub note_input: Entity<TextInput>,
+    pub error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Popover for manually adjusting/rolling back a task's current pipeline stage.
+#[derive(Debug, Clone)]
+pub(crate) struct StageAdjustPrompt {
+    pub task_id: TaskId,
+    pub position: Point<Pixels>,
+}
+
+/// Popover asking why the next pipeline stage must wait before starting.
+#[derive(Debug, Clone)]
+pub(crate) struct WaitReasonPrompt {
+    pub task_id: TaskId,
+    pub stage_id: StageId,
+    pub next_stage_id: StageId,
+    pub position: Point<Pixels>,
+    pub counterparty: Option<String>,
+}
+
 /// Date columns edited via the visual calendar picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DateField {
     ExpectedLaunch,
     StartDate,
-    TestSubmit,
     EndDate,
 }
 
@@ -183,14 +219,18 @@ pub struct WorkspaceView {
     pub(crate) panning_timeline: Option<(f32, f32)>,
     pub(crate) dragging_timeline_scrollbar: Option<(f32, f32)>,
     pub(crate) hovered_timeline_task: Option<TaskId>,
+    pub(crate) hovered_wait_stage: Option<(TaskId, StageId)>,
     pub(crate) last_mouse_pos: Point<Pixels>,
-    pub(crate) col_widths: [f32; 9],
-    pub(crate) col_visible: [bool; 9],
+    pub(crate) col_widths: [f32; 8],
+    pub(crate) col_visible: [bool; 8],
     pub(crate) column_picker_open: Option<Point<Pixels>>,
     pub(crate) resizing_col: Option<ColumnResizeState>,
     pub(crate) project_form: Option<ProjectFormState>,
     pub(crate) active_cell_edit: Option<ActiveCellEdit>,
     pub(crate) active_dropdown: Option<ActiveDropdown>,
+    pub(crate) wait_reason_prompt: Option<WaitReasonPrompt>,
+    pub(crate) stage_adjust_prompt: Option<StageAdjustPrompt>,
+    pub(crate) stage_editor: Option<StageEditState>,
     pub(crate) active_date_picker: Option<ActiveDatePicker>,
     pub(crate) context_menu: Option<TaskContextMenu>,
     pub(crate) duplicate_prompt: Option<DuplicateTaskPrompt>,
@@ -226,6 +266,7 @@ impl WorkspaceView {
             panning_timeline: None,
             dragging_timeline_scrollbar: None,
             hovered_timeline_task: None,
+            hovered_wait_stage: None,
             last_mouse_pos: Point::default(),
             col_widths: DEFAULT_COL_WIDTHS,
             col_visible: DEFAULT_COL_VISIBLE,
@@ -234,6 +275,9 @@ impl WorkspaceView {
             project_form: None,
             active_cell_edit: None,
             active_dropdown: None,
+            wait_reason_prompt: None,
+            stage_adjust_prompt: None,
+            stage_editor: None,
             active_date_picker: None,
             context_menu: None,
             duplicate_prompt: None,
@@ -304,6 +348,8 @@ impl WorkspaceView {
         self.selected_project_id = Some(project_id);
         self.selected_task_id = None;
         self.hovered_timeline_task = None;
+        self.hovered_wait_stage = None;
+        self.stage_editor = None;
         self.duplicate_prompt = None;
         self.clear_all_popovers();
         self.active_cell_edit = None;
@@ -315,6 +361,8 @@ impl WorkspaceView {
 
     fn clear_all_popovers(&mut self) {
         self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
         self.active_date_picker = None;
         self.context_menu = None;
         self.column_picker_open = None;
@@ -329,6 +377,8 @@ impl WorkspaceView {
             self.commit_cell_edit(cx);
         }
         self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
         self.active_date_picker = None;
         self.context_menu = None;
         if self.column_picker_open.is_some() {
@@ -1013,7 +1063,7 @@ impl WorkspaceView {
                                     window,
                                     cx,
                                 );
-                            } else if self.col_visible[8] {
+                            } else if self.col_visible[7] {
                                 self.begin_task_cell_edit(
                                     task_id,
                                     EditableField::Dependencies,
@@ -1034,7 +1084,7 @@ impl WorkspaceView {
                             }
                         }
                         EditableField::Assignees => {
-                            if self.col_visible[8] {
+                            if self.col_visible[7] {
                                 self.begin_task_cell_edit(
                                     task_id,
                                     EditableField::Dependencies,
@@ -1102,7 +1152,7 @@ impl WorkspaceView {
                             if row_idx > 0
                                 && let Some(prev_task) = self.tasks.get(row_idx - 1)
                             {
-                                let prev_field = if self.col_visible[8] {
+                                let prev_field = if self.col_visible[7] {
                                     EditableField::Dependencies
                                 } else if self.col_visible[2] {
                                     EditableField::Assignees
@@ -1267,20 +1317,19 @@ impl WorkspaceView {
         self.update_task_async(task_id, payload, cx);
     }
 
-    /// Auto-fits all 9 data columns to the optimal width for their headers and cell contents.
+    /// Auto-fits all 8 data columns to the optimal width for their headers and cell contents.
     pub(crate) fn auto_fit_column_widths(&mut self, cx: &mut Context<'_, Self>) {
         let headers = [
             "任务名称",
             "优先级",
             "负责人",
-            "状态",
+            "当前阶段",
             "预计上线",
             "开始日期",
-            "提测日期",
             "结束日期",
             "外部依赖",
         ];
-        let mut fitted = [0.0_f32; 9];
+        let mut fitted = [0.0_f32; 8];
         for (idx, header) in headers.iter().enumerate() {
             fitted[idx] = (estimate_text_width(header) + 26.0).max(MIN_COL_WIDTHS[idx]);
         }
@@ -1290,14 +1339,13 @@ impl WorkspaceView {
             fitted[1] = fitted[1].max(68.0);
             let assignees_str = format_assignees(&task.assignees);
             fitted[2] = fitted[2].max(estimate_text_width(&assignees_str) + 26.0);
-            fitted[3] = fitted[3].max(estimate_text_width(task.status.label()) + 44.0);
+            fitted[3] = fitted[3].max(estimate_text_width(&task.stage_display_label()) + 44.0);
             let launch_extra = if task.is_launch_at_risk() { 20.0 } else { 0.0 };
             fitted[4] = fitted[4].max(106.0 + launch_extra);
             fitted[5] = fitted[5].max(104.0);
             fitted[6] = fitted[6].max(104.0);
-            fitted[7] = fitted[7].max(104.0);
             let deps_str = format_assignees(&task.dependencies);
-            fitted[8] = fitted[8].max(estimate_text_width(&deps_str) + 26.0);
+            fitted[7] = fitted[7].max(estimate_text_width(&deps_str) + 26.0);
         }
 
         for (idx, w) in fitted.iter_mut().enumerate() {
@@ -1422,6 +1470,8 @@ impl WorkspaceView {
         if self.active_cell_edit.is_some() {
             self.commit_cell_edit(cx);
         }
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
         self.active_date_picker = None;
         self.context_menu = None;
         self.selected_task_id = Some(task_id);
@@ -1452,6 +1502,8 @@ impl WorkspaceView {
             self.commit_cell_edit(cx);
         }
         self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
         self.context_menu = None;
         self.selected_task_id = Some(task_id);
 
@@ -1470,7 +1522,6 @@ impl WorkspaceView {
         let initial_date = match field {
             DateField::ExpectedLaunch => task.expected_launch_date.unwrap_or(task.end_date),
             DateField::StartDate => task.start_date,
-            DateField::TestSubmit => task.test_submit_date.unwrap_or(task.end_date),
             DateField::EndDate => task.end_date,
         };
 
@@ -1519,9 +1570,6 @@ impl WorkspaceView {
                     payload.end_date = date;
                 }
             }
-            DateField::TestSubmit => {
-                payload.test_submit_date = chosen;
-            }
             DateField::EndDate => {
                 let Some(date) = chosen else {
                     cx.notify();
@@ -1549,6 +1597,8 @@ impl WorkspaceView {
             self.commit_cell_edit(cx);
         }
         self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
         self.active_date_picker = None;
         self.selected_task_id = Some(task_id);
         self.context_menu = Some(TaskContextMenu { task_id, position });
@@ -1558,6 +1608,8 @@ impl WorkspaceView {
     pub(crate) fn dismiss_overlays(&mut self, cx: &mut Context<'_, Self>) {
         let mut changed = false;
         if self.active_dropdown.is_some()
+            || self.wait_reason_prompt.is_some()
+            || self.stage_adjust_prompt.is_some()
             || self.active_date_picker.is_some()
             || self.context_menu.is_some()
             || self.column_picker_open.is_some()
@@ -1566,6 +1618,9 @@ impl WorkspaceView {
             changed = true;
         }
         if self.project_form.take().is_some() {
+            changed = true;
+        }
+        if self.stage_editor.take().is_some() {
             changed = true;
         }
         if self.selected_task_id.take().is_some() {
@@ -1596,20 +1651,477 @@ impl WorkspaceView {
         self.update_task_async(task_id, payload, cx);
     }
 
-    pub(crate) fn select_task_status(
+    pub(crate) fn initialize_task_pipeline(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        self.active_dropdown = None;
+        let task_repo = self.task_repo.clone();
+        self.status_message = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.ensure_stages(task_id)?;
+                    task_repo.list_by_project(project_id)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to initialize task stages");
+                        this.status_message = Some(format!("初始化交付阶段失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn open_stage_editor(
         &mut self,
         task_id: TaskId,
-        status: TaskStatus,
+        stage_id: StageId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit.is_some() {
+            self.commit_cell_edit(cx);
+        }
+        self.clear_all_popovers();
+        let Some(stage) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .and_then(|task| task.stages.iter().find(|stage| stage.id == stage_id))
+            .cloned()
+        else {
+            return;
+        };
+
+        let start_date = stage.started_date();
+        let end_date = stage.completed_date();
+        let picker_month = start_date
+            .or(end_date)
+            .unwrap_or_else(SimpleDate::today)
+            .first_of_month();
+        let note_value = stage.note.clone().unwrap_or_default();
+        let note_input = cx.new(|cx| {
+            let mut input = TextInput::new("备注（可选）", cx);
+            input.set_value(&note_value, cx);
+            input
+        });
+
+        let subs =
+            vec![cx.subscribe_in(
+                &note_input,
+                window,
+                |this, _, event, _window, cx| match event {
+                    TextInputEvent::Submit => this.submit_stage_editor(cx),
+                    TextInputEvent::Cancel => this.close_stage_editor(cx),
+                    TextInputEvent::NextField => {
+                        this.toggle_stage_editor_picker(StageEditorDateField::Start, cx);
+                    }
+                    TextInputEvent::PrevField => {
+                        this.toggle_stage_editor_picker(StageEditorDateField::End, cx);
+                    }
+                },
+            )];
+
+        let focus_handle = note_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        self.stage_editor = Some(StageEditState {
+            task_id,
+            stage_id,
+            start_date,
+            end_date,
+            active_date_field: None,
+            picker_month,
+            note_input,
+            error: None,
+            _subscriptions: subs,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_stage_editor_picker(
+        &mut self,
+        field: StageEditorDateField,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(editor) = &mut self.stage_editor {
+            if editor.active_date_field == Some(field) {
+                editor.active_date_field = None;
+            } else {
+                editor.active_date_field = Some(field);
+                let base = match field {
+                    StageEditorDateField::Start => editor.start_date,
+                    StageEditorDateField::End => editor.end_date.or(editor.start_date),
+                }
+                .unwrap_or_else(SimpleDate::today);
+                editor.picker_month = base.first_of_month();
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn shift_stage_editor_picker_month(
+        &mut self,
+        delta: i32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(editor) = &mut self.stage_editor {
+            editor.picker_month = editor.picker_month.add_months(delta).first_of_month();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pick_stage_editor_date(
+        &mut self,
+        field: StageEditorDateField,
+        chosen: Option<SimpleDate>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(editor) = &mut self.stage_editor else {
+            return;
+        };
+        match field {
+            StageEditorDateField::Start => {
+                if let Some(date) = chosen {
+                    editor.start_date = Some(date);
+                    if editor.end_date.is_some_and(|end| end < date) {
+                        editor.end_date = None;
+                    }
+                }
+            }
+            StageEditorDateField::End => match chosen {
+                Some(date) => {
+                    if editor.start_date.is_some_and(|start| date < start) {
+                        return;
+                    }
+                    editor.end_date = Some(date);
+                }
+                None => {
+                    editor.end_date = None;
+                }
+            },
+        }
+        editor.active_date_field = None;
+        editor.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn close_stage_editor(&mut self, cx: &mut Context<'_, Self>) {
+        self.stage_editor = None;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_stage_editor(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(editor) = self.stage_editor.as_ref() else {
+            return;
+        };
+        let task_id = editor.task_id;
+        let stage_id = editor.stage_id;
+        let start_date = editor.start_date;
+        let end_date = editor.end_date;
+        let note_raw = editor.note_input.read(cx).value().trim().to_string();
+
+        let Some(start_date) = start_date else {
+            self.set_stage_editor_error("请选择开始日期".into(), cx);
+            return;
+        };
+        if let Some(end) = end_date
+            && end < start_date
+        {
+            self.set_stage_editor_error("结束日期不能早于开始日期".into(), cx);
+            return;
+        }
+        let payload = UpdateStage {
+            started_at: Some(noon_timestamp(start_date)),
+            completed_at: end_date.map(noon_timestamp),
+            note: if note_raw.is_empty() {
+                None
+            } else {
+                Some(note_raw)
+            },
+        };
+        self.stage_editor = None;
+        self.update_stage_async(task_id, stage_id, payload, cx);
+    }
+
+    fn set_stage_editor_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
+        if let Some(editor) = &mut self.stage_editor {
+            editor.error = Some(message);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_stage_from_editor(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(editor) = self.stage_editor.take() else {
+            return;
+        };
+        self.apply_stage_action_async(
+            editor.task_id,
+            StageAction::Delete {
+                stage_id: editor.stage_id,
+            },
+            cx,
+        );
+    }
+
+    fn update_stage_async(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        payload: UpdateStage,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let task_repo = self.task_repo.clone();
+        let now = now_unix_seconds();
+        self.status_message = None;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.update_stage(task_id, stage_id, &payload, now)?;
+                    task_repo.list_by_project(project_id)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to update task stage");
+                        this.status_message = Some(format!("更新阶段失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn open_stage_adjust_prompt(
+        &mut self,
+        task_id: TaskId,
+        position: Point<Pixels>,
         cx: &mut Context<'_, Self>,
     ) {
         self.active_dropdown = None;
-        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = Some(StageAdjustPrompt { task_id, position });
+        cx.notify();
+    }
+
+    pub(crate) fn rollback_to_task_stage(
+        &mut self,
+        task_id: TaskId,
+        target_stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.stage_adjust_prompt = None;
+        self.wait_reason_prompt = None;
+        self.active_dropdown = None;
+        self.apply_stage_action_async(task_id, StageAction::RollbackTo { target_stage_id }, cx);
+    }
+
+    pub(crate) fn reset_current_task_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.stage_adjust_prompt = None;
+        self.wait_reason_prompt = None;
+        self.active_dropdown = None;
+        self.apply_stage_action_async(task_id, StageAction::ResetStage { stage_id }, cx);
+    }
+
+    pub(crate) fn start_task_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
+        self.apply_stage_action_async(task_id, StageAction::Start { stage_id }, cx);
+    }
+
+    pub(crate) fn complete_task_stage_and_start_next(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        next_stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
+        self.apply_stage_action_async(
+            task_id,
+            StageAction::CompleteAndStart {
+                stage_id,
+                next_stage_id,
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn complete_final_task_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
+        self.apply_stage_action_async(task_id, StageAction::CompleteFinal { stage_id }, cx);
+    }
+
+    pub(crate) fn skip_task_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
+        self.apply_stage_action_async(task_id, StageAction::Skip { stage_id }, cx);
+    }
+
+    pub(crate) fn jump_to_task_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        target_stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_dropdown = None;
+        self.wait_reason_prompt = None;
+        self.stage_adjust_prompt = None;
+        self.apply_stage_action_async(
+            task_id,
+            StageAction::JumpTo {
+                stage_id,
+                target_stage_id,
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn open_wait_reason_prompt(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        next_stage_id: StageId,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_dropdown = None;
+        self.stage_adjust_prompt = None;
+        self.wait_reason_prompt = Some(WaitReasonPrompt {
+            task_id,
+            stage_id,
+            next_stage_id,
+            position,
+            counterparty: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_wait_prompt_counterparty(
+        &mut self,
+        counterparty: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(prompt) = &mut self.wait_reason_prompt {
+            prompt.counterparty = counterparty;
             cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_wait_reason(&mut self, reason: WaitReason, cx: &mut Context<'_, Self>) {
+        let Some(prompt) = self.wait_reason_prompt.take() else {
             return;
         };
-        let mut payload = update_payload_from(&existing);
-        payload.status = status;
-        self.update_task_async(task_id, payload, cx);
+        self.apply_stage_action_async(
+            prompt.task_id,
+            StageAction::CompleteAndWait {
+                stage_id: prompt.stage_id,
+                next_stage_id: prompt.next_stage_id,
+                reason,
+                counterparty: prompt.counterparty,
+            },
+            cx,
+        );
+    }
+
+    fn apply_stage_action_async(
+        &mut self,
+        task_id: TaskId,
+        action: StageAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let task_repo = self.task_repo.clone();
+        let now = now_unix_seconds();
+        self.status_message = None;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    task_repo.apply_stage_action(task_id, &action, now)?;
+                    task_repo.list_by_project(project_id)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(tasks) => {
+                        this.apply_tasks_and_adapt_timeline(tasks);
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to update task stage");
+                        this.status_message = Some(format!("更新阶段失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Reorders `source_id` to the position of `target_id` and persists via SQLite.
@@ -1812,7 +2324,26 @@ impl WorkspaceView {
     ///   (while still allowing scrolling left to `earliest - 1`).
     pub(crate) fn compute_timeline_window(&self) -> (SimpleDate, usize) {
         let today = SimpleDate::today();
-        let earliest_start = self.tasks.iter().map(|t| t.start_date).min();
+        let stage_dates = self.tasks.iter().flat_map(|task| {
+            task.stages.iter().flat_map(|stage| {
+                [
+                    stage.ready_date(),
+                    stage.started_date(),
+                    stage.completed_date(),
+                ]
+            })
+        });
+        let milestone_dates = self.tasks.iter().flat_map(|task| {
+            task.milestones
+                .iter()
+                .filter_map(|m| m.actual_date().or(m.planned_date))
+        });
+        let earliest_start = self
+            .tasks
+            .iter()
+            .map(|t| t.start_date)
+            .chain(stage_dates.clone().flatten())
+            .min();
         let default_left = compute_default_left_date(today, earliest_start);
         let min_date = earliest_start.map_or(default_left, |earliest| {
             default_left.min(earliest.add_days(-1))
@@ -1826,6 +2357,8 @@ impl WorkspaceView {
                 t.expected_launch_date
                     .map_or(t.end_date, |launch| t.end_date.max(launch))
             })
+            .chain(stage_dates.flatten())
+            .chain(milestone_dates)
             .chain(project_release)
             .max();
         let max_date = latest_tail
@@ -1848,6 +2381,7 @@ impl WorkspaceView {
         let viewed_date = old_start.add_days(viewed_days);
 
         self.tasks = new_tasks;
+        self.hovered_wait_stage = None;
         if let Some(project_id) = self.selected_project_id {
             self.project_summaries
                 .insert(project_id, summarize_tasks(&self.tasks));
@@ -1860,6 +2394,24 @@ impl WorkspaceView {
         let next_scroll = ((new_offset_days as f32) * DAY_COLUMN_WIDTH).clamp(0.0, max_scroll);
         self.timeline_h_scroll
             .set_offset(point(px(-next_scroll), px(0.0)));
+    }
+
+    pub(crate) fn set_hovered_wait_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        hovered: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            if self.hovered_wait_stage != Some((task_id, stage_id)) {
+                self.hovered_wait_stage = Some((task_id, stage_id));
+                cx.notify();
+            }
+        } else if self.hovered_wait_stage == Some((task_id, stage_id)) {
+            self.hovered_wait_stage = None;
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_hovered_timeline_task(
@@ -2074,6 +2626,10 @@ impl Render for WorkspaceView {
             })
             .child(render_gantt(self, cx))
     }
+}
+
+fn noon_timestamp(date: SimpleDate) -> i64 {
+    unix_day_start(date).saturating_add(43_200)
 }
 
 fn update_payload_from(task: &GanttTask) -> UpdateTask {

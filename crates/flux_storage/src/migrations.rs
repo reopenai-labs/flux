@@ -11,6 +11,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/004_task_dependencies.sql")),
         M::up(include_str!("migrations/005_project_versions.sql")),
         M::up(include_str!("migrations/006_task_test_submit_date.sql")),
+        M::up(include_str!("migrations/007_delivery_pipeline.sql")),
     ])
 }
 

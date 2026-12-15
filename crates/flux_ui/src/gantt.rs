@@ -1,5 +1,5 @@
 use flux_core::{
-    GanttTask, Project, SimpleDate, TaskId, TaskPriority, TaskStatus, format_assignees,
+    GanttTask, Project, SimpleDate, StageState, TaskId, TaskPriority, WaitReason, format_assignees,
 };
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString,
@@ -8,8 +8,9 @@ use gpui::{
 
 use crate::Theme;
 use crate::workspace::{
-    ActiveDatePicker, CellEditTarget, DAY_COLUMN_WIDTH, DateField, DraggedTask, DropdownKind,
-    DuplicateTaskPrompt, EditableField, TaskContextMenu, WorkspaceView,
+    ActiveDatePicker, ActiveDropdown, CellEditTarget, DAY_COLUMN_WIDTH, DateField, DraggedTask,
+    DropdownKind, DuplicateTaskPrompt, EditableField, StageAdjustPrompt, StageEditState,
+    StageEditorDateField, TaskContextMenu, WaitReasonPrompt, WorkspaceView,
 };
 
 const HEADER_HEIGHT: f32 = 46.0;
@@ -22,14 +23,13 @@ struct ProjectReleaseMilestone {
     label: SharedString,
 }
 
-const COLUMN_HEADERS: [&str; 9] = [
+const COLUMN_HEADERS: [&str; 8] = [
     "任务名称",
     "优先级",
     "负责人",
-    "状态",
+    "当前阶段",
     "预计上线",
     "开始日期",
-    "提测日期",
     "结束日期",
     "外部依赖",
 ];
@@ -175,25 +175,50 @@ pub(crate) fn render_gantt(view: &WorkspaceView, cx: &mut Context<'_, WorkspaceV
         .when_some(view.duplicate_prompt.as_ref(), |el, prompt| {
             el.child(render_duplicate_task_dialog(prompt, theme, cx))
         })
+        .when_some(view.stage_editor.as_ref(), |el, editor| {
+            el.child(render_stage_editor(editor, theme, cx))
+        })
+        .when_some(view.wait_reason_prompt.as_ref(), |el, prompt| {
+            el.child(render_wait_reason_prompt(view, prompt, theme, cx))
+        })
+        .when_some(view.stage_adjust_prompt.as_ref(), |el, prompt| {
+            el.child(render_stage_adjust_prompt(view, prompt, theme, cx))
+        })
         .when_some(
-            view.hovered_timeline_task.and_then(|hovered_id| {
-                let busy = view.active_dropdown.is_some()
-                    || view.active_date_picker.is_some()
-                    || view.context_menu.is_some()
-                    || view.column_picker_open.is_some()
-                    || view.duplicate_prompt.is_some()
-                    || view.panning_timeline.is_some()
-                    || view.resizing_split.is_some()
-                    || view.resizing_col.is_some()
-                    || view.resizing_sidebar.is_some();
-                if busy {
-                    None
-                } else {
+            view.hovered_timeline_task
+                .or_else(|| view.hovered_wait_stage.map(|(task_id, _)| task_id))
+                .and_then(|hovered_id| {
+                    if timeline_hover_busy(view) {
+                        return None;
+                    }
                     view.tasks.iter().find(|t| t.id == hovered_id)
-                }
-            }),
-            |el, task| el.child(render_timeline_hover_card(task, view.last_mouse_pos, theme)),
+                }),
+            |el, task| {
+                let hovered_wait = view
+                    .hovered_wait_stage
+                    .and_then(|(task_id, stage_id)| (task_id == task.id).then_some(stage_id));
+                el.child(render_timeline_hover_card(
+                    task,
+                    view.last_mouse_pos,
+                    hovered_wait,
+                    theme,
+                ))
+            },
         )
+}
+
+fn timeline_hover_busy(view: &WorkspaceView) -> bool {
+    view.active_dropdown.is_some()
+        || view.wait_reason_prompt.is_some()
+        || view.stage_adjust_prompt.is_some()
+        || view.active_date_picker.is_some()
+        || view.context_menu.is_some()
+        || view.column_picker_open.is_some()
+        || view.duplicate_prompt.is_some()
+        || view.panning_timeline.is_some()
+        || view.resizing_split.is_some()
+        || view.resizing_col.is_some()
+        || view.resizing_sidebar.is_some()
 }
 
 fn render_gantt_toolbar(
@@ -673,8 +698,8 @@ fn render_table_horizontal_scrollbar(
 }
 
 fn render_table_header_row(
-    widths: [f32; 9],
-    visible: [bool; 9],
+    widths: [f32; 8],
+    visible: [bool; 8],
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
@@ -739,8 +764,8 @@ fn render_table_header_row(
 fn render_task_table_row(
     view: &WorkspaceView,
     task: &GanttTask,
-    widths: [f32; 9],
-    visible: [bool; 9],
+    widths: [f32; 8],
+    visible: [bool; 8],
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
@@ -833,14 +858,7 @@ fn render_task_table_row(
             ))
         })
         .when(visible[3], |el| {
-            el.child(render_status_dropdown_cell(
-                view,
-                task_id,
-                task.status,
-                widths[3],
-                theme,
-                cx,
-            ))
+            el.child(render_stage_dropdown_cell(view, task, widths[3], theme, cx))
         })
         .when(visible[4], |el| {
             el.child(render_date_picker_cell(
@@ -872,9 +890,9 @@ fn render_task_table_row(
             el.child(render_date_picker_cell(
                 view,
                 task_id,
-                DateField::TestSubmit,
-                task.test_submit_date,
-                None,
+                DateField::EndDate,
+                Some(task.end_date),
+                Some(task.start_date),
                 false,
                 widths[6],
                 theme,
@@ -882,25 +900,12 @@ fn render_task_table_row(
             ))
         })
         .when(visible[7], |el| {
-            el.child(render_date_picker_cell(
-                view,
-                task_id,
-                DateField::EndDate,
-                Some(task.end_date),
-                Some(task.start_date),
-                false,
-                widths[7],
-                theme,
-                cx,
-            ))
-        })
-        .when(visible[8], |el| {
             el.child(render_multi_tag_cell(
                 view,
                 task_id,
                 EditableField::Dependencies,
                 &task.dependencies,
-                widths[8],
+                widths[7],
                 theme,
                 cx,
             ))
@@ -1158,7 +1163,6 @@ fn render_date_picker_cell(
     let id_prefix = match field {
         DateField::ExpectedLaunch => "date-launch",
         DateField::StartDate => "date-start",
-        DateField::TestSubmit => "date-test-submit",
         DateField::EndDate => "date-end",
     };
 
@@ -1237,10 +1241,7 @@ fn render_calendar_popover(
     let leading_days = i64::from(view_month.weekday_monday_zero());
     let grid_start = view_month.add_days(-leading_days);
     let today = SimpleDate::today();
-    let allow_clear = matches!(
-        picker.field,
-        DateField::ExpectedLaunch | DateField::TestSubmit
-    );
+    let allow_clear = matches!(picker.field, DateField::ExpectedLaunch);
 
     let weeks: Vec<Vec<SimpleDate>> = (0..6)
         .map(|week| {
@@ -1608,22 +1609,23 @@ fn render_priority_dropdown_cell(
         })
 }
 
-fn render_status_dropdown_cell(
+fn render_stage_dropdown_cell(
     view: &WorkspaceView,
-    task_id: TaskId,
-    status: TaskStatus,
+    task: &GanttTask,
     width: f32,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
+    let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
-    let color: Hsla = rgb(status.color_hex()).into();
+    let color: Hsla = rgb(task.stage_display_color_hex()).into();
+    let label: SharedString = task.stage_display_label().into();
     let open_dropdown = view
         .active_dropdown
-        .filter(|d| d.task_id == task_id && d.kind == DropdownKind::Status);
+        .filter(|d| d.task_id == task_id && d.kind == DropdownKind::Stage);
 
     div()
-        .id(("status-cell", raw_id))
+        .id(("stage-cell", raw_id))
         .relative()
         .w(px(width))
         .h_full()
@@ -1640,8 +1642,8 @@ fn render_status_dropdown_cell(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
-                let pos = point(event.position.x - px(32.0), event.position.y + px(14.0));
-                this.toggle_dropdown(task_id, DropdownKind::Status, pos, cx);
+                let pos = point(event.position.x - px(36.0), event.position.y + px(14.0));
+                this.toggle_dropdown(task_id, DropdownKind::Stage, pos, cx);
             }),
         )
         .child(
@@ -1653,98 +1655,598 @@ fn render_status_dropdown_cell(
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
-                .child(format!("{} ▾", status.label())),
+                .whitespace_nowrap()
+                .child(format!("{label} ▾")),
         )
         .when_some(open_dropdown, |el, dropdown| {
-            el.child(
-                deferred(
-                    anchored()
-                        .position(dropdown.position)
-                        .snap_to_window_with_margin(px(8.0))
-                        .child(
-                            div()
-                                .w(px(120.0))
-                                .p_1()
-                                .rounded(px(8.0))
-                                .bg(theme.surface)
-                                .border_1()
-                                .border_color(theme.border)
-                                .shadow_md()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|_this, _event, _window, cx| {
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .children(TaskStatus::ALL.into_iter().enumerate().map(
-                                    |(idx, opt)| {
-                                        let opt_color: Hsla = rgb(opt.color_hex()).into();
-                                        let selected = opt == status;
-                                        div()
-                                            .id(("status-item", idx))
-                                            .h(px(28.0))
-                                            .px_2()
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .cursor_pointer()
-                                            .bg(if selected {
-                                                theme.surface_selected
-                                            } else {
-                                                theme.surface
-                                            })
-                                            .hover(move |s| s.bg(theme.surface_hover))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _event, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.select_task_status(task_id, opt, cx);
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        div()
-                                                            .size(px(7.0))
-                                                            .rounded_full()
-                                                            .bg(opt_color),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .text_color(theme.text_primary)
-                                                            .child(opt.label()),
-                                                    ),
-                                            )
-                                            .when(selected, |s| {
-                                                s.child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(theme.accent_text)
-                                                        .child("✓"),
-                                                )
-                                            })
-                                    },
-                                )),
+            el.child(render_stage_menu(task, dropdown, theme, cx))
+        })
+}
+
+fn render_stage_menu(
+    task: &GanttTask,
+    dropdown: ActiveDropdown,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let task_id = task.id;
+    let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
+    let mut menu = div()
+        .w(px(188.0))
+        .p_1()
+        .rounded(px(8.0))
+        .bg(theme.surface)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }),
+        );
+
+    if let Some(current) = task.current_stage() {
+        let stage_id = current.id;
+        let stage_label = current.stage_key.label();
+        let stage_color: Hsla = rgb(current.stage_key.color_hex()).into();
+        let state = current.state();
+        let is_in_progress = state == StageState::InProgress;
+        let next_stage = task.next_stage_after(current);
+
+        match state {
+            StageState::NotStarted | StageState::Waiting => {
+                let item_label: SharedString = format!("开始{stage_label}").into();
+                menu = menu.child(
+                    stage_menu_item("stage-menu-start", raw_id, item_label, stage_color, theme)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.start_task_stage(task_id, stage_id, cx);
+                            }),
                         ),
+                );
+            }
+            StageState::InProgress => {
+                if let Some(next) = next_stage {
+                    let next_stage_id = next.id;
+                    let next_label = next.stage_key.label();
+                    let next_color: Hsla = rgb(next.stage_key.color_hex()).into();
+                    menu = menu.child(
+                        stage_menu_item(
+                            "stage-menu-complete-start",
+                            raw_id,
+                            format!("完成并开始{next_label}").into(),
+                            next_color,
+                            theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.complete_task_stage_and_start_next(
+                                    task_id,
+                                    stage_id,
+                                    next_stage_id,
+                                    cx,
+                                );
+                            }),
+                        ),
+                    );
+                    let prompt_pos = point(dropdown.position.x + px(160.0), dropdown.position.y);
+                    menu = menu.child(
+                        stage_menu_item(
+                            "stage-menu-complete-wait",
+                            raw_id,
+                            format!("完成，等待{next_label}就绪 →").into(),
+                            next_color,
+                            theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_wait_reason_prompt(
+                                    task_id,
+                                    stage_id,
+                                    next_stage_id,
+                                    prompt_pos,
+                                    cx,
+                                );
+                            }),
+                        ),
+                    );
+                } else {
+                    let item_label: SharedString = format!("完成{stage_label}").into();
+                    menu = menu.child(
+                        stage_menu_item(
+                            "stage-menu-complete-final",
+                            raw_id,
+                            item_label,
+                            stage_color,
+                            theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.complete_final_task_stage(task_id, stage_id, cx);
+                            }),
+                        ),
+                    );
+                }
+            }
+            StageState::Done | StageState::Skipped => {}
+        }
+
+        let skip_label: SharedString = format!("跳过{stage_label}").into();
+        menu = menu.child(
+            stage_menu_item(
+                "stage-menu-skip",
+                raw_id,
+                skip_label,
+                theme.text_muted,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.skip_task_stage(task_id, stage_id, cx);
+                }),
+            ),
+        );
+
+        let min_target_order = if is_in_progress {
+            next_stage.map_or(i64::MAX, |next| next.sort_order)
+        } else {
+            current.sort_order
+        };
+        let jump_targets: Vec<(flux_core::StageId, &'static str, Hsla)> = task
+            .stages
+            .iter()
+            .filter(|candidate| {
+                candidate.sort_order > min_target_order
+                    && !matches!(candidate.state(), StageState::Done | StageState::Skipped)
+            })
+            .map(|candidate| {
+                (
+                    candidate.id,
+                    candidate.stage_key.label(),
+                    rgb(candidate.stage_key.color_hex()).into(),
                 )
-                .with_priority(1),
+            })
+            .collect();
+        if !jump_targets.is_empty() {
+            menu = menu.child(stage_menu_section("跳到后续阶段", theme));
+            for (idx, (target_id, target_label, target_color)) in
+                jump_targets.into_iter().enumerate()
+            {
+                let item_label: SharedString = if is_in_progress {
+                    format!("完成并跳到{target_label}").into()
+                } else {
+                    format!("跳到{target_label}").into()
+                };
+                let jump_key = raw_id
+                    .saturating_mul(100)
+                    .saturating_add(u64::try_from(idx).unwrap_or(0));
+                menu = menu.child(
+                    stage_menu_item("stage-menu-jump", jump_key, item_label, target_color, theme)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.jump_to_task_stage(task_id, stage_id, target_id, cx);
+                            }),
+                        ),
+                );
+            }
+        }
+        let adjust_pos = point(dropdown.position.x + px(160.0), dropdown.position.y);
+        menu = menu.child(
+            stage_menu_item(
+                "stage-menu-adjust",
+                raw_id,
+                "调整状态…".into(),
+                theme.accent_text,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.open_stage_adjust_prompt(task_id, adjust_pos, cx);
+                }),
+            ),
+        );
+    } else if task.stages.is_empty() {
+        menu = menu.child(
+            stage_menu_item(
+                "stage-menu-init",
+                raw_id,
+                "初始化交付阶段".into(),
+                rgb(task.stage_display_color_hex()).into(),
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.initialize_task_pipeline(task_id, cx);
+                }),
+            ),
+        );
+    } else {
+        let adjust_pos = point(dropdown.position.x + px(160.0), dropdown.position.y);
+        menu = menu
+            .child(
+                div()
+                    .px_2()
+                    .py_1p5()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("全部阶段已完成"),
+            )
+            .child(
+                stage_menu_item(
+                    "stage-menu-adjust-done",
+                    raw_id,
+                    "调整状态…".into(),
+                    theme.accent_text,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.open_stage_adjust_prompt(task_id, adjust_pos, cx);
+                    }),
+                ),
+            );
+    }
+
+    deferred(
+        anchored()
+            .position(dropdown.position)
+            .snap_to_window_with_margin(px(8.0))
+            .child(menu),
+    )
+    .with_priority(1)
+}
+
+fn stage_menu_section(title: &'static str, theme: Theme) -> Div {
+    div()
+        .mt_1()
+        .pt_1p5()
+        .px_2()
+        .pb_0p5()
+        .border_t_1()
+        .border_color(theme.grid_line)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text_muted)
+        .child(title)
+}
+
+fn stage_menu_item(
+    id_prefix: &'static str,
+    raw_id: u64,
+    label: SharedString,
+    dot_color: Hsla,
+    theme: Theme,
+) -> Stateful<Div> {
+    div()
+        .id((id_prefix, raw_id))
+        .h(px(30.0))
+        .px_2()
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .child(
+            div()
+                .size(px(7.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(dot_color),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(12.5))
+                .text_color(theme.text_primary)
+                .truncate()
+                .child(label),
+        )
+}
+
+fn render_stage_adjust_prompt(
+    view: &WorkspaceView,
+    prompt: &StageAdjustPrompt,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let task = view.tasks.iter().find(|task| task.id == prompt.task_id);
+    let task_id = prompt.task_id;
+    let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
+    let current = task.and_then(GanttTask::current_stage);
+    let current_summary: SharedString = task.map_or_else(
+        || "未找到任务".into(),
+        |task| format!("当前：{}", task.stage_display_label()).into(),
+    );
+
+    let mut rows: Vec<Stateful<Div>> = Vec::new();
+    let mut row_index: usize = 0;
+
+    if let Some(task) = task {
+        let current_order = current.map(|stage| stage.sort_order);
+        let mut rollback_targets: Vec<&flux_core::TaskStage> = task
+            .stages
+            .iter()
+            .filter(|stage| {
+                let is_rollbackable = matches!(
+                    stage.state(),
+                    StageState::Done | StageState::Skipped | StageState::InProgress
+                );
+                if !is_rollbackable {
+                    return false;
+                }
+                match current_order {
+                    Some(order) => stage.sort_order < order,
+                    None => true,
+                }
+            })
+            .collect();
+        rollback_targets.sort_by_key(|stage| std::cmp::Reverse(stage.sort_order));
+        for target in rollback_targets {
+            let target_id = target.id;
+            let target_color: Hsla = rgb(target.stage_key.color_hex()).into();
+            let item_id = raw_id
+                .saturating_mul(100)
+                .saturating_add(u64::try_from(row_index).unwrap_or(0));
+            row_index = row_index.saturating_add(1);
+            rows.push(
+                stage_menu_item(
+                    "stage-adjust-rollback",
+                    item_id,
+                    format!("回退到{}", target.stage_key.label()).into(),
+                    target_color,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.rollback_to_task_stage(task_id, target_id, cx);
+                    }),
+                ),
+            );
+        }
+
+        if let Some(current) = current
+            && matches!(
+                current.state(),
+                StageState::InProgress | StageState::Waiting
+            )
+        {
+            let stage_id = current.id;
+            let stage_color: Hsla = rgb(current.stage_key.color_hex()).into();
+            rows.push(
+                stage_menu_item(
+                    "stage-adjust-reset",
+                    raw_id,
+                    format!("重置{}为未开始", current.stage_key.label()).into(),
+                    stage_color,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.reset_current_task_stage(task_id, stage_id, cx);
+                    }),
+                ),
+            );
+        }
+    }
+
+    let mut content = div()
+        .px_1()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text_muted)
+        .child(current_summary);
+    if rows.is_empty() {
+        content = content.child(
+            div()
+                .pt_2()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child("暂无可回退或重置的状态"),
+        );
+    }
+
+    deferred(
+        anchored()
+            .position(prompt.position)
+            .snap_to_window_with_margin(px(8.0))
+            .child(
+                div()
+                    .w(px(204.0))
+                    .p_2()
+                    .rounded(px(10.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(content)
+                    .children(rows),
+            ),
+    )
+    .with_priority(2)
+}
+
+fn render_wait_reason_prompt(
+    view: &WorkspaceView,
+    prompt: &WaitReasonPrompt,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let task = view.tasks.iter().find(|task| task.id == prompt.task_id);
+    let next_label = task
+        .and_then(|task| {
+            task.stages
+                .iter()
+                .find(|stage| stage.id == prompt.next_stage_id)
+                .map(|stage| stage.stage_key.label())
+        })
+        .unwrap_or("下一阶段");
+
+    let dependencies = task.map_or_else(Vec::new, |task| task.dependencies.clone());
+    let counterparty_chips: Vec<Stateful<Div>> = dependencies
+        .into_iter()
+        .enumerate()
+        .map(|(idx, dep)| {
+            let selected = prompt.counterparty.as_deref() == Some(dep.as_str());
+            let dep_for_click = dep.clone();
+            let next_value = if selected { None } else { Some(dep_for_click) };
+            let chip = div()
+                .id(("wait-counterparty-chip", idx))
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if selected { theme.accent } else { theme.border })
+                .bg(if selected {
+                    theme.surface_selected
+                } else {
+                    theme.surface
+                })
+                .text_size(px(11.5))
+                .text_color(if selected {
+                    theme.accent_text
+                } else {
+                    theme.text_secondary
+                })
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(dep);
+            chip.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.set_wait_prompt_counterparty(next_value.clone(), cx);
+                }),
             )
         })
+        .collect();
+
+    let reason_rows = WaitReason::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(idx, reason)| {
+            div()
+                .id(("wait-reason-item", idx))
+                .h(px(30.0))
+                .px_2()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.confirm_wait_reason(reason, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_primary)
+                        .child(reason.label()),
+                )
+        });
+
+    deferred(
+        anchored()
+            .position(prompt.position)
+            .snap_to_window_with_margin(px(8.0))
+            .child(
+                div()
+                    .w(px(232.0))
+                    .p_2()
+                    .rounded(px(10.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .px_1()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child(format!("等待「{next_label}」开始的原因")),
+                    )
+                    .when(!counterparty_chips.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("等待对象（可选，来自外部依赖）"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .children(counterparty_chips),
+                                ),
+                        )
+                    })
+                    .child(div().flex().flex_col().gap_0p5().children(reason_rows)),
+            ),
+    )
+    .with_priority(2)
 }
 
 fn render_blank_table_row(
     view: &WorkspaceView,
     blank_idx: usize,
-    widths: [f32; 9],
-    visible: [bool; 9],
+    widths: [f32; 8],
+    visible: [bool; 8],
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
@@ -1816,7 +2318,7 @@ fn render_blank_table_row(
 
 fn render_column_picker_popover(
     position: gpui::Point<gpui::Pixels>,
-    visible: [bool; 9],
+    visible: [bool; 8],
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
@@ -2192,11 +2694,22 @@ fn render_timeline_row(
     let color_idx = usize::try_from(task_id.as_i64().rem_euclid(6)).unwrap_or(0);
     let bar_color: Hsla = rgb(GANTT_BAR_COLORS[color_idx]).into();
     let track_color = bar_color.opacity(0.26);
+    let has_pipeline_segments = task
+        .stages
+        .iter()
+        .any(|stage| stage.started_date().is_some() || stage.ready_date().is_some());
+    let (bar_start_date, bar_end_date) = if has_pipeline_segments {
+        compute_pipeline_bar_bounds(task, today)
+    } else {
+        (task.start_date, task.end_date.max(task.start_date))
+    };
 
-    let start_offset = timeline_start.days_between(task.start_date).max(0);
-    let duration = task.duration_days().max(1);
-    let bar_left = f32_from_i64(start_offset) * day_width + 2.0;
-    let bar_width = (f32_from_i64(duration) * day_width - 4.0).max(20.0);
+    let start_offset = timeline_start.days_between(bar_start_date).max(0);
+    let duration = bar_start_date.days_between(bar_end_date) + 1;
+    // The capsule extends 5px beyond the date range on both sides so its inner
+    // blocks keep a symmetric gap from the border and the left accent rail.
+    let bar_left = f32_from_i64(start_offset) * day_width - 5.0;
+    let bar_width = (f32_from_i64(duration) * day_width + 10.0).max(20.0);
     let fill_width = bar_width * (f32::from(task.status.progress_percent()) / 100.0);
 
     let bar_label: SharedString = if task.assignees.is_empty() {
@@ -2223,6 +2736,12 @@ fn render_timeline_row(
         theme.danger
     } else {
         theme.success
+    };
+
+    let fills = if has_pipeline_segments {
+        build_pipeline_fills(task, bar_start_date, day_width, today, theme, cx)
+    } else {
+        Vec::new()
     };
 
     div()
@@ -2317,44 +2836,57 @@ fn render_timeline_row(
                         this.begin_task_cell_edit(task_id, EditableField::Title, None, window, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h_full()
-                        .w(px(fill_width))
-                        .bg(bar_color.opacity(0.45)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(px(4.0))
-                        .h_full()
-                        .bg(bar_color),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h_full()
-                        .pl_2p5()
-                        .pr_2()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_primary)
-                                .truncate()
-                                .child(bar_label),
-                        ),
-                ),
+                .when(!has_pipeline_segments, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .w(px(fill_width))
+                            .bg(bar_color.opacity(0.45)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(4.0))
+                            .h_full()
+                            .bg(bar_color),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h_full()
+                            .pl_2p5()
+                            .pr_2()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .truncate()
+                                    .child(bar_label),
+                            ),
+                    )
+                })
+                .when(has_pipeline_segments, |el| {
+                    el.children(fills).child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(4.0))
+                            .h_full()
+                            .bg(bar_color),
+                    )
+                }),
         )
         .when_some(launch_marker_left, |el, left| {
             el.child(
@@ -2368,6 +2900,164 @@ fn render_timeline_row(
                     .bg(launch_color),
             )
         })
+}
+
+fn compute_pipeline_bar_bounds(task: &GanttTask, today: SimpleDate) -> (SimpleDate, SimpleDate) {
+    let mut start = task.start_date;
+    let mut end = task.end_date.max(task.start_date);
+    for stage in &task.stages {
+        if stage.skipped {
+            continue;
+        }
+        if let Some(ready) = stage.ready_date() {
+            start = start.min(ready);
+            let wait_end = if let Some(started) = stage.started_date() {
+                started
+            } else if stage.state() == StageState::Waiting {
+                today
+            } else {
+                ready
+            };
+            end = end.max(wait_end);
+        }
+        if let Some(started) = stage.started_date() {
+            start = start.min(started);
+            let stage_end = stage.completed_date().unwrap_or(today).max(started);
+            end = end.max(stage_end);
+        }
+    }
+    (start, end.max(start))
+}
+
+fn build_pipeline_fills(
+    task: &GanttTask,
+    bar_start: SimpleDate,
+    day_width: f32,
+    today: SimpleDate,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Vec<Stateful<Div>> {
+    let white: Hsla = rgb(0x00FF_FFFF).into();
+    let task_id = task.id;
+    let mut views: Vec<Stateful<Div>> = Vec::new();
+    for stage in &task.stages {
+        if stage.skipped {
+            continue;
+        }
+
+        if let Some(ready) = stage.ready_date() {
+            let is_waiting_now =
+                stage.started_date().is_none() && stage.state() == StageState::Waiting;
+            let end_exclusive = match stage.started_date() {
+                Some(started) => started,
+                None if is_waiting_now => today.add_days(1),
+                None => ready,
+            };
+            let days = ready.days_between(end_exclusive);
+            if days > 0 {
+                let left = f32_from_i64(bar_start.days_between(ready)) * day_width + 5.0;
+                let width = (f32_from_i64(days) * day_width - 2.0).max(4.0);
+                let wait_label: Option<String> = if width >= 48.0 {
+                    Some(format!("等待{days}天"))
+                } else if width >= 22.0 {
+                    Some("等待".to_string())
+                } else {
+                    None
+                };
+                let stage_id = stage.id;
+                let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
+                views.push(
+                    div()
+                        .id(("wait-fill", fill_id))
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(left))
+                        .w(px(width))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .bg(theme.surface.opacity(0.62))
+                        .border_1()
+                        .border_color(theme.text_muted.opacity(0.22))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            this.set_hovered_wait_stage(task_id, stage_id, *hovered, cx);
+                        }))
+                        .when_some(wait_label, |el, text| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_1()
+                                    .truncate()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(text),
+                            )
+                        }),
+                );
+            }
+        }
+
+        if let Some(started) = stage.started_date() {
+            let end_exclusive = match stage.completed_date() {
+                Some(completed) => completed.max(started.add_days(1)),
+                None => today.add_days(1).max(started.add_days(1)),
+            };
+            let days = started.days_between(end_exclusive).max(1);
+            let left = f32_from_i64(bar_start.days_between(started)) * day_width + 5.0;
+            let width = (f32_from_i64(days) * day_width - 2.0).max(4.0);
+            let stage_color: Hsla = rgb(stage.stage_key.color_hex()).into();
+            let is_active = stage.state() == StageState::InProgress;
+            let fill_id = u64::try_from(stage.id.as_i64()).unwrap_or(0);
+            let stage_id = stage.id;
+            let mut block = div()
+                .id(("stage-fill", fill_id))
+                .absolute()
+                .top(px(2.0))
+                .left(px(left))
+                .w(px(width))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .bg(stage_color)
+                .when(is_active, |el| {
+                    el.border_1().border_color(white.opacity(0.9))
+                })
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.open_stage_editor(task_id, stage_id, window, cx);
+                    }),
+                );
+            if width >= 38.0 {
+                let label: SharedString = if is_active {
+                    format!("{}中", stage.stage_key.label()).into()
+                } else {
+                    stage.stage_key.label().to_string().into()
+                };
+                block = block.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(6.0))
+                        .pr_1()
+                        .truncate()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(white)
+                        .child(label),
+                );
+            }
+            views.push(block);
+        }
+    }
+    views
 }
 
 fn render_timeline_horizontal_scrollbar(
@@ -2453,6 +3143,524 @@ fn render_timeline_horizontal_scrollbar(
                 )
                 .child("今天"),
         )
+}
+
+fn render_stage_editor_date_field(
+    editor: &StageEditState,
+    field: StageEditorDateField,
+    label: &'static str,
+    placeholder: &'static str,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let selected = match field {
+        StageEditorDateField::Start => editor.start_date,
+        StageEditorDateField::End => editor.end_date,
+    };
+    let is_open = editor.active_date_field == Some(field);
+    let display: SharedString =
+        selected.map_or_else(|| placeholder.into(), |date| date.format_iso().into());
+    let display_color = if selected.is_some() {
+        theme.text_primary
+    } else {
+        theme.text_muted
+    };
+    let field_idx: usize = match field {
+        StageEditorDateField::Start => 0,
+        StageEditorDateField::End => 1,
+    };
+
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .child(label),
+        )
+        .child(
+            div()
+                .id(("stage-editor-date-btn", field_idx))
+                .h(px(32.0))
+                .px_3()
+                .rounded(px(7.0))
+                .bg(if is_open {
+                    theme.surface_selected
+                } else {
+                    theme.surface
+                })
+                .border_1()
+                .border_color(if is_open { theme.accent } else { theme.border })
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_stage_editor_picker(field, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(display_color)
+                        .child(display),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("▾"),
+                ),
+        );
+    if is_open {
+        container = container.child(render_stage_editor_calendar(editor, field, theme, cx));
+    }
+    container
+}
+
+fn render_stage_editor_calendar(
+    editor: &StageEditState,
+    field: StageEditorDateField,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let view_month = editor.picker_month.first_of_month();
+    let leading_days = i64::from(view_month.weekday_monday_zero());
+    let grid_start = view_month.add_days(-leading_days);
+    let today = SimpleDate::today();
+    let selected = match field {
+        StageEditorDateField::Start => editor.start_date,
+        StageEditorDateField::End => editor.end_date,
+    };
+    let min_date = match field {
+        StageEditorDateField::End => editor.start_date,
+        StageEditorDateField::Start => None,
+    };
+    let allow_clear = matches!(field, StageEditorDateField::End);
+    let field_idx: usize = match field {
+        StageEditorDateField::Start => 0,
+        StageEditorDateField::End => 1,
+    };
+    let today_disabled = min_date.is_some_and(|min| today < min);
+    let weeks: Vec<Vec<SimpleDate>> = (0..6)
+        .map(|week| {
+            (0..7)
+                .map(|day| grid_start.add_days(week * 7 + day))
+                .collect()
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .p_2()
+        .rounded(px(8.0))
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id(("stage-cal-prev", field_idx))
+                        .size(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .text_size(px(14.0))
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(move |s| s.bg(theme.surface_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.shift_stage_editor_picker_month(-1, cx);
+                            }),
+                        )
+                        .child("‹"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(format!(
+                            "{:04}-{:02}",
+                            view_month.year(),
+                            view_month.month()
+                        )),
+                )
+                .child(
+                    div()
+                        .id(("stage-cal-next", field_idx))
+                        .size(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .text_size(px(14.0))
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(move |s| s.bg(theme.surface_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.shift_stage_editor_picker_month(1, cx);
+                            }),
+                        )
+                        .child("›"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .children(WEEKDAY_LABELS.iter().map(|label| {
+                    div()
+                        .flex_1()
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child(*label)
+                })),
+        )
+        .children(weeks.into_iter().enumerate().map(|(w_idx, week)| {
+            div()
+                .flex()
+                .items_center()
+                .children(week.into_iter().enumerate().map(|(d_idx, day)| {
+                    let in_month = day.month() == view_month.month();
+                    let is_selected = selected == Some(day);
+                    let is_today = day == today;
+                    let is_disabled = min_date.is_some_and(|min| day < min);
+                    let cell_key = field_idx
+                        .saturating_mul(100)
+                        .saturating_add(w_idx * 7 + d_idx);
+                    div()
+                        .id(("stage-cal-day", cell_key))
+                        .flex_1()
+                        .h(px(28.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(if is_selected || is_today {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .bg(if is_selected {
+                            theme.accent_fill
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .when(is_today && !is_selected, |el| {
+                            el.border_1().border_color(theme.accent)
+                        })
+                        .text_color(if is_selected {
+                            rgb(0x00FF_FFFF).into()
+                        } else if is_disabled {
+                            theme.border
+                        } else if in_month {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        })
+                        .when(!is_disabled, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| {
+                                    if is_selected {
+                                        s.bg(theme.accent_fill_hover)
+                                    } else {
+                                        s.bg(theme.surface_hover)
+                                    }
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.pick_stage_editor_date(field, Some(day), cx);
+                                    }),
+                                )
+                        })
+                        .child(format!("{}", day.day()))
+                }))
+        }))
+        .child(
+            div()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id(("stage-cal-today", field_idx))
+                        .h(px(24.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.0))
+                        .text_size(px(12.0))
+                        .text_color(if today_disabled {
+                            theme.border
+                        } else {
+                            theme.accent_text
+                        })
+                        .when(!today_disabled, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.pick_stage_editor_date(field, Some(today), cx);
+                                    }),
+                                )
+                        })
+                        .child("今天"),
+                )
+                .when(allow_clear, |el| {
+                    el.child(
+                        div()
+                            .id(("stage-cal-clear", field_idx))
+                            .h(px(24.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover).text_color(theme.danger))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.pick_stage_editor_date(field, None, cx);
+                                }),
+                            )
+                            .child("清除"),
+                    )
+                }),
+        )
+}
+
+fn render_stage_editor(
+    editor: &StageEditState,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let field =
+        |label: &'static str, input: gpui::Entity<crate::text_input::TextInput>, theme: Theme| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child(label),
+                )
+                .child(input)
+        };
+
+    deferred(
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.32))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.close_stage_editor(cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(360.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("编辑阶段"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("可调整实际起止日期与备注"),
+                            ),
+                    )
+                    .child(render_stage_editor_date_field(
+                        editor,
+                        StageEditorDateField::Start,
+                        "开始日期",
+                        "选择开始日期",
+                        theme,
+                        cx,
+                    ))
+                    .child(render_stage_editor_date_field(
+                        editor,
+                        StageEditorDateField::End,
+                        "结束日期",
+                        "未结束（进行中）",
+                        theme,
+                        cx,
+                    ))
+                    .child(field("备注", editor.note_input.clone(), theme))
+                    .when_some(editor.error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .bg(theme.danger.opacity(0.12))
+                                .text_size(px(12.0))
+                                .text_color(theme.danger)
+                                .child(error),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("stage-editor-delete-btn")
+                                    .h(px(28.0))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(7.0))
+                                    .border_1()
+                                    .border_color(theme.danger.opacity(0.45))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.danger.opacity(0.1)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_stage_from_editor(cx);
+                                        }),
+                                    )
+                                    .child("删除阶段"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("stage-editor-cancel-btn")
+                                            .h(px(28.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(7.0))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(theme.surface_hover))
+                                            .active(move |s| s.bg(theme.surface_active))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_stage_editor(cx);
+                                                }),
+                                            )
+                                            .child("取消"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("stage-editor-save-btn")
+                                            .h(px(28.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(7.0))
+                                            .bg(theme.accent_fill)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x00FF_FFFF))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(theme.accent_fill_hover))
+                                            .active(move |s| s.bg(theme.accent_fill_active))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.submit_stage_editor(cx);
+                                                }),
+                                            )
+                                            .child("保存"),
+                                    ),
+                            ),
+                    ),
+            ),
+    )
+    .with_priority(4)
 }
 
 fn render_duplicate_task_dialog(
@@ -2575,12 +3783,14 @@ fn render_duplicate_task_dialog(
 fn render_timeline_hover_card(
     task: &GanttTask,
     cursor: gpui::Point<gpui::Pixels>,
+    hovered_wait_stage: Option<flux_core::StageId>,
     theme: Theme,
 ) -> impl IntoElement {
     let color_idx = usize::try_from(task.id.as_i64().rem_euclid(6)).unwrap_or(0);
     let accent: Hsla = rgb(GANTT_BAR_COLORS[color_idx]).into();
     let priority_color: Hsla = rgb(task.priority.color_hex()).into();
-    let status_color: Hsla = rgb(task.status.color_hex()).into();
+    let status_color: Hsla = rgb(task.stage_display_color_hex()).into();
+    let status_label: SharedString = task.stage_display_label().into();
     let assignees: SharedString = if task.assignees.is_empty() {
         "未分配".into()
     } else {
@@ -2606,7 +3816,7 @@ fn render_timeline_hover_card(
             .snap_to_window_with_margin(px(12.0))
             .child(
                 div()
-                    .w(px(264.0))
+                    .w(px(300.0))
                     .p_3()
                     .rounded(px(10.0))
                     .bg(theme.surface)
@@ -2664,9 +3874,16 @@ fn render_timeline_hover_card(
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(status_color)
-                                    .child(task.status.label()),
+                                    .child(status_label),
                             ),
                     )
+                    .when(!task.stages.is_empty(), |el| {
+                        el.child(render_stage_summary_section(
+                            task,
+                            hovered_wait_stage,
+                            theme,
+                        ))
+                    })
                     .child(
                         div()
                             .pt_1p5()
@@ -2684,13 +3901,6 @@ fn render_timeline_hover_card(
                             .child(hover_meta_row(
                                 "外部依赖",
                                 dependencies,
-                                theme.text_primary,
-                                theme,
-                            ))
-                            .child(hover_meta_row(
-                                "提测日期",
-                                task.test_submit_date
-                                    .map_or_else(|| "未设置".into(), |d| d.format_iso().into()),
                                 theme.text_primary,
                                 theme,
                             ))
@@ -2719,6 +3929,333 @@ fn render_timeline_hover_card(
             ),
     )
     .with_priority(3)
+}
+
+fn render_stage_summary_section(
+    task: &GanttTask,
+    hovered_wait_stage: Option<flux_core::StageId>,
+    theme: Theme,
+) -> Div {
+    let today = SimpleDate::today();
+    let current_id = task.current_stage().map(|stage| stage.id);
+    let total_days = task_recorded_total_days(task, today);
+    let total_wait_days: i64 = task
+        .stages
+        .iter()
+        .map(|stage| stage_counted_wait_days(stage, today))
+        .sum();
+    let dash = "—".to_string();
+    let mut rows: Vec<Div> = vec![
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(16.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("阶段"),
+            )
+            .child(stage_table_cell(
+                "开始".into(),
+                38.0,
+                theme.text_muted,
+                false,
+            ))
+            .child(stage_table_cell(
+                "结束".into(),
+                48.0,
+                theme.text_muted,
+                false,
+            ))
+            .child(stage_table_cell(
+                "天数".into(),
+                36.0,
+                theme.text_muted,
+                false,
+            ))
+            .child(stage_table_cell(
+                "占比".into(),
+                38.0,
+                theme.text_muted,
+                true,
+            )),
+    ];
+    for stage in &task.stages {
+        let state = stage.state();
+        if matches!(state, StageState::Skipped) {
+            continue;
+        }
+        if matches!(state, StageState::NotStarted) && current_id != Some(stage.id) {
+            continue;
+        }
+        let color: Hsla = if state == StageState::Skipped {
+            theme.text_muted
+        } else {
+            rgb(stage.stage_key.color_hex()).into()
+        };
+        let active_days = stage_counted_active_days(stage, today);
+        let wait_days = stage_counted_wait_days(stage, today);
+        let active_pct = format_share_percent(active_days, total_days);
+        let wait_pct = format_share_percent(wait_days, total_days);
+        let started_text = stage
+            .started_date()
+            .map_or_else(|| dash.clone(), SimpleDate::format_short);
+        let completed_text = stage
+            .completed_date()
+            .map_or_else(|| dash.clone(), SimpleDate::format_short);
+        let (start_text, end_text, days_text, pct_text, end_color, label_color) = match state {
+            StageState::NotStarted => (
+                dash.clone(),
+                dash.clone(),
+                dash.clone(),
+                dash.clone(),
+                theme.text_muted,
+                theme.text_primary,
+            ),
+            StageState::Waiting => {
+                let days_text = if wait_days > 0 {
+                    format!("{wait_days}天")
+                } else {
+                    dash.clone()
+                };
+                (
+                    dash.clone(),
+                    "等待中".to_string(),
+                    days_text,
+                    wait_pct.unwrap_or_else(|| dash.clone()),
+                    theme.danger,
+                    theme.text_primary,
+                )
+            }
+            StageState::InProgress => (
+                started_text,
+                "进行中".to_string(),
+                format!("{active_days}天"),
+                active_pct.unwrap_or_else(|| dash.clone()),
+                theme.text_secondary,
+                theme.text_primary,
+            ),
+            StageState::Done => (
+                started_text,
+                completed_text,
+                format!("{active_days}天"),
+                active_pct.unwrap_or_else(|| dash.clone()),
+                theme.text_muted,
+                theme.text_primary,
+            ),
+            StageState::Skipped => (
+                dash.clone(),
+                "已跳过".to_string(),
+                dash.clone(),
+                dash.clone(),
+                theme.text_muted,
+                theme.text_muted,
+            ),
+        };
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(19.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(7.0)).rounded_full().flex_shrink_0().bg(color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(label_color)
+                                .child(stage.stage_key.label()),
+                        ),
+                )
+                .child(stage_table_cell(start_text, 38.0, theme.text_muted, false))
+                .child(stage_table_cell(end_text, 48.0, end_color, false))
+                .child(stage_table_cell(days_text, 36.0, theme.text_muted, false))
+                .child(stage_table_cell(pct_text, 38.0, theme.text_secondary, true)),
+        );
+    }
+    if total_wait_days > 0 {
+        let wait_pct =
+            format_share_percent(total_wait_days, total_days).unwrap_or_else(|| "0%".into());
+        rows.push(
+            div()
+                .mt_1()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(19.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(theme.text_muted.opacity(0.55)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child("等待合计"),
+                        ),
+                )
+                .child(stage_table_cell(
+                    dash.clone(),
+                    38.0,
+                    theme.text_muted,
+                    false,
+                ))
+                .child(stage_table_cell(
+                    dash.clone(),
+                    48.0,
+                    theme.text_muted,
+                    false,
+                ))
+                .child(stage_table_cell(
+                    format!("{total_wait_days}天"),
+                    36.0,
+                    theme.text_secondary,
+                    false,
+                ))
+                .child(stage_table_cell(wait_pct, 38.0, theme.text_secondary, true)),
+        );
+    }
+    if let Some(hovered_id) = hovered_wait_stage
+        && let Some(stage) = task
+            .stages
+            .iter()
+            .find(|stage| stage.id == hovered_id && stage.state() != StageState::Skipped)
+    {
+        let wait_days = stage_counted_wait_days(stage, today);
+        let mut parts: Vec<String> = Vec::new();
+        if wait_days > 0 {
+            parts.push(format!("本次等待 {wait_days}天"));
+        }
+        parts.push(match stage.wait_reason {
+            Some(reason) => reason.label().to_string(),
+            None => "未记录原因".to_string(),
+        });
+        if let Some(counterparty) = &stage.wait_counterparty {
+            parts.push(format!("对象: {counterparty}"));
+        }
+        rows.push(
+            div()
+                .pl(px(13.0))
+                .text_size(px(10.5))
+                .text_color(theme.text_secondary)
+                .child(parts.join(" · ")),
+        );
+    }
+    div()
+        .pt_1p5()
+        .border_t_1()
+        .border_color(theme.grid_line)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("交付阶段"),
+                )
+                .when(total_days > 0, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(format!("合计 {total_days}天")),
+                    )
+                }),
+        )
+        .children(rows)
+}
+
+fn stage_table_cell(value: String, width: f32, color: Hsla, align_right: bool) -> Div {
+    let cell = div()
+        .w(px(width))
+        .flex_shrink_0()
+        .flex()
+        .whitespace_nowrap()
+        .text_size(px(11.0))
+        .text_color(color);
+    let cell = if align_right {
+        cell.justify_end()
+    } else {
+        cell
+    };
+    cell.child(value)
+}
+
+fn task_recorded_total_days(task: &GanttTask, today: SimpleDate) -> i64 {
+    task.stages
+        .iter()
+        .map(|stage| {
+            stage_counted_active_days(stage, today) + stage_counted_wait_days(stage, today)
+        })
+        .sum()
+}
+
+fn stage_counted_active_days(stage: &flux_core::TaskStage, today: SimpleDate) -> i64 {
+    if matches!(stage.state(), StageState::Done | StageState::InProgress) {
+        stage.active_span_days(today)
+    } else {
+        0
+    }
+}
+
+fn stage_counted_wait_days(stage: &flux_core::TaskStage, today: SimpleDate) -> i64 {
+    if matches!(
+        stage.state(),
+        StageState::Done | StageState::InProgress | StageState::Waiting
+    ) {
+        stage.wait_days(today).max(0)
+    } else {
+        0
+    }
+}
+
+fn format_share_percent(days: i64, total: i64) -> Option<String> {
+    if days <= 0 || total <= 0 {
+        return None;
+    }
+    let rounded = days.saturating_mul(100).saturating_add(total / 2) / total;
+    Some(if rounded <= 0 {
+        "<1%".to_string()
+    } else {
+        format!("{rounded}%")
+    })
 }
 
 fn hover_meta_row(
