@@ -6504,6 +6504,7 @@ fn render_calendar_track(
     spans.sort_by_key(|span| (span.start, span.end));
 
     let total_w = f32_from_usize(total_days) * day_width;
+    let visible_left = (-timeline_scroll_left).max(0.0);
     let legend_item = |label: &'static str, color: Hsla, theme: Theme| {
         div()
             .flex()
@@ -6578,6 +6579,7 @@ fn render_calendar_track(
                                 timeline_start,
                                 total_days,
                                 day_width,
+                                visible_left,
                                 theme,
                             )
                         })),
@@ -6592,6 +6594,7 @@ fn render_calendar_span(
     timeline_start: SimpleDate,
     total_days: usize,
     day_width: f32,
+    visible_left: f32,
     theme: Theme,
 ) -> Option<Stateful<Div>> {
     let start_offset = timeline_start.days_between(span.start);
@@ -6658,9 +6661,11 @@ fn render_calendar_span(
     let line_top = node_top + node_size * 0.5 - 0.75;
     let start_node_left = line_left - node_size * 0.5;
     let end_node_left = width - day_width * 0.5 - node_size * 0.5;
+    let clipped_left = (visible_left - x).max(0.0);
+    let visible_width = (width - clipped_left).max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let max_chars = (((width - 26.0) / 11.0).max(1.0)) as usize;
-    let show_label = width >= 56.0;
+    let max_chars = (((visible_width - 26.0) / 11.0).max(1.0)) as usize;
+    let show_label = visible_width >= 56.0;
     let label = shorten_chars(&span.name, max_chars.max(2));
     let mut view_el = container.child(
         div()
@@ -6686,26 +6691,37 @@ fn render_calendar_span(
         );
     }
     if show_label {
-        view_el = view_el.child(
+        let label_chip = div()
+            .px_1()
+            .py(px(0.5))
+            .rounded(px(3.0))
+            .bg(theme.sidebar)
+            .whitespace_nowrap()
+            .text_size(theme.font_px(10.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(pair.text)
+            .child(label);
+        let label_layer = if clipped_left > 0.0 {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(clipped_left))
+                .w(px(visible_width))
+                .flex()
+                .items_center()
+                .pl(px(6.0))
+                .child(label_chip)
+        } else {
             div()
                 .absolute()
                 .inset_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .px_1()
-                        .py(px(0.5))
-                        .rounded(px(3.0))
-                        .bg(theme.sidebar)
-                        .whitespace_nowrap()
-                        .text_size(theme.font_px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pair.text)
-                        .child(label),
-                ),
-        );
+                .child(label_chip)
+        };
+        view_el = view_el.child(label_layer);
     }
     Some(view_el)
 }

@@ -2704,7 +2704,9 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                let snapped = self.calendar.next_workday_on_or_after(date, scope);
+                let snapped = self
+                    .calendar
+                    .snap_near_reference(date, existing.start_date, scope);
                 payload.start_date = snapped;
                 if payload.end_date < snapped {
                     payload.end_date = snapped;
@@ -2720,7 +2722,10 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                let snapped = self.calendar.prev_workday_on_or_before(date, scope);
+                let reference_end = existing.end_date.max(existing.start_date);
+                let snapped = self
+                    .calendar
+                    .snap_near_reference(date, reference_end, scope);
                 if snapped < payload.start_date {
                     self.status_message = Some("结束日期不能早于开始日期（已跳过非工作日）".into());
                     cx.notify();
@@ -5087,33 +5092,48 @@ impl WorkspaceView {
                 .max(1);
             let (start, end) = match drag.mode {
                 BarDragMode::Move => {
-                    let raw_start = drag.original_start.add_days(delta_days);
-                    let snapped_start = calendar.next_workday_on_or_after(raw_start, scope);
-                    let snapped_end =
-                        calendar.shift_workdays(snapped_start, duration_workdays - 1, scope);
-                    (snapped_start, snapped_end.max(snapped_start))
+                    if delta_days == 0 {
+                        (drag.original_start, drag.original_end)
+                    } else {
+                        let raw_start = drag.original_start.add_days(delta_days);
+                        let snapped_start =
+                            calendar.snap_near_reference(raw_start, drag.original_start, scope);
+                        let snapped_end =
+                            calendar.shift_workdays(snapped_start, duration_workdays - 1, scope);
+                        (snapped_start, snapped_end.max(snapped_start))
+                    }
                 }
                 BarDragMode::ResizeStart => {
-                    let raw = drag
-                        .original_start
-                        .add_days(delta_days)
-                        .min(drag.original_end);
-                    let mut snapped = calendar.next_workday_on_or_after(raw, scope);
-                    if snapped > drag.original_end {
-                        snapped = drag.original_end;
+                    if delta_days == 0 {
+                        (drag.original_start, drag.original_end)
+                    } else {
+                        let raw = drag
+                            .original_start
+                            .add_days(delta_days)
+                            .min(drag.original_end);
+                        let mut snapped =
+                            calendar.snap_near_reference(raw, drag.original_start, scope);
+                        if snapped > drag.original_end {
+                            snapped = drag.original_end;
+                        }
+                        (snapped, drag.original_end)
                     }
-                    (snapped, drag.original_end)
                 }
                 BarDragMode::ResizeEnd => {
-                    let raw = drag
-                        .original_end
-                        .add_days(delta_days)
-                        .max(drag.original_start);
-                    let mut snapped = calendar.prev_workday_on_or_before(raw, scope);
-                    if snapped < drag.original_start {
-                        snapped = drag.original_start;
+                    if delta_days == 0 {
+                        (drag.original_start, drag.original_end)
+                    } else {
+                        let raw = drag
+                            .original_end
+                            .add_days(delta_days)
+                            .max(drag.original_start);
+                        let mut snapped =
+                            calendar.snap_near_reference(raw, drag.original_end, scope);
+                        if snapped < drag.original_start {
+                            snapped = drag.original_start;
+                        }
+                        (drag.original_start, snapped)
                     }
-                    (drag.original_start, snapped)
                 }
             };
             if start != drag.current_start || end != drag.current_end {
@@ -5134,7 +5154,12 @@ impl WorkspaceView {
                 .add_days(delta_days)
                 .clamp(timeline_start, max_date);
             let scope = self.scope_for_task_id(drag.task_id);
-            let mut next_date = self.calendar.next_workday_on_or_after(raw_date, scope);
+            let mut next_date = if raw_date == drag.original_date {
+                drag.original_date
+            } else {
+                self.calendar
+                    .snap_near_reference(raw_date, drag.original_date, scope)
+            };
             if next_date > max_date {
                 next_date = self
                     .calendar
@@ -5371,6 +5396,9 @@ impl WorkspaceView {
         }
         self.settings_tab = tab;
         self.settings_error = None;
+        if tab == SettingsTab::Calendar {
+            self.reload_calendar(cx);
+        }
         cx.notify();
     }
 

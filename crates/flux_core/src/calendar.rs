@@ -461,6 +461,25 @@ impl WorkCalendar {
         cursor
     }
 
+    /// Snaps `date` to a working day in the direction of `reference`.
+    ///
+    /// Dates earlier than `reference` snap backwards to the previous working
+    /// day; dates later than `reference` snap forwards to the next working
+    /// day. This keeps drag/resize gestures responsive when crossing a long
+    /// holiday or weekend instead of sticking at the original date.
+    pub fn snap_near_reference(
+        &self,
+        date: SimpleDate,
+        reference: SimpleDate,
+        scope: WorkScope,
+    ) -> SimpleDate {
+        match date.cmp(&reference) {
+            std::cmp::Ordering::Less => self.prev_workday_on_or_before(date, scope),
+            std::cmp::Ordering::Greater => self.next_workday_on_or_after(date, scope),
+            std::cmp::Ordering::Equal => reference,
+        }
+    }
+
     /// Moves `date` by `delta` working days.
     ///
     /// Positive values advance to the `delta`-th working day strictly after
@@ -832,6 +851,16 @@ mod tests {
         assert_eq!(
             calendar.shift_workdays(day("2026-12-23"), -2, scope()),
             day("2026-12-17")
+        );
+        // Dragging earlier across the holiday weekend snaps backwards to the
+        // previous working day instead of sticking on the original date.
+        assert_eq!(
+            calendar.snap_near_reference(day("2026-12-20"), day("2026-12-23"), scope()),
+            day("2026-12-18")
+        );
+        assert_eq!(
+            calendar.snap_near_reference(day("2026-12-20"), day("2026-12-18"), scope()),
+            day("2026-12-23")
         );
         assert_eq!(
             calendar.workdays_inclusive(day("2026-12-18"), day("2026-12-23"), scope()),

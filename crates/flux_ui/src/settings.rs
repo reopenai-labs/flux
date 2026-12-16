@@ -1362,7 +1362,7 @@ fn render_shortcuts_pane(
     for category in categories {
         let specs: Vec<_> = SHORTCUT_SPECS
             .iter()
-            .filter(|spec| spec.category == category)
+            .filter(|spec| spec.category == category && spec.editable)
             .collect();
         if specs.is_empty() {
             continue;
@@ -1454,24 +1454,12 @@ fn render_shortcuts_pane(
                     .justify_between()
                     .gap_2()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(theme.font_px(13.0))
-                                    .text_color(theme.text_primary)
-                                    .child(spec.label),
-                            )
-                            .when(!spec.editable, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.text_muted)
-                                        .child("系统默认"),
-                                )
-                            }),
+                        div().flex().items_center().gap_2().child(
+                            div()
+                                .text_size(theme.font_px(13.0))
+                                .text_color(theme.text_primary)
+                                .child(spec.label),
+                        ),
                     )
                     .child(
                         div()
