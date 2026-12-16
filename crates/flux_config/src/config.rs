@@ -60,6 +60,9 @@ impl FontSizePreset {
     }
 }
 
+/// Default sidebar glass transparency percentage (0 = solid, 100 = full native glass).
+pub const DEFAULT_SIDEBAR_TRANSPARENCY: u8 = 45;
+
 /// User-editable application configuration persisted in `~/.config/flux/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -68,6 +71,8 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     /// Interface font size preset.
     pub font_size: FontSizePreset,
+    /// Sidebar glass transparency percentage (`0..=100`, where `0` is fully opaque).
+    pub sidebar_transparency: u8,
     /// Enable periodic automatic SQLite backups.
     pub auto_backup: bool,
     /// Custom global keybinding overrides (`action_id -> gpui keystroke string`).
@@ -79,6 +84,7 @@ impl Default for AppConfig {
         Self {
             theme: ThemeMode::System,
             font_size: FontSizePreset::Medium,
+            sidebar_transparency: DEFAULT_SIDEBAR_TRANSPARENCY,
             auto_backup: true,
             keybindings: BTreeMap::new(),
         }
@@ -128,6 +134,7 @@ mod tests {
         let updated = AppConfig {
             theme: ThemeMode::Dark,
             font_size: FontSizePreset::Large,
+            sidebar_transparency: 65,
             auto_backup: false,
             keybindings,
         };

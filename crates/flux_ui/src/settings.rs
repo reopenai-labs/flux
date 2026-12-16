@@ -1,6 +1,7 @@
-use flux_config::{FontSizePreset, ThemeMode};
+use flux_config::{DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
 use gpui::{
-    Context, Div, FontWeight, IntoElement, MouseButton, WindowControlArea, div, prelude::*, px,
+    Context, Div, FontWeight, IntoElement, MouseButton, WindowControlArea, canvas, div, prelude::*,
+    px, relative,
 };
 
 use crate::Theme;
@@ -39,14 +40,14 @@ pub(crate) fn render_settings_page(
                 FontWeight::MEDIUM
             })
             .when(active, |el| {
-                el.bg(theme.surface_selected)
+                el.bg(theme.sidebar_selected)
                     .border_1()
                     .border_color(theme.accent.opacity(0.28))
                     .text_color(theme.accent_text)
             })
             .when(!active, |el| {
                 el.text_color(theme.text_secondary)
-                    .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+                    .hover(move |s| s.bg(theme.sidebar_hover).text_color(theme.text_primary))
             })
             .cursor_pointer()
             .on_mouse_down(
@@ -123,8 +124,8 @@ pub(crate) fn render_settings_page(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_secondary)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .active(move |s| s.bg(theme.surface_active))
+                        .hover(move |s| s.bg(theme.sidebar_hover).text_color(theme.text_primary))
+                        .active(move |s| s.bg(theme.sidebar_active))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| {
@@ -138,9 +139,9 @@ pub(crate) fn render_settings_page(
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(4.0))
-                                .bg(theme.background)
+                                .bg(theme.sidebar_control)
                                 .border_1()
-                                .border_color(theme.grid_line)
+                                .border_color(theme.border)
                                 .text_size(px(10.5))
                                 .text_color(theme.text_muted)
                                 .child("Esc"),
@@ -205,6 +206,10 @@ fn render_appearance_pane(
 ) -> Div {
     let current_mode = view.config.theme;
     let current_font = view.config.font_size;
+    let current_transparency = view.config.sidebar_transparency.min(100);
+    let transparency_ratio = f32::from(current_transparency) / 100.0;
+    let default_ratio = f32::from(DEFAULT_SIDEBAR_TRANSPARENCY) / 100.0;
+    let slider_bounds_cell = view.transparency_slider_bounds.clone();
 
     let theme_option = |mode: ThemeMode, id: &'static str, label: &'static str| {
         let selected = current_mode == mode;
@@ -278,6 +283,60 @@ fn render_appearance_pane(
                 }),
             )
             .child(preset.label())
+    };
+
+    let solid_layers_icon = |color: gpui::Hsla| {
+        div()
+            .relative()
+            .size(px(18.0))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(1.0))
+                    .w(px(11.0))
+                    .h(px(9.0))
+                    .rounded(px(3.0))
+                    .bg(color.opacity(0.65)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(2.0))
+                    .right(px(1.0))
+                    .w(px(11.0))
+                    .h(px(9.0))
+                    .rounded(px(4.5))
+                    .bg(color),
+            )
+    };
+
+    let glass_layers_icon = |color: gpui::Hsla| {
+        div()
+            .relative()
+            .size(px(18.0))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(1.0))
+                    .w(px(11.0))
+                    .h(px(9.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(color.opacity(0.85)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(2.0))
+                    .right(px(1.0))
+                    .w(px(11.0))
+                    .h(px(9.0))
+                    .rounded(px(4.5))
+                    .border_1()
+                    .border_color(color),
+            )
     };
 
     div()
@@ -359,6 +418,253 @@ fn render_appearance_pane(
                             "settings-theme-dark",
                             "暗黑模式",
                         )),
+                ),
+        )
+        .child(
+            div()
+                .p_4()
+                .rounded(px(10.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(theme.font_px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child("透明度"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.font_px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("调整系统透明度。"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .when(current_transparency != DEFAULT_SIDEBAR_TRANSPARENCY, |el| {
+                                    el.child(
+                                        div()
+                                            .id("settings-transparency-reset")
+                                            .h(px(24.0))
+                                            .px_2()
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(theme.font_px(11.5))
+                                            .text_color(theme.text_muted)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(theme.surface_hover)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _event, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_sidebar_transparency(
+                                                        DEFAULT_SIDEBAR_TRANSPARENCY,
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("默认"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .h(px(24.0))
+                                        .min_w(px(44.0))
+                                        .px_2()
+                                        .rounded(px(6.0))
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.grid_line)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(theme.font_px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .child(format!("{current_transparency}%")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2p5()
+                        .rounded(px(9.0))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.grid_line)
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .id("settings-transparency-min")
+                                .size(px(28.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _event, window, cx| {
+                                        cx.stop_propagation();
+                                        this.set_sidebar_transparency(0, true, window, cx);
+                                    }),
+                                )
+                                .child(solid_layers_icon(theme.text_secondary)),
+                        )
+                        .child(
+                            div()
+                                .id("settings-transparency-slider")
+                                .flex_1()
+                                .h(px(30.0))
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        |this, event: &gpui::MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            let pointer_x: f32 = event.position.x.into();
+                                            this.start_transparency_slider_drag(
+                                                pointer_x, window, cx,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(if theme.is_dark {
+                                            gpui::white().opacity(0.14)
+                                        } else {
+                                            gpui::black().opacity(0.12)
+                                        })
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(transparency_ratio))
+                                                .rounded_full()
+                                                .bg(theme.accent),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(12.0))
+                                        .right(px(12.0))
+                                        .child(
+                                            canvas(
+                                                move |bounds, _window, _cx| {
+                                                    slider_bounds_cell.set(Some((
+                                                        f32::from(bounds.origin.x),
+                                                        f32::from(bounds.size.width),
+                                                    )));
+                                                },
+                                                |_, (), _, _| {},
+                                            )
+                                            .size_full(),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .bottom(px(0.0))
+                                                .left(px(0.0))
+                                                .ml(px(-1.5))
+                                                .size(px(3.0))
+                                                .rounded_full()
+                                                .bg(theme.text_muted.opacity(0.45)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .bottom(px(0.0))
+                                                .left(relative(default_ratio))
+                                                .ml(px(-1.5))
+                                                .size(px(3.0))
+                                                .rounded_full()
+                                                .bg(theme.text_muted.opacity(0.45)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .bottom(px(0.0))
+                                                .right(px(0.0))
+                                                .mr(px(-1.5))
+                                                .size(px(3.0))
+                                                .rounded_full()
+                                                .bg(theme.text_muted.opacity(0.45)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(6.0))
+                                                .left(relative(transparency_ratio))
+                                                .ml(px(-12.0))
+                                                .w(px(24.0))
+                                                .h(px(18.0))
+                                                .rounded_full()
+                                                .bg(gpui::white())
+                                                .border_1()
+                                                .border_color(gpui::black().opacity(0.14))
+                                                .shadow_sm(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-transparency-max")
+                                .size(px(28.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _event, window, cx| {
+                                        cx.stop_propagation();
+                                        this.set_sidebar_transparency(100, true, window, cx);
+                                    }),
+                                )
+                                .child(glass_layers_icon(theme.text_secondary)),
+                        ),
                 ),
         )
         .child(

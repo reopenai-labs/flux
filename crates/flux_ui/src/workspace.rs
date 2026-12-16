@@ -21,11 +21,11 @@ use tracing::error;
 
 use crate::Theme;
 use crate::actions::{
-    FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction, NewTaskAction, OpenSettings,
-    SHORTCUT_SPECS, TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly,
-    ToggleColAssignee, ToggleColDependencies, ToggleColEndDate, ToggleColExpectedLaunch,
-    ToggleColPriority, ToggleColStage, ToggleColStartDate, ToggleSidebar, ZoomWindow,
-    effective_key_for, keystroke_to_spec, register_app_menus, register_keybindings,
+    AutoFitColumns, FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction, NewTaskAction,
+    OpenSettings, SHORTCUT_SPECS, TimelineDayAction, TimelineMonthAction, TimelineWeekAction,
+    ToggleCalendarOnly, ToggleColAssignee, ToggleColDependencies, ToggleColEndDate,
+    ToggleColExpectedLaunch, ToggleColPriority, ToggleColStage, ToggleColStartDate, ToggleSidebar,
+    ZoomWindow, effective_key_for, keystroke_to_spec, register_app_menus, register_keybindings,
 };
 use crate::gantt::{render_confirm_dialog, render_gantt};
 use crate::settings::{SettingsTab, render_settings_page};
@@ -33,14 +33,14 @@ use crate::sidebar::render_sidebar;
 use crate::text_input::{TextInput, TextInputEvent};
 
 /// Default widths (in logical px) for the 8 Gantt table columns:
-/// `[任务名称, 优先级, 负责人, 当前阶段, 预计上线, 开始日期, 结束日期, 外部依赖]`.
+/// `[任务名称, 优先级, 负责人, 当前阶段, 预计上线, 开始日期, 结束日期, 备注]`.
 pub(crate) const DEFAULT_COL_WIDTHS: [f32; 8] =
     [180.0, 72.0, 120.0, 104.0, 112.0, 108.0, 108.0, 120.0];
 
 /// Minimum allowed width (in logical px) for each column when dragging dividers.
 pub(crate) const MIN_COL_WIDTHS: [f32; 8] = [96.0, 56.0, 76.0, 84.0, 96.0, 96.0, 96.0, 76.0];
 
-/// Default visibility for the 8 Gantt table columns (`外部依赖` hidden by default).
+/// Default visibility for the 8 Gantt table columns (`备注` hidden by default).
 pub(crate) const DEFAULT_COL_VISIBLE: [bool; 8] = [true, true, true, true, true, true, true, false];
 
 /// Default display order for the 8 Gantt table columns.
@@ -429,6 +429,8 @@ pub struct WorkspaceView {
     pub(crate) sidebar_visible: bool,
     pub(crate) sidebar_width: f32,
     pub(crate) resizing_sidebar: Option<(f32, f32)>,
+    pub(crate) transparency_slider_bounds: Rc<Cell<Option<(f32, f32)>>>,
+    pub(crate) dragging_transparency_slider: bool,
     pub(crate) table_pane_width: f32,
     pub(crate) resizing_split: Option<(f32, f32)>,
     pub(crate) table_h_scroll: ScrollHandle,
@@ -559,6 +561,8 @@ impl WorkspaceView {
             sidebar_visible,
             sidebar_width,
             resizing_sidebar: None,
+            transparency_slider_bounds: Rc::new(Cell::new(None)),
+            dragging_transparency_slider: false,
             table_pane_width,
             resizing_split: None,
             table_h_scroll: ScrollHandle::new(),
@@ -1943,7 +1947,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Handles pressing Enter inside a multi-tag cell (`负责人` / `外部依赖`):
+    /// Handles pressing Enter inside a multi-tag cell (`负责人` / `备注`):
     /// persists the entered items and appends `, ` in place so the user can keep typing.
     pub(crate) fn submit_multi_tag_entry(&mut self, cx: &mut Context<'_, Self>) {
         let Some(edit) = &self.active_cell_edit else {
@@ -1985,7 +1989,7 @@ impl WorkspaceView {
         self.update_task_async(task_id, payload, cx);
     }
 
-    /// Removes a single tag from `负责人` or `外部依赖` and persists immediately.
+    /// Removes a single tag from `负责人` or `备注` and persists immediately.
     pub(crate) fn remove_task_tag(
         &mut self,
         task_id: TaskId,
@@ -2027,7 +2031,7 @@ impl WorkspaceView {
             "预计上线",
             "开始日期",
             "结束日期",
-            "外部依赖",
+            "备注",
         ];
         let mut fitted = [0.0_f32; 8];
         for (idx, header) in headers.iter().enumerate() {
@@ -2886,7 +2890,7 @@ impl WorkspaceView {
             stage_label: stage.stage_key.label().to_string(),
             ready_date,
             started_date: stage.started_date(),
-            wait_days: stage.wait_days(today).max(0),
+            wait_days: stage.wait_workdays(today).max(0),
             input,
             _subscription: subscription,
         });
@@ -4692,6 +4696,10 @@ impl WorkspaceView {
             self.hover_anchor = event.position;
         }
         let current_x: f32 = event.position.x.into();
+        if self.dragging_transparency_slider {
+            self.update_transparency_from_x(current_x, window, cx);
+            return;
+        }
         let viewport_width = f32::from(window.viewport_size().width);
         if let Some(mut drag) = self.stage_drag {
             let delta_days = ((current_x - drag.start_x) / self.day_width()).round() as i64;
@@ -4890,6 +4898,11 @@ impl WorkspaceView {
             }
             changed = true;
         }
+        if self.dragging_transparency_slider {
+            self.dragging_transparency_slider = false;
+            self.persist_config(cx);
+            changed = true;
+        }
         if self.resizing_sidebar.take().is_some() {
             changed = true;
             layout_changed = true;
@@ -4981,11 +4994,7 @@ impl WorkspaceView {
             return;
         }
         self.config.theme = mode;
-        let next_theme = Theme::resolve_with_font(
-            self.config.theme,
-            self.config.font_size,
-            window.appearance(),
-        );
+        let next_theme = Theme::from_config(&self.config, window.appearance());
         cx.set_global(next_theme);
         self.persist_config(cx);
         cx.refresh_windows();
@@ -5002,15 +5011,59 @@ impl WorkspaceView {
             return;
         }
         self.config.font_size = preset;
-        let next_theme = Theme::resolve_with_font(
-            self.config.theme,
-            self.config.font_size,
-            window.appearance(),
-        );
+        let next_theme = Theme::from_config(&self.config, window.appearance());
         cx.set_global(next_theme);
         self.persist_config(cx);
         cx.refresh_windows();
         cx.notify();
+    }
+
+    pub(crate) fn set_sidebar_transparency(
+        &mut self,
+        transparency: u8,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let clamped = transparency.min(100);
+        if self.config.sidebar_transparency != clamped {
+            self.config.sidebar_transparency = clamped;
+            let next_theme = Theme::from_config(&self.config, window.appearance());
+            cx.set_global(next_theme);
+            cx.refresh_windows();
+            cx.notify();
+        }
+        if persist {
+            self.persist_config(cx);
+        }
+    }
+
+    pub(crate) fn start_transparency_slider_drag(
+        &mut self,
+        pointer_x: f32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.dragging_transparency_slider = true;
+        self.update_transparency_from_x(pointer_x, window, cx);
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn update_transparency_from_x(
+        &mut self,
+        pointer_x: f32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some((left, width)) = self.transparency_slider_bounds.get() else {
+            return;
+        };
+        if width <= 1.0 {
+            return;
+        }
+        let ratio = ((pointer_x - left) / width).clamp(0.0, 1.0);
+        let next_value = (ratio * 100.0).round() as u8;
+        self.set_sidebar_transparency(next_value, false, window, cx);
     }
 
     pub(crate) fn begin_shortcut_recording(
@@ -5260,6 +5313,11 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &ToggleCalendarOnly, _window, cx| {
                 this.toggle_calendar_only(cx);
+            }))
+            .on_action(cx.listener(|this, _: &AutoFitColumns, _window, cx| {
+                if !this.settings_open {
+                    this.auto_fit_column_widths(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 let handle = this.search_input.read(cx).focus_handle(cx);

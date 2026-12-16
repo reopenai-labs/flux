@@ -1,4 +1,4 @@
-use flux_config::{FontSizePreset, ThemeMode};
+use flux_config::{AppConfig, DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
 use flux_core::{GanttTask, StageKey, TaskPriority, TaskStatus};
 use gpui::{Global, Hsla, Pixels, WindowAppearance, px, rgb};
 
@@ -28,13 +28,19 @@ pub struct Theme {
     pub font_delta: f32,
     pub background: Hsla,
     pub sidebar: Hsla,
-    /// Dense tint layered over the native macOS sidebar material.
+    /// Translucent tint layered over the native macOS sidebar material.
     ///
-    /// The system `Sidebar` material is quite transparent over bright or
-    /// inactive backdrops, so this tint keeps the sidebar reading as the calm
-    /// charcoal/frosted surface native apps show, while still letting a hint
-    /// of backdrop vibrancy through.
+    /// Its opacity is controlled continuously by `sidebar_transparency`
+    /// (`0` = solid opaque sidebar, `100` = pure native system Sidebar glass).
     pub sidebar_vibrant: Hsla,
+    /// Translucent surface for controls placed on top of the glass sidebar.
+    pub sidebar_control: Hsla,
+    /// Translucent hover highlight for sidebar items and controls.
+    pub sidebar_hover: Hsla,
+    /// Translucent active press highlight for sidebar items and controls.
+    pub sidebar_active: Hsla,
+    /// Translucent selected-item fill that blends naturally with sidebar glass.
+    pub sidebar_selected: Hsla,
     pub surface: Hsla,
     pub surface_elevated: Hsla,
     pub surface_hover: Hsla,
@@ -78,7 +84,12 @@ impl Theme {
             font_delta: 0.0,
             background: rgb(0x00F5_F5F7).into(),
             sidebar: rgb(0x00EC_EDF0).into(),
-            sidebar_vibrant: Hsla::from(rgb(0x00EC_EDF0)).opacity(0.80),
+            sidebar_vibrant: Hsla::from(rgb(0x00EC_EDF0))
+                .opacity(1.0 - f32::from(DEFAULT_SIDEBAR_TRANSPARENCY) / 100.0),
+            sidebar_control: gpui::white().opacity(0.62),
+            sidebar_hover: gpui::black().opacity(0.06),
+            sidebar_active: gpui::black().opacity(0.11),
+            sidebar_selected: Hsla::from(rgb(0x0000_7AFF)).opacity(0.14),
             surface: rgb(0x00FF_FFFF).into(),
             surface_elevated: rgb(0x00FF_FFFF).into(),
             surface_hover: rgb(0x00E4_E6EB).into(),
@@ -127,7 +138,12 @@ impl Theme {
             font_delta: 0.0,
             background: rgb(0x0014_1416).into(),
             sidebar: rgb(0x001A_1A1D).into(),
-            sidebar_vibrant: Hsla::from(rgb(0x001F_1F23)).opacity(0.78),
+            sidebar_vibrant: Hsla::from(rgb(0x001A_1A1E))
+                .opacity(1.0 - f32::from(DEFAULT_SIDEBAR_TRANSPARENCY) / 100.0),
+            sidebar_control: gpui::white().opacity(0.08),
+            sidebar_hover: gpui::white().opacity(0.07),
+            sidebar_active: gpui::white().opacity(0.13),
+            sidebar_selected: Hsla::from(rgb(0x000A_84FF)).opacity(0.22),
             surface: rgb(0x001F_1F23).into(),
             surface_elevated: rgb(0x0026_272C).into(),
             surface_hover: rgb(0x002A_2A2F).into(),
@@ -171,13 +187,38 @@ impl Theme {
 
     /// Resolves the active theme from user preference and macOS system appearance.
     pub fn resolve(mode: ThemeMode, appearance: WindowAppearance) -> Self {
-        Self::resolve_with_font(mode, FontSizePreset::Medium, appearance)
+        Self::resolve_with_options(
+            mode,
+            FontSizePreset::Medium,
+            DEFAULT_SIDEBAR_TRANSPARENCY,
+            appearance,
+        )
     }
 
     /// Resolves the active theme and font scale from user preferences and macOS appearance.
     pub fn resolve_with_font(
         mode: ThemeMode,
         font_size: FontSizePreset,
+        appearance: WindowAppearance,
+    ) -> Self {
+        Self::resolve_with_options(mode, font_size, DEFAULT_SIDEBAR_TRANSPARENCY, appearance)
+    }
+
+    /// Resolves the active theme from the full `AppConfig` and macOS window appearance.
+    pub fn from_config(config: &AppConfig, appearance: WindowAppearance) -> Self {
+        Self::resolve_with_options(
+            config.theme,
+            config.font_size,
+            config.sidebar_transparency,
+            appearance,
+        )
+    }
+
+    /// Resolves the active theme, font scale, and sidebar transparency (`0..=100`).
+    pub fn resolve_with_options(
+        mode: ThemeMode,
+        font_size: FontSizePreset,
+        sidebar_transparency: u8,
         appearance: WindowAppearance,
     ) -> Self {
         let mut theme = match mode {
@@ -189,6 +230,18 @@ impl Theme {
             },
         };
         theme.font_delta = font_size.delta_px();
+        let clamped = sidebar_transparency.min(100);
+        if clamped == 0 {
+            theme.sidebar_vibrant = theme.sidebar;
+        } else {
+            let tint_base = if theme.is_dark {
+                rgb(0x001A_1A1E)
+            } else {
+                rgb(0x00EC_EDF0)
+            };
+            let overlay_alpha = (1.0 - f32::from(clamped) / 100.0).clamp(0.0, 1.0);
+            theme.sidebar_vibrant = Hsla::from(tint_base).opacity(overlay_alpha);
+        }
         theme
     }
 

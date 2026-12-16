@@ -67,11 +67,7 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let theme = Theme::resolve_with_font(
-                        config.theme,
-                        config.font_size,
-                        window.appearance(),
-                    );
+                    let theme = Theme::from_config(&config, window.appearance());
                     cx.set_global(theme);
                     let view = cx.new(|cx| WorkspaceView::new(db, paths, config, state, cx));
                     let focus_handle = view.read(cx).focus_handle(cx);
@@ -79,12 +75,10 @@ fn main() -> Result<()> {
                     let view_for_appearance = view.clone();
                     let appearance_subscription =
                         window.observe_window_appearance(move |window, cx| {
-                            let (mode, font_size) = {
+                            let next_theme = {
                                 let cfg = view_for_appearance.read(cx).config();
-                                (cfg.theme, cfg.font_size)
+                                Theme::from_config(cfg, window.appearance())
                             };
-                            let next_theme =
-                                Theme::resolve_with_font(mode, font_size, window.appearance());
                             cx.set_global(next_theme);
                             cx.refresh_windows();
                         });

@@ -140,7 +140,7 @@ fn render_sidebar_header(
                         .h(px(28.0))
                         .px_2p5()
                         .rounded(px(7.0))
-                        .bg(theme.surface)
+                        .bg(theme.sidebar_control)
                         .border_1()
                         .border_color(theme.border)
                         .flex()
@@ -149,8 +149,8 @@ fn render_sidebar_header(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .active(move |s| s.bg(theme.surface_active))
+                        .hover(move |s| s.bg(theme.sidebar_hover))
+                        .active(move |s| s.bg(theme.sidebar_active))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, window, cx| {
@@ -169,8 +169,8 @@ fn render_sidebar_header(
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .active(move |s| s.bg(theme.surface_active))
+                        .hover(move |s| s.bg(theme.sidebar_hover))
+                        .active(move |s| s.bg(theme.sidebar_active))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| {
@@ -272,18 +272,18 @@ fn render_project_row(
         .gap_1p5()
         .cursor_grab()
         .bg(if is_selected {
-            theme.surface_selected
+            theme.sidebar_selected
         } else {
             gpui::transparent_black()
         })
         .hover(move |style| {
             if is_selected {
-                style.bg(theme.surface_selected)
+                style.bg(theme.sidebar_selected)
             } else {
-                style.bg(theme.surface_hover)
+                style.bg(theme.sidebar_hover)
             }
         })
-        .active(move |style| style.bg(theme.surface_active))
+        .active(move |style| style.bg(theme.sidebar_active))
         .on_drag(drag_payload, |dragged, _, _, cx| {
             let name = dragged.name.clone();
             let color_hex = dragged.color_hex;
@@ -494,8 +494,8 @@ fn render_project_row_actions(
         .opacity(0.0)
         .group_hover(group_name, |style| style.opacity(1.0))
         .cursor_pointer()
-        .hover(move |s| s.bg(theme.surface).text_color(theme.text_primary))
-        .active(move |s| s.bg(theme.surface_active))
+        .hover(move |s| s.bg(theme.sidebar_control).text_color(theme.text_primary))
+        .active(move |s| s.bg(theme.sidebar_active))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _event, window, cx| {

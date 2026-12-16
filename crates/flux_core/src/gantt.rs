@@ -207,12 +207,14 @@ pub struct GanttTask {
 }
 
 impl GanttTask {
-    /// Inclusive duration in days (minimum 1 day).
+    /// Inclusive duration in workdays (Monday–Friday, excluding weekends).
     ///
     /// Both `start_date` and `end_date` are included, so a task starting and
-    /// ending on the same day still spans one day.
-    pub fn duration_days(&self) -> i64 {
-        (self.start_date.days_between(self.end_date) + 1).max(1)
+    /// ending on the same workday spans one workday. Weekends are excluded
+    /// from the statistic, while the Gantt bar itself stays calendar-continuous.
+    pub fn duration_workdays(&self) -> i64 {
+        let end = self.end_date.max(self.start_date);
+        self.start_date.workdays_inclusive(end)
     }
 
     /// Returns `true` when the scheduled end date exceeds the expected launch date.

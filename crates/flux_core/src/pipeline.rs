@@ -250,17 +250,34 @@ impl TaskStage {
         self.completed_at.map(date_from_unix)
     }
 
-    /// Number of calendar days spent waiting before this stage started (or up to `today` while waiting).
+    /// Calendar-day span spent waiting, matching the Gantt wait block width.
     ///
     /// The ready day itself is excluded: it belongs to the previous stage's
     /// completion day, so starting the next day means zero waiting days.
-    pub fn wait_days(&self, today: SimpleDate) -> i64 {
+    pub fn wait_calendar_days(&self, today: SimpleDate) -> i64 {
         let Some(ready) = self.ready_date() else {
             return 0;
         };
         match self.started_date() {
             Some(started) => ready.days_between(started).saturating_sub(1).max(0),
             None if self.state() == StageState::Waiting => ready.days_between(today).max(0),
+            None => 0,
+        }
+    }
+
+    /// Number of workdays (Monday–Friday) spent waiting before this stage
+    /// started (or up to `today` while waiting).
+    ///
+    /// Weekends are excluded from the statistic, while the Gantt wait block
+    /// still spans every calendar day for visual continuity.
+    pub fn wait_workdays(&self, today: SimpleDate) -> i64 {
+        let Some(ready) = self.ready_date() else {
+            return 0;
+        };
+        let wait_start = ready.add_days(1);
+        match self.started_date() {
+            Some(started) => wait_start.workdays_inclusive(started.add_days(-1)),
+            None if self.state() == StageState::Waiting => wait_start.workdays_inclusive(today),
             None => 0,
         }
     }
@@ -298,7 +315,7 @@ impl TaskStage {
     ///
     /// Completed stages include their completion day (`[started, completed]`),
     /// with a minimum of one day; in-progress stages include today's cell.
-    pub fn active_span_days(&self, today: SimpleDate) -> i64 {
+    pub fn active_calendar_days(&self, today: SimpleDate) -> i64 {
         let Some(started) = self.started_date() else {
             return 0;
         };
@@ -308,6 +325,22 @@ impl TaskStage {
             None => today.add_days(1).max(min_end),
         };
         started.days_between(end).max(1)
+    }
+
+    /// Number of workdays (Monday–Friday) actively worked on this stage.
+    ///
+    /// Completed stages include their completion day (`[started, completed]`);
+    /// in-progress stages include today. Weekends are excluded from the
+    /// statistic, while the Gantt block itself stays calendar-continuous.
+    pub fn active_workdays(&self, today: SimpleDate) -> i64 {
+        let Some(started) = self.started_date() else {
+            return 0;
+        };
+        let end = match self.completed_date() {
+            Some(completed) => completed.max(started),
+            None => today.max(started),
+        };
+        started.workdays_inclusive(end)
     }
 }
 
@@ -544,28 +577,46 @@ mod tests {
     fn stage_state_and_wait_days_derivation() {
         let mut s = stage(1, StageKey::Integration, 2);
         assert_eq!(s.state(), StageState::NotStarted);
-        assert_eq!(s.wait_days(SimpleDate::from_epoch_days(10)), 0);
+        assert_eq!(s.wait_workdays(SimpleDate::from_epoch_days(10)), 0);
 
         s.ready_at = Some(unix_day_start(SimpleDate::from_epoch_days(10)));
         assert_eq!(s.state(), StageState::Waiting);
-        assert_eq!(s.wait_days(SimpleDate::from_epoch_days(13)), 3);
+        assert_eq!(s.wait_workdays(SimpleDate::from_epoch_days(13)), 3);
 
         s.started_at = Some(unix_day_start(SimpleDate::from_epoch_days(12)));
         assert_eq!(s.state(), StageState::InProgress);
         // Ready on day 10, started on day 12: only day 11 was a waiting day.
-        assert_eq!(s.wait_days(SimpleDate::from_epoch_days(14)), 1);
-        assert_eq!(s.active_span_days(SimpleDate::from_epoch_days(14)), 3);
+        assert_eq!(s.wait_workdays(SimpleDate::from_epoch_days(14)), 1);
+        assert_eq!(s.active_calendar_days(SimpleDate::from_epoch_days(14)), 3);
+        assert_eq!(s.active_workdays(SimpleDate::from_epoch_days(14)), 3);
 
         s.completed_at = Some(unix_day_start(SimpleDate::from_epoch_days(15)));
         assert_eq!(s.state(), StageState::Done);
         // Completion day itself is included: days 12, 13, 14, 15.
-        assert_eq!(s.active_span_days(SimpleDate::from_epoch_days(20)), 4);
+        assert_eq!(s.active_calendar_days(SimpleDate::from_epoch_days(20)), 4);
+        assert_eq!(s.active_workdays(SimpleDate::from_epoch_days(20)), 4);
 
         // Starting on the day after ready means there was no waiting day at all.
         let mut adjacent = stage(2, StageKey::Integration, 3);
         adjacent.ready_at = Some(unix_day_start(SimpleDate::from_epoch_days(10)));
         adjacent.started_at = Some(unix_day_start(SimpleDate::from_epoch_days(11)));
-        assert_eq!(adjacent.wait_days(SimpleDate::from_epoch_days(14)), 0);
+        assert_eq!(adjacent.wait_workdays(SimpleDate::from_epoch_days(14)), 0);
+
+        // 20_000 is Friday: spanning a weekend keeps the calendar span for
+        // Gantt geometry while statistics exclude Saturday and Sunday.
+        let friday = SimpleDate::from_epoch_days(20_000);
+        let monday = SimpleDate::from_epoch_days(20_003);
+        let mut weekend_work = stage(3, StageKey::Dev, 4);
+        weekend_work.started_at = Some(unix_day_start(friday));
+        weekend_work.completed_at = Some(unix_day_start(monday));
+        assert_eq!(weekend_work.active_calendar_days(monday), 4);
+        assert_eq!(weekend_work.active_workdays(monday), 2);
+
+        let mut weekend_wait = stage(4, StageKey::Integration, 5);
+        weekend_wait.ready_at = Some(unix_day_start(friday));
+        weekend_wait.started_at = Some(unix_day_start(monday));
+        assert_eq!(weekend_wait.wait_calendar_days(monday), 2);
+        assert_eq!(weekend_wait.wait_workdays(monday), 0);
 
         s.skipped = true;
         assert_eq!(s.state(), StageState::Skipped);

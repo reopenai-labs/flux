@@ -55,7 +55,7 @@ const COLUMN_HEADERS: [&str; 8] = [
     "预计上线",
     "开始日期",
     "结束日期",
-    "外部依赖",
+    "备注",
 ];
 
 const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
@@ -466,7 +466,7 @@ fn render_gantt_toolbar(
     } else {
         16.0
     };
-    let right_pad = if compact { 10.0 } else { 16.0 };
+    let right_pad = if compact { 10.0 } else { 18.0 };
 
     div()
         .h(px(52.0))
@@ -648,57 +648,28 @@ fn render_gantt_toolbar(
                         )
                         .child("筛选 ▾"),
                 )
-                .child(
-                    div()
-                        .id("calendar-only-btn")
-                        .h(px(28.0))
-                        .px(px(if compact { 8.0 } else { 10.0 }))
-                        .flex()
-                        .items_center()
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(if view.calendar_only {
-                            theme.accent
-                        } else {
-                            theme.border
-                        })
-                        .bg(if view.calendar_only {
-                            theme.surface_selected
-                        } else {
-                            theme.surface
-                        })
-                        .text_size(theme.font_px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if view.calendar_only {
-                            theme.accent_text
-                        } else {
-                            theme.text_secondary
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_calendar_only(cx);
-                            }),
-                        )
-                        .child("仅日历"),
-                )
                 .when(show_legend, |el| {
                     el.child(
                         div()
+                            .w(px(1.0))
+                            .h(px(14.0))
+                            .mx_1()
+                            .flex_shrink_0()
+                            .bg(theme.border),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .px_1()
-                            .text_size(theme.font_px(11.0))
+                            .gap_3()
+                            .pl_0p5()
+                            .text_size(theme.font_px(11.5))
                             .text_color(theme.text_secondary)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .w(px(3.0))
@@ -712,7 +683,7 @@ fn render_gantt_toolbar(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .w(px(3.0))
@@ -840,7 +811,7 @@ fn render_gantt_body(
                             div()
                                 .relative()
                                 .w(px(total_timeline_width))
-                                .h(px(rows_height))
+                                .min_h_full()
                                 .flex()
                                 .flex_col()
                                 .child({
@@ -896,8 +867,18 @@ fn render_gantt_body(
                                         today,
                                         release_milestone.as_ref().map(|m| m.date),
                                         theme,
+                                        Some(ROW_HEIGHT),
                                     )
-                                })),
+                                }))
+                                .child(render_empty_timeline_row(
+                                    timeline_start,
+                                    total_days,
+                                    day_width,
+                                    today,
+                                    release_milestone.as_ref().map(|m| m.date),
+                                    theme,
+                                    None,
+                                )),
                         ),
                 )
                 .when(filters_active && visible_tasks.is_empty(), |el| {
@@ -2457,7 +2438,7 @@ fn render_priority_dropdown_cell(
                         .snap_to_window_with_margin(px(8.0))
                         .child(
                             div()
-                                .w(px(96.0))
+                                .w(px(104.0))
                                 .p_1()
                                 .rounded(px(10.0))
                                 .bg(theme.surface_elevated)
@@ -2475,13 +2456,15 @@ fn render_priority_dropdown_cell(
                                 )
                                 .children(TaskPriority::ALL.into_iter().enumerate().map(
                                     |(idx, opt)| {
-                                        let opt_color: Hsla = theme.priority_pair(opt).text;
+                                        let opt_pair = theme.priority_pair(opt);
+                                        let opt_color: Hsla = opt_pair.text;
+                                        let opt_dot: Hsla = opt_pair.fill;
                                         let selected = opt == priority;
                                         div()
                                             .id(("prio-item", idx))
                                             .h(px(28.0))
                                             .px_2()
-                                            .rounded(px(5.0))
+                                            .rounded(px(6.0))
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -2489,9 +2472,15 @@ fn render_priority_dropdown_cell(
                                             .bg(if selected {
                                                 theme.surface_selected
                                             } else {
-                                                theme.surface
+                                                gpui::transparent_black()
                                             })
-                                            .hover(move |s| s.bg(theme.surface_hover))
+                                            .hover(move |s| {
+                                                if selected {
+                                                    s.bg(theme.surface_selected)
+                                                } else {
+                                                    s.bg(theme.surface_hover)
+                                                }
+                                            })
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _event, _window, cx| {
@@ -2501,10 +2490,22 @@ fn render_priority_dropdown_cell(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(theme.font_px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(opt_color)
-                                                    .child(opt.as_str()),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(opt_dot),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme.font_px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(opt_color)
+                                                            .child(opt.as_str()),
+                                                    ),
                                             )
                                             .when(selected, |s| {
                                                 s.child(
@@ -4362,8 +4363,13 @@ fn render_empty_timeline_row(
     today: SimpleDate,
     release_date: Option<SimpleDate>,
     theme: Theme,
+    fixed_height: Option<f32>,
 ) -> Div {
     let release_color: Hsla = theme.release.fill;
+    let apply_height = |el: Div| match fixed_height {
+        Some(h) => el.h(px(h)).flex_shrink_0(),
+        None => el.flex_1().min_h(px(0.0)),
+    };
 
     if day_width < 12.0 {
         let month_spans = compute_month_spans(timeline_start, total_days);
@@ -4379,10 +4385,7 @@ fn render_empty_timeline_row(
                 (f32_from_i64(offset) + 0.5) * day_width + shift
             })
         });
-        return div()
-            .relative()
-            .h(px(ROW_HEIGHT))
-            .flex()
+        return apply_height(div().relative().flex())
             .children(month_spans.into_iter().map(|(_, _, count)| {
                 div()
                     .w(px(f32_from_usize(count) * day_width))
@@ -4415,59 +4418,56 @@ fn render_empty_timeline_row(
             });
     }
 
-    div()
-        .h(px(ROW_HEIGHT))
-        .flex()
-        .children((0..total_days).map(|offset| {
-            let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
-            let is_today = date == today;
-            let is_release = release_date == Some(date);
-            let is_weekend = date.is_weekend();
-            let is_week_start = date.weekday_monday_zero() == 0;
+    apply_height(div().flex()).children((0..total_days).map(|offset| {
+        let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
+        let is_today = date == today;
+        let is_release = release_date == Some(date);
+        let is_weekend = date.is_weekend();
+        let is_week_start = date.weekday_monday_zero() == 0;
 
-            div()
-                .relative()
-                .w(px(day_width))
-                .h_full()
-                .flex_shrink_0()
-                .when(is_weekend && !is_today && !is_release, |el| {
-                    el.bg(theme.weekend_bg)
-                })
-                .when(is_release && !is_today, |el| {
-                    el.bg(release_color.opacity(0.045))
-                })
-                .when(is_week_start && day_width >= 12.0, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w(px(1.0))
-                            .h_full()
-                            .bg(theme.border.opacity(0.55)),
-                    )
-                })
-                .when(is_today, |el| {
-                    el.bg(theme.accent.opacity(0.06)).child(
-                        div()
-                            .mx_auto()
-                            .w(px(1.5))
-                            .h_full()
-                            .bg(theme.accent.opacity(0.55)),
-                    )
-                })
-                .when(is_release, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(day_width * 0.5 + if is_today { 2.5 } else { -0.75 }))
-                            .w(px(1.5))
-                            .h_full()
-                            .bg(release_color.opacity(0.55)),
-                    )
-                })
-        }))
+        div()
+            .relative()
+            .w(px(day_width))
+            .h_full()
+            .flex_shrink_0()
+            .when(is_weekend && !is_today && !is_release, |el| {
+                el.bg(theme.weekend_bg)
+            })
+            .when(is_release && !is_today, |el| {
+                el.bg(release_color.opacity(0.045))
+            })
+            .when(is_week_start && day_width >= 12.0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(1.0))
+                        .h_full()
+                        .bg(theme.border.opacity(0.55)),
+                )
+            })
+            .when(is_today, |el| {
+                el.bg(theme.accent.opacity(0.06)).child(
+                    div()
+                        .mx_auto()
+                        .w(px(1.5))
+                        .h_full()
+                        .bg(theme.accent.opacity(0.55)),
+                )
+            })
+            .when(is_release, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(day_width * 0.5 + if is_today { 2.5 } else { -0.75 }))
+                        .w(px(1.5))
+                        .h_full()
+                        .bg(release_color.opacity(0.55)),
+                )
+            })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4926,10 +4926,13 @@ fn render_timeline_row(
         theme.success
     };
 
+    let visible_left = (-f32::from(view.timeline_h_scroll.offset().x)).max(0.0);
     let fills = if has_pipeline_segments {
         build_pipeline_fills(
             effective_task,
             bar_start_date,
+            bar_left,
+            visible_left,
             timeline_start,
             day_width,
             today,
@@ -4958,7 +4961,7 @@ fn render_timeline_row(
                 "{} → {} ({}天)",
                 drag.current_start.format_short(),
                 drag.current_end.format_short(),
-                drag.current_start.days_between(drag.current_end) + 1
+                drag.current_start.workdays_inclusive(drag.current_end)
             )
         })
     };
@@ -5652,7 +5655,7 @@ fn stage_active_spans(
                 return None;
             }
             let started = stage.started_date()?;
-            let days = stage.active_span_days(today).max(1);
+            let days = stage.active_calendar_days(today).max(1);
             let start = bar_start.days_between(started);
             Some((start, start + days - 1))
         })
@@ -5702,6 +5705,8 @@ fn stage_active_spans(
 fn build_pipeline_fills(
     task: &GanttTask,
     bar_start: SimpleDate,
+    bar_left: f32,
+    visible_left: f32,
     timeline_start: SimpleDate,
     day_width: f32,
     today: SimpleDate,
@@ -5722,19 +5727,28 @@ fn build_pipeline_fills(
             // Waiting starts the day after the previous stage completed and
             // ends the day before this stage started (or through today while waiting).
             let wait_start = ready.add_days(1);
-            let days = stage.wait_days(today);
-            if days > 0 {
+            // Geometry stays calendar-continuous across weekends; the label
+            // reports workdays only.
+            let calendar_days = stage.wait_calendar_days(today);
+            let workdays = stage.wait_workdays(today);
+            if calendar_days > 0 {
                 let left = f32_from_i64(bar_start.days_between(wait_start)) * day_width
                     + GANTT_BAR_PADDING_X
                     + SEGMENT_INSET_X;
-                let width = (f32_from_i64(days) * day_width - SEGMENT_INSET_X * 2.0).max(4.0);
-                let (wait_label, is_compact_wait): (Option<String>, bool) = if width >= 64.0 {
-                    (Some(format!("等待{days}天")), false)
-                } else if width >= 40.0 {
-                    (Some(format!("等{days}天")), true)
+                let width =
+                    (f32_from_i64(calendar_days) * day_width - SEGMENT_INSET_X * 2.0).max(4.0);
+                let clipped_left = (visible_left - (bar_left + left)).max(0.0);
+                let visible_width = (width - clipped_left).max(0.0);
+                let (wait_label, is_compact_wait): (Option<String>, bool) = if workdays <= 0 {
+                    (None, true)
+                } else if visible_width >= 64.0 {
+                    (Some(format!("等待{workdays}天")), false)
+                } else if visible_width >= 40.0 {
+                    (Some(format!("等{workdays}天")), clipped_left == 0.0)
                 } else {
                     (None, true)
                 };
+                let wait_label_pad_left = clipped_left + 6.0;
                 let stage_id = stage.id;
                 let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
                 let origin_cell = Rc::clone(origin_x);
@@ -5794,7 +5808,11 @@ fn build_pipeline_fills(
                             el.child(
                                 div()
                                     .when(!is_compact_wait, |d| {
-                                        d.w_full().min_w_0().pl(px(6.0)).pr_1().truncate()
+                                        d.w_full()
+                                            .min_w_0()
+                                            .pl(px(wait_label_pad_left))
+                                            .pr_1()
+                                            .truncate()
                                     })
                                     .when(is_compact_wait, |d| d.px_1().whitespace_nowrap())
                                     .text_size(theme.font_px(11.0))
@@ -5880,7 +5898,9 @@ fn build_pipeline_fills(
                         );
                     }),
                 );
-            if width >= 46.0 {
+            let clipped_left = (visible_left - (bar_left + left)).max(0.0);
+            let visible_width = (width - clipped_left).max(0.0);
+            if visible_width >= 46.0 {
                 let label: SharedString = if is_active {
                     format!("{}中", stage.stage_key.label()).into()
                 } else {
@@ -5890,7 +5910,7 @@ fn build_pipeline_fills(
                     div()
                         .w_full()
                         .min_w_0()
-                        .pl(px(6.0))
+                        .pl(px(clipped_left + 6.0))
                         .pr_1()
                         .truncate()
                         .text_size(theme.font_px(11.0))
@@ -6615,8 +6635,10 @@ fn render_stage_editor_wait_section(
 ) -> Div {
     let today = SimpleDate::today();
     let wait_days = match editor.start_date {
-        Some(started) => ready_date.days_between(started).saturating_sub(1).max(0),
-        None => ready_date.days_between(today).max(0),
+        Some(started) => ready_date
+            .add_days(1)
+            .workdays_inclusive(started.add_days(-1)),
+        None => ready_date.add_days(1).workdays_inclusive(today),
     };
     let status = if editor.start_date.is_some() {
         format!("已结束 · 等待 {wait_days} 天")
@@ -7099,7 +7121,7 @@ fn render_timeline_hover_card(
         && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
     {
         let wait_color = theme.warning.text;
-        let days = stage.wait_days(today);
+        let days = stage.wait_workdays(today);
         let reason_text: SharedString = stage
             .wait_reason
             .clone()
@@ -7190,7 +7212,7 @@ fn render_timeline_hover_card(
     {
         let stage_color = theme.stage_pair(stage.stage_key).text;
         let state_label = stage.state().label();
-        let span_days = stage.active_span_days(today);
+        let span_days = stage.active_workdays(today);
         let date_range: SharedString = match (stage.started_date(), stage.completed_date()) {
             (Some(s), Some(e)) => format!(
                 "{} → {} ({span_days}天)",
@@ -7378,7 +7400,7 @@ fn render_timeline_hover_card(
                             theme,
                         )))
                         .child(div().flex_1().min_w_0().child(render_detail_field(
-                            "外部依赖",
+                            "备注",
                             dependencies,
                             theme.text_primary,
                             theme,
@@ -7395,7 +7417,7 @@ fn render_timeline_hover_card(
                                     "{} → {} ({}天)",
                                     task.start_date.format_short(),
                                     task.end_date.format_short(),
-                                    task.duration_days()
+                                    task.duration_workdays()
                                 )
                                 .into(),
                                 theme.text_primary,
@@ -7856,7 +7878,7 @@ fn task_recorded_total_days(task: &GanttTask, today: SimpleDate) -> i64 {
 
 fn stage_counted_active_days(stage: &flux_core::TaskStage, today: SimpleDate) -> i64 {
     if matches!(stage.state(), StageState::Done | StageState::InProgress) {
-        stage.active_span_days(today)
+        stage.active_workdays(today)
     } else {
         0
     }
@@ -7867,7 +7889,7 @@ fn stage_counted_wait_days(stage: &flux_core::TaskStage, today: SimpleDate) -> i
         stage.state(),
         StageState::Done | StageState::InProgress | StageState::Waiting
     ) {
-        stage.wait_days(today).max(0)
+        stage.wait_workdays(today).max(0)
     } else {
         0
     }
@@ -8001,6 +8023,16 @@ mod tests {
         let spans = stage_active_spans(&task, day(0), day(10));
         assert!(assert_span(spans[0], 0.0, 2.0));
         assert!(assert_span(spans[1], 2.0, 4.0));
+    }
+
+    #[test]
+    fn weekend_span_keeps_calendar_width_in_gantt_blocks() {
+        // day(0) is Friday and day(3) is Monday: the statistic counts 2
+        // workdays, while the Gantt block still covers all 4 calendar days.
+        let task = task(vec![stage(1, StageKey::Design, 0, Some(0), Some(3))]);
+        let spans = stage_active_spans(&task, day(0), day(3));
+        assert!(assert_span(spans[0], 0.0, 4.0));
+        assert_eq!(task.stages[0].active_workdays(day(3)), 2);
     }
 
     #[test]

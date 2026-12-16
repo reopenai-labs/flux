@@ -95,6 +95,29 @@ impl SimpleDate {
         other.to_epoch_days() - self.to_epoch_days()
     }
 
+    /// Returns the number of workdays (Monday–Friday) in `[self, other]`, inclusive.
+    ///
+    /// Weekends are excluded; no public-holiday calendar is applied. Returns `0`
+    /// when `other < self`.
+    pub fn workdays_inclusive(self, other: Self) -> i64 {
+        let start = self.to_epoch_days();
+        let end = other.to_epoch_days();
+        if end < start {
+            return 0;
+        }
+        let total = end - start + 1;
+        let full_weeks = total / 7;
+        let remainder = total % 7;
+        let start_weekday = i64::from(self.weekday_monday_zero());
+        let mut count = full_weeks * 5;
+        for offset in 0..remainder {
+            if (start_weekday + offset) % 7 < 5 {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Returns the day of week where `0 = Monday .. 6 = Sunday`.
     pub fn weekday_monday_zero(self) -> u8 {
         // 1970-01-01 was a Thursday (index 3 when Monday = 0).
@@ -246,6 +269,13 @@ mod tests {
         let leap = SimpleDate::parse_iso("2024-02-28").ok_or("valid leap date")?;
         assert_eq!(leap.add_days(1).format_iso(), "2024-02-29");
         assert_eq!(leap.days_between(leap.add_days(10)), 10);
+
+        // 2026-12-18 is Friday, 2026-12-21 is Monday.
+        let friday = SimpleDate::parse_iso("2026-12-18").ok_or("valid friday")?;
+        let monday = SimpleDate::parse_iso("2026-12-21").ok_or("valid monday")?;
+        assert_eq!(friday.workdays_inclusive(monday), 2);
+        assert_eq!(friday.add_days(1).workdays_inclusive(friday.add_days(2)), 0);
+        assert_eq!(monday.workdays_inclusive(friday), 0);
         assert!(SimpleDate::parse_iso("2025-02-29").is_none());
 
         let jan31 = SimpleDate::parse_iso("2026-01-31").ok_or("valid jan31")?;
