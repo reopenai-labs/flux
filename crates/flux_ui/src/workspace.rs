@@ -1732,7 +1732,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                let payload = self.build_default_new_task(project_id, raw_value.clone());
+                let payload = Self::build_default_new_task(project_id, raw_value.clone());
 
                 if let Some(existing) = self
                     .tasks
@@ -1879,16 +1879,15 @@ impl WorkspaceView {
         }
     }
 
-    fn build_default_new_task(&self, project_id: ProjectId, title: String) -> NewTask {
+    fn build_default_new_task(project_id: ProjectId, title: String) -> NewTask {
         let today = SimpleDate::today();
-        let default_launch = self.selected_project().and_then(|p| p.next_release_date);
         NewTask {
             project_id,
             title,
             priority: TaskPriority::P1,
             assignees: Vec::new(),
             dependencies: Vec::new(),
-            expected_launch_date: default_launch,
+            expected_launch_date: None,
             start_date: today,
             test_submit_date: None,
             end_date: today.add_days(3),
@@ -2154,7 +2153,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                let payload = self.build_default_new_task(project_id, raw_value.clone());
+                let payload = Self::build_default_new_task(project_id, raw_value.clone());
 
                 if let Some(existing) = self
                     .tasks

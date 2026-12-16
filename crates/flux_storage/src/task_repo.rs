@@ -508,6 +508,36 @@ impl TaskRepository {
                 ],
             )?;
 
+            // Ensure any assignee added on a stage is also present in the task's assignee list.
+            if !input.assignees.is_empty() {
+                let task_assignees_raw: String = tx.query_row(
+                    "SELECT assignees_json FROM gantt_tasks WHERE id = ?1",
+                    params![task_id.as_i64()],
+                    |row| row.get(0),
+                )?;
+                let mut task_assignees: Vec<String> =
+                    serde_json::from_str(&task_assignees_raw).unwrap_or_default();
+                let mut changed = false;
+                for name in &input.assignees {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty()
+                        && !task_assignees
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                    {
+                        task_assignees.push(trimmed.to_string());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let merged_json = serialize_string_list(&task_assignees, "assignees")?;
+                    tx.execute(
+                        "UPDATE gantt_tasks SET assignees_json = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![merged_json, now, task_id.as_i64()],
+                    )?;
+                }
+            }
+
             // The next stage becomes ready on the previous stage's completion day.
             // Keep its wait anchor in sync when the user corrects this stage's dates.
             let next_stage: Option<(i64, Option<i64>, Option<i64>)> = tx
@@ -2110,6 +2140,7 @@ mod tests {
         assert_eq!(dev_stage.completed_at, Some(noon(5)));
         assert_eq!(dev_stage.note.as_deref(), Some("延后两天"));
         assert_eq!(dev_stage.assignees, vec!["张三", "李四"]);
+        assert_eq!(edited.assignees, vec!["张三", "李四"]);
         assert_eq!(
             edited
                 .milestone(MilestoneKey::TestSubmit)
@@ -2117,7 +2148,21 @@ mod tests {
             Some(noon(5))
         );
 
-        // Clearing completion makes the stage in progress again and clears the milestone.
+        // Adding another stage assignee merges without duplicating existing task assignees.
+        let merged = task_repo.update_stage(
+            task.id,
+            dev,
+            &UpdateStage {
+                started_at: Some(noon(2)),
+                completed_at: Some(noon(5)),
+                note: Some("延后两天".into()),
+                assignees: vec!["张三".into(), "王五".into()],
+            },
+            day_ts(6),
+        )?;
+        assert_eq!(merged.assignees, vec!["张三", "李四", "王五"]);
+
+        // Clearing stage assignees keeps existing task assignees intact.
         let reopened = task_repo.update_stage(
             task.id,
             dev,
@@ -2129,6 +2174,7 @@ mod tests {
             },
             day_ts(7),
         )?;
+        assert_eq!(reopened.assignees, vec!["张三", "李四", "王五"]);
         assert_eq!(
             reopened
                 .milestone(MilestoneKey::TestSubmit)

@@ -889,6 +889,7 @@ fn render_gantt_body(
                         .relative()
                         .size_full()
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .track_scroll(&view.task_v_scroll)
                         .child(
                             div()
@@ -904,6 +905,7 @@ fn render_gantt_body(
                                             .h_full()
                                             .flex_shrink_0()
                                             .overflow_x_scroll()
+                                            .restrict_scroll_to_axis()
                                             .track_scroll(&view.table_h_scroll)
                                             .bg(theme.surface)
                                             .border_r_1()
@@ -966,6 +968,7 @@ fn render_gantt_body(
                                         .min_w_0()
                                         .h_full()
                                         .overflow_x_scroll()
+                                        .restrict_scroll_to_axis()
                                         .track_scroll(&view.timeline_h_scroll)
                                         .cursor_grab()
                                         .on_scroll(cx.listener(|this, _event, _window, cx| {
@@ -1035,7 +1038,35 @@ fn render_gantt_body(
                                                             .into_any_element()
                                                         }
                                                     }
-                                                })),
+                                                }))
+                                                .when(cx.has_active_drag() && blank_rows > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("timeline-blank-drop")
+                                                            .w(px(total_timeline_width))
+                                                            .h(px(f32_from_usize(blank_rows)
+                                                                * ROW_HEIGHT))
+                                                            .flex_shrink_0()
+                                                            .drag_over::<DraggedGroup>(
+                                                                move |style, _, _, _| {
+                                                                    style
+                                                                        .border_t_2()
+                                                                        .border_color(theme.accent)
+                                                                },
+                                                            )
+                                                            .on_drop(cx.listener(
+                                                                |this,
+                                                                 dragged: &DraggedGroup,
+                                                                 _window,
+                                                                 cx| {
+                                                                    this.move_group_to_end(
+                                                                        dragged.group_id,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
                                         ),
                                 ),
                         ),
@@ -1335,36 +1366,49 @@ fn render_table_group_box(
         color_hex: group.color_hex,
     };
 
-    let header_bg = if theme.is_dark {
-        theme.surface_elevated.opacity(0.45)
-    } else {
-        theme.sidebar.opacity(0.7)
-    };
-    let pill_bg = theme
-        .surface_hover
-        .opacity(if theme.is_dark { 0.55 } else { 0.65 });
-    let pill_hover_bg = theme.surface_hover;
-    let count_bg = if theme.is_dark {
-        gpui::white().opacity(0.08)
-    } else {
-        gpui::black().opacity(0.06)
-    };
-    let rail_color = group_color.opacity(if theme.is_dark { 0.85 } else { 0.9 });
-    let frame_border = group_color.opacity(if theme.is_dark { 0.42 } else { 0.48 });
+    let rail_color = group_color;
+    let frame_border = group_color.opacity(if theme.is_dark { 0.35 } else { 0.42 });
+
+    let group_drag_handle = div()
+        .id(("group-drag-handle", raw_gid))
+        .w(px(24.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_grab()
+        .active(gpui::Styled::cursor_grabbing)
+        .text_size(theme.font_px(11.0))
+        .text_color(theme.text_muted)
+        .hover(move |s| s.text_color(theme.text_primary))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                this.select_group_tasks(group_id, cx);
+            }),
+        )
+        .on_drag(drag_payload, |payload, _offset, _window, cx| {
+            cx.new(|_| DragGroupPreview {
+                name: payload.name.clone(),
+                color_hex: payload.color_hex,
+            })
+        })
+        .child("⋮⋮");
 
     let header_bar = div()
         .id(("group-header-bar", raw_gid))
+        .relative()
         .h(px(GROUP_HEADER_HEIGHT))
         .w_full()
-        .px_2()
+        .pr_2()
         .flex()
         .items_center()
-        .justify_between()
-        .gap_2()
-        .bg(header_bg)
+        .gap_1()
+        .bg(group_color.opacity(0.055))
         .border_b_1()
-        .border_color(theme.grid_line)
-        .cursor_pointer()
+        .border_color(group_color.opacity(0.14))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _event, _window, cx| {
@@ -1397,6 +1441,7 @@ fn render_table_group_box(
                 }),
             )
         })
+        .child(group_drag_handle)
         .child(if is_editing {
             if let Some(edit) = view.group_name_edit.as_ref() {
                 div()
@@ -1427,21 +1472,15 @@ fn render_table_group_box(
                 .h(px(20.0))
                 .px_2()
                 .rounded_full()
-                .bg(pill_bg)
+                .bg(group_color.opacity(0.14))
                 .border_1()
-                .border_color(theme.border)
+                .border_color(group_color.opacity(0.32))
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .max_w(px(260.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(pill_hover_bg))
-                .on_drag(drag_payload, |payload, _offset, _window, cx| {
-                    cx.new(|_| DragGroupPreview {
-                        name: payload.name.clone(),
-                        color_hex: payload.color_hex,
-                    })
-                })
+                .hover(move |s| s.bg(group_color.opacity(0.22)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1488,10 +1527,10 @@ fn render_table_group_box(
                     div()
                         .px_1()
                         .rounded_full()
-                        .bg(count_bg)
+                        .bg(group_color.opacity(0.2))
                         .text_size(theme.font_px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_muted)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(group_color)
                         .child(format!("{}", tasks.len())),
                 )
                 .into_any_element()
@@ -1505,6 +1544,7 @@ fn render_table_group_box(
         .relative()
         .rounded_l(px(4.0))
         .overflow_hidden()
+        .bg(group_color.opacity(0.018))
         .border_t_1()
         .border_b_1()
         .border_l_1()
@@ -1541,26 +1581,21 @@ fn render_timeline_group_box(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     let group_id = group.id;
+    let raw_gid = u64::try_from(group_id.as_i64()).unwrap_or(0);
+    let first_task_id = tasks.first().map(|t| t.id);
     let group_color: Hsla = rgb(group.color_hex).into();
-    let frame_border = group_color.opacity(if theme.is_dark { 0.42 } else { 0.48 });
     let box_height = group_box_height(tasks.len());
     let total_width = f32_from_usize(total_days) * day_width;
-    let header_bg = if theme.is_dark {
-        theme.surface_elevated.opacity(0.78)
-    } else {
-        theme.sidebar.opacity(0.4)
-    };
 
-    // Quiet, neutral header strip across the timeline so weekend shading
+    // Transparent header strip across the timeline so weekend shading
     // and inner stage capsules stay completely unobstructed.
     let header_strip = div()
+        .id(("timeline-group-header", raw_gid))
         .relative()
         .h(px(GROUP_HEADER_HEIGHT))
         .w(px(total_width))
-        .bg(header_bg)
         .border_b_1()
         .border_color(theme.grid_line)
-        .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _event, _window, cx| {
@@ -1574,16 +1609,24 @@ fn render_timeline_group_box(
                 cx.stop_propagation();
                 this.open_group_context_menu(group_id, event.position, cx);
             }),
-        );
+        )
+        .when_some(first_task_id, |el, target_tid| {
+            el.drag_over::<DraggedGroup>(move |style, _, _, _| {
+                style.border_t_2().border_color(group_color)
+            })
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                    this.reorder_group(dragged.group_id, target_tid, false, cx);
+                }),
+            )
+        });
 
     div()
+        .relative()
         .my(px(GROUP_MARGIN_Y))
         .h(px(box_height))
         .w(px(total_width))
         .flex_shrink_0()
-        .border_t_1()
-        .border_b_1()
-        .border_color(frame_border)
         .flex()
         .flex_col()
         .child(header_strip)
@@ -1858,6 +1901,7 @@ fn render_title_cell_with_drag_handle(
         .items_center()
         .justify_center()
         .cursor_grab()
+        .active(gpui::Styled::cursor_grabbing)
         .text_size(theme.font_px(11.0))
         .text_color(theme.text_muted)
         .hover(move |s| s.text_color(theme.text_primary))
@@ -4258,6 +4302,7 @@ fn render_filter_popover(
                     .w(px(272.0))
                     .max_h(px(420.0))
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p_2p5()
                     .rounded(px(10.0))
                     .bg(theme.surface_elevated)
@@ -5361,6 +5406,43 @@ fn render_timeline_row(
                     .bg(launch_color),
             )
         })
+        .when(cx.has_active_drag(), |el| {
+            let half_h = ROW_HEIGHT * 0.5;
+            el.child(
+                div()
+                    .id(("timeline-drop-before", raw_id))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(half_h))
+                    .drag_over::<DraggedGroup>(move |style, _, _, _| {
+                        style.border_t_2().border_color(theme.accent)
+                    })
+                    .on_drop(
+                        cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                            this.reorder_group(dragged.group_id, task_id, false, cx);
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("timeline-drop-after", raw_id))
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(half_h))
+                    .drag_over::<DraggedGroup>(move |style, _, _, _| {
+                        style.border_b_2().border_color(theme.accent)
+                    })
+                    .on_drop(
+                        cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                            this.reorder_group(dragged.group_id, task_id, true, cx);
+                        }),
+                    ),
+            )
+        })
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -5509,22 +5591,53 @@ fn render_expected_delivery_markers(
                 ExpectedDeliveryStatus::Overdue | ExpectedDeliveryStatus::NearDue => 0.7,
                 _ => 0.45,
             };
-            let mut pin_head = div()
-                .relative()
-                .size(px(14.0))
-                .rounded_full()
-                .bg(status_color)
-                .border_1()
-                .border_color(theme.surface)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_size(px(8.5))
-                        .text_color(theme.on_accent)
-                        .child("◆"),
-                );
+            let delay_days = match status {
+                ExpectedDeliveryStatus::Overdue => Some(planned.days_between(today).max(1)),
+                ExpectedDeliveryStatus::DoneLate => {
+                    let completed = stage.completed_date().unwrap_or(today);
+                    Some(planned.days_between(completed).max(1))
+                }
+                _ => None,
+            };
+            let mut pin_head = if let Some(days) = delay_days {
+                div()
+                    .relative()
+                    .min_w(px(15.0))
+                    .h(px(15.0))
+                    .px(px(3.0))
+                    .rounded_full()
+                    .bg(status_color)
+                    .border_1()
+                    .border_color(theme.surface)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .line_height(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.on_accent)
+                            .child(format!("{days}")),
+                    )
+            } else {
+                div()
+                    .relative()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .bg(status_color)
+                    .border_1()
+                    .border_color(theme.surface)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(theme.on_accent)
+                            .child("◆"),
+                    )
+            };
             if let Some(glow) = glow {
                 pin_head = pin_head.shadow(vec![glow]);
             }
