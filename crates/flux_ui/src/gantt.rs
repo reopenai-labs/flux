@@ -259,6 +259,7 @@ pub(crate) fn render_gantt(
 
     let is_fullscreen = window.is_fullscreen();
     let window_width: f32 = window.viewport_size().width.into();
+    let window_height: f32 = window.viewport_size().height.into();
     let reserve_traffic_lights = !view.sidebar_visible && !is_fullscreen;
     let toolbar_width = if view.sidebar_visible {
         (window_width - view.sidebar_width).max(320.0)
@@ -296,6 +297,7 @@ pub(crate) fn render_gantt(
                     timeline_start,
                     total_days,
                     day_width,
+                    window_height,
                     theme,
                     cx,
                 )),
@@ -703,6 +705,7 @@ fn render_gantt_body(
     timeline_start: SimpleDate,
     total_days: usize,
     day_width: f32,
+    window_height: f32,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
@@ -711,12 +714,6 @@ fn render_gantt_body(
     let visible_tasks = view.visible_tasks();
     let visual_blocks = build_visual_blocks(&visible_tasks, &view.task_groups);
     let filters_active = view.filters_active();
-    let blank_rows = if filters_active {
-        0
-    } else {
-        10_usize.saturating_sub(visible_tasks.len()).max(4)
-    };
-    let rows_height = blocks_total_height(&visual_blocks, blank_rows);
     let release_milestone = view.selected_project().and_then(|project| {
         let date = project.next_release_date?;
         let ver = project.next_version.trim();
@@ -729,9 +726,22 @@ fn render_gantt_body(
     });
     let has_release_track = release_milestone.is_some();
     let header_h = header_height_with_track(has_release_track);
+    let content_height = blocks_total_height(&visual_blocks, 0);
+    let available_body_h = (window_height - 52.0 - header_h - 14.0).max(0.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let viewport_fill_rows =
+        ((available_body_h - content_height).max(0.0) / ROW_HEIGHT).ceil() as usize;
+    let blank_rows = if filters_active {
+        0
+    } else {
+        viewport_fill_rows.max(4)
+    };
+    let rows_height = blocks_total_height(&visual_blocks, blank_rows);
     let max_timeline_scroll = f32::from(view.timeline_h_scroll.max_offset().x).max(0.0);
     let timeline_scroll_left =
         f32::from(view.timeline_h_scroll.offset().x).clamp(-max_timeline_scroll, 0.0);
+    let timeline_scroll_top = f32::from(view.timeline_h_scroll.offset().y).min(0.0);
+    let tail_guide_top = (rows_height + timeline_scroll_top).max(0.0);
 
     div()
         .flex_1()
@@ -788,88 +798,18 @@ fn render_gantt_body(
                 )
                 .child(
                     div()
-                        .id("gantt-timeline-scroll")
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_scroll()
-                        .track_scroll(&view.timeline_h_scroll)
-                        .cursor_grab()
-                        .on_scroll(cx.listener(|this, _event, _window, cx| {
-                            this.on_timeline_scroll(cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                                this.dismiss_overlays(cx);
-                                cx.stop_propagation();
-                                let start_x: f32 = event.position.x.into();
-                                this.start_timeline_pan(start_x, cx);
-                            }),
-                        )
+                        .overflow_hidden()
                         .child(
                             div()
-                                .relative()
+                                .absolute()
+                                .top(px(tail_guide_top))
+                                .bottom_0()
+                                .left(px(timeline_scroll_left))
                                 .w(px(total_timeline_width))
-                                .min_h_full()
-                                .flex()
-                                .flex_col()
-                                .child({
-                                    let origin_cell = Rc::clone(&view.timeline_origin_x);
-                                    canvas(
-                                        |_, _, _| (),
-                                        move |bounds, (), _window, _cx| {
-                                            origin_cell.set(f32::from(bounds.origin.x));
-                                        },
-                                    )
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .w(px(total_timeline_width))
-                                    .h(px(rows_height))
-                                })
-                                .children(visual_blocks.iter().map(|block| {
-                                    match block {
-                                        VisualBlock::Solo(task) => render_timeline_row(
-                                            view,
-                                            task,
-                                            timeline_start,
-                                            total_days,
-                                            day_width,
-                                            today,
-                                            release_milestone.as_ref().map(|m| m.date),
-                                            theme,
-                                            cx,
-                                        )
-                                        .into_any_element(),
-                                        VisualBlock::Group { group, tasks } => {
-                                            render_timeline_group_box(
-                                                view,
-                                                group,
-                                                tasks,
-                                                timeline_start,
-                                                total_days,
-                                                day_width,
-                                                today,
-                                                release_milestone.as_ref().map(|m| m.date),
-                                                theme,
-                                                cx,
-                                            )
-                                            .into_any_element()
-                                        }
-                                    }
-                                }))
-                                .children((0..blank_rows).map(|_| {
-                                    render_empty_timeline_row(
-                                        timeline_start,
-                                        total_days,
-                                        day_width,
-                                        today,
-                                        release_milestone.as_ref().map(|m| m.date),
-                                        theme,
-                                        Some(ROW_HEIGHT),
-                                    )
-                                }))
                                 .child(render_empty_timeline_row(
                                     timeline_start,
                                     total_days,
@@ -879,6 +819,93 @@ fn render_gantt_body(
                                     theme,
                                     None,
                                 )),
+                        )
+                        .child(
+                            div()
+                                .id("gantt-timeline-scroll")
+                                .relative()
+                                .size_full()
+                                .overflow_scroll()
+                                .track_scroll(&view.timeline_h_scroll)
+                                .cursor_grab()
+                                .on_scroll(cx.listener(|this, _event, _window, cx| {
+                                    this.on_timeline_scroll(cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                            this.dismiss_overlays(cx);
+                                            cx.stop_propagation();
+                                            let start_x: f32 = event.position.x.into();
+                                            this.start_timeline_pan(start_x, cx);
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w(px(total_timeline_width))
+                                        .h(px(rows_height))
+                                        .flex()
+                                        .flex_col()
+                                        .child({
+                                            let origin_cell = Rc::clone(&view.timeline_origin_x);
+                                            canvas(
+                                                |_, _, _| (),
+                                                move |bounds, (), _window, _cx| {
+                                                    origin_cell.set(f32::from(bounds.origin.x));
+                                                },
+                                            )
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .w(px(total_timeline_width))
+                                            .h(px(rows_height))
+                                        })
+                                        .children(visual_blocks.iter().map(|block| {
+                                            match block {
+                                                VisualBlock::Solo(task) => render_timeline_row(
+                                                    view,
+                                                    task,
+                                                    timeline_start,
+                                                    total_days,
+                                                    day_width,
+                                                    today,
+                                                    release_milestone.as_ref().map(|m| m.date),
+                                                    theme,
+                                                    cx,
+                                                )
+                                                .into_any_element(),
+                                                VisualBlock::Group { group, tasks } => {
+                                                    render_timeline_group_box(
+                                                        view,
+                                                        group,
+                                                        tasks,
+                                                        timeline_start,
+                                                        total_days,
+                                                        day_width,
+                                                        today,
+                                                        release_milestone.as_ref().map(|m| m.date),
+                                                        theme,
+                                                        cx,
+                                                    )
+                                                    .into_any_element()
+                                                }
+                                            }
+                                        }))
+                                        .children((0..blank_rows).map(|_| {
+                                            render_empty_timeline_row(
+                                                timeline_start,
+                                                total_days,
+                                                day_width,
+                                                today,
+                                                release_milestone.as_ref().map(|m| m.date),
+                                                theme,
+                                                Some(ROW_HEIGHT),
+                                            )
+                                        })),
+                                ),
                         ),
                 )
                 .when(filters_active && visible_tasks.is_empty(), |el| {
@@ -4368,7 +4395,7 @@ fn render_empty_timeline_row(
     let release_color: Hsla = theme.release.fill;
     let apply_height = |el: Div| match fixed_height {
         Some(h) => el.h(px(h)).flex_shrink_0(),
-        None => el.flex_1().min_h(px(0.0)),
+        None => el.size_full(),
     };
 
     if day_width < 12.0 {

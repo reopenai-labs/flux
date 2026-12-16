@@ -18,6 +18,15 @@ fn pair(fill: u32, text: u32) -> ColorPair {
     }
 }
 
+fn sidebar_vibrant_for(sidebar: Hsla, transparency: u8) -> Hsla {
+    let clamped = transparency.min(100);
+    if clamped == 0 {
+        sidebar
+    } else {
+        sidebar.opacity((1.0 - f32::from(clamped) / 100.0).clamp(0.0, 1.0))
+    }
+}
+
 /// Centralized macOS semantic design tokens stored as a GPUI `Global`.
 ///
 /// Colors follow Apple HIG contrast targets (>= 4.5:1 for body and button text)
@@ -79,13 +88,13 @@ impl Global for Theme {}
 impl Theme {
     /// macOS Light appearance palette.
     pub fn light() -> Self {
+        let sidebar: Hsla = rgb(0x00EC_EDF0).into();
         Self {
             is_dark: false,
             font_delta: 0.0,
             background: rgb(0x00F5_F5F7).into(),
-            sidebar: rgb(0x00EC_EDF0).into(),
-            sidebar_vibrant: Hsla::from(rgb(0x00EC_EDF0))
-                .opacity(1.0 - f32::from(DEFAULT_SIDEBAR_TRANSPARENCY) / 100.0),
+            sidebar,
+            sidebar_vibrant: sidebar_vibrant_for(sidebar, DEFAULT_SIDEBAR_TRANSPARENCY),
             sidebar_control: gpui::white().opacity(0.62),
             sidebar_hover: gpui::black().opacity(0.06),
             sidebar_active: gpui::black().opacity(0.11),
@@ -133,13 +142,13 @@ impl Theme {
 
     /// macOS Dark appearance palette.
     pub fn dark() -> Self {
+        let sidebar: Hsla = rgb(0x001A_1A1D).into();
         Self {
             is_dark: true,
             font_delta: 0.0,
             background: rgb(0x0014_1416).into(),
-            sidebar: rgb(0x001A_1A1D).into(),
-            sidebar_vibrant: Hsla::from(rgb(0x001A_1A1E))
-                .opacity(1.0 - f32::from(DEFAULT_SIDEBAR_TRANSPARENCY) / 100.0),
+            sidebar,
+            sidebar_vibrant: sidebar_vibrant_for(sidebar, DEFAULT_SIDEBAR_TRANSPARENCY),
             sidebar_control: gpui::white().opacity(0.08),
             sidebar_hover: gpui::white().opacity(0.07),
             sidebar_active: gpui::white().opacity(0.13),
@@ -195,15 +204,6 @@ impl Theme {
         )
     }
 
-    /// Resolves the active theme and font scale from user preferences and macOS appearance.
-    pub fn resolve_with_font(
-        mode: ThemeMode,
-        font_size: FontSizePreset,
-        appearance: WindowAppearance,
-    ) -> Self {
-        Self::resolve_with_options(mode, font_size, DEFAULT_SIDEBAR_TRANSPARENCY, appearance)
-    }
-
     /// Resolves the active theme from the full `AppConfig` and macOS window appearance.
     pub fn from_config(config: &AppConfig, appearance: WindowAppearance) -> Self {
         Self::resolve_with_options(
@@ -230,18 +230,7 @@ impl Theme {
             },
         };
         theme.font_delta = font_size.delta_px();
-        let clamped = sidebar_transparency.min(100);
-        if clamped == 0 {
-            theme.sidebar_vibrant = theme.sidebar;
-        } else {
-            let tint_base = if theme.is_dark {
-                rgb(0x001A_1A1E)
-            } else {
-                rgb(0x00EC_EDF0)
-            };
-            let overlay_alpha = (1.0 - f32::from(clamped) / 100.0).clamp(0.0, 1.0);
-            theme.sidebar_vibrant = Hsla::from(tint_base).opacity(overlay_alpha);
-        }
+        theme.sidebar_vibrant = sidebar_vibrant_for(theme.sidebar, sidebar_transparency);
         theme
     }
 

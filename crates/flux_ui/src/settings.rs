@@ -573,13 +573,32 @@ fn render_appearance_pane(
                                             gpui::black().opacity(0.12)
                                         })
                                         .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(transparency_ratio))
-                                                .rounded_full()
-                                                .bg(theme.accent),
-                                        ),
+                                        .relative()
+                                        .when(current_transparency > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .w(px(12.0))
+                                                    .bg(theme.accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left(px(12.0))
+                                                    .right(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(transparency_ratio))
+                                                            .bg(theme.accent),
+                                                    ),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()

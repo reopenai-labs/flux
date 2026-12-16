@@ -103,15 +103,20 @@ impl AppConfig {
             source,
         })?;
 
-        toml::from_str(&raw).map_err(|source| ConfigError::TomlDeserialize {
-            path: path.to_path_buf(),
-            source,
-        })
+        let mut config: Self =
+            toml::from_str(&raw).map_err(|source| ConfigError::TomlDeserialize {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        config.sidebar_transparency = config.sidebar_transparency.min(100);
+        Ok(config)
     }
 
     /// Atomically persists the configuration as pretty-printed TOML.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let serialized = toml::to_string_pretty(self)?;
+        let mut sanitized = self.clone();
+        sanitized.sidebar_transparency = sanitized.sidebar_transparency.min(100);
+        let serialized = toml::to_string_pretty(&sanitized)?;
         write_atomic(path, serialized.as_bytes())
     }
 }
@@ -142,6 +147,25 @@ mod tests {
 
         let loaded = AppConfig::load_or_default(&path)?;
         assert_eq!(loaded, updated);
+        Ok(())
+    }
+
+    #[test]
+    fn load_clamps_out_of_range_transparency_and_fills_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+
+        std::fs::write(&path, "theme = \"dark\"\n")?;
+        let missing = AppConfig::load_or_default(&path)?;
+        assert_eq!(
+            missing.sidebar_transparency,
+            super::DEFAULT_SIDEBAR_TRANSPARENCY
+        );
+
+        std::fs::write(&path, "sidebar_transparency = 200\n")?;
+        let clamped = AppConfig::load_or_default(&path)?;
+        assert_eq!(clamped.sidebar_transparency, 100);
         Ok(())
     }
 }
