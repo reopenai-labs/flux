@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/flux_app",
     "crates/flux_assets",
+    "crates/flux_calendar",
     "crates/flux_config",
     "crates/flux_core",
     "crates/flux_macos",
@@ -19,6 +20,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Internal crates
 flux_assets = { path = "crates/flux_assets" }
+flux_calendar = { path = "crates/flux_calendar" }
 flux_config = { path = "crates/flux_config" }
 flux_core = { path = "crates/flux_core" }
 flux_macos = { path = "crates/flux_macos" }
@@ -47,6 +49,9 @@ toml = "0.8"
 
 # Date & time
 time = { version = "0.3", default-features = false, features = ["std", "local-offset"] }
+
+# Calendar subscriptions
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 
 # Error handling & Logging
 anyhow = "1"

@@ -17,6 +17,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "migrations/010_stage_assignees_and_task_groups.sql"
         )),
+        M::up(include_str!("migrations/011_calendar.sql")),
     ])
 }
 

@@ -63,6 +63,72 @@ impl FontSizePreset {
 /// Default sidebar glass transparency percentage (0 = solid, 100 = full native glass).
 pub const DEFAULT_SIDEBAR_TRANSPARENCY: u8 = 45;
 
+/// Default event role assigned to calendar events in a subscription.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarSubscriptionRole {
+    /// Events mark rest days (public holidays).
+    #[default]
+    Rest,
+    /// Events mark working days (make-up workdays).
+    Work,
+    /// Events are shown in the calendar footer but never affect scheduling.
+    Display,
+}
+
+impl CalendarSubscriptionRole {
+    /// Human-readable Chinese label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rest => "休息日",
+            Self::Work => "补班工作日",
+            Self::Display => "仅展示",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_work_keywords() -> Vec<String> {
+    vec!["班".to_string(), "上班".to_string(), "补班".to_string()]
+}
+
+/// A subscribed iCalendar (`.ics`) source whose events feed the work calendar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSubscription {
+    /// Stable identifier referenced by cached events.
+    pub id: String,
+    /// Display name shown in Settings and tooltips.
+    pub name: String,
+    /// `https://`, `webcal://`, or a local `.ics` file path.
+    pub url: String,
+    /// Whether this subscription contributes events to the work calendar.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Role applied to events that do not match `work_keywords`.
+    #[serde(default)]
+    pub role: CalendarSubscriptionRole,
+    /// Summary keywords that classify an event as a make-up working day.
+    #[serde(default = "default_work_keywords")]
+    pub work_keywords: Vec<String>,
+}
+
+impl CalendarSubscription {
+    /// Creates a subscription with default role/keyword settings.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            url: url.into(),
+            enabled: true,
+            role: CalendarSubscriptionRole::Rest,
+            work_keywords: default_work_keywords(),
+        }
+    }
+}
+
 /// User-editable application configuration persisted in `~/.config/flux/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +143,8 @@ pub struct AppConfig {
     pub auto_backup: bool,
     /// Custom global keybinding overrides (`action_id -> gpui keystroke string`).
     pub keybindings: BTreeMap<String, String>,
+    /// Subscribed iCalendar sources used for holidays and calendar annotations.
+    pub calendar_subscriptions: Vec<CalendarSubscription>,
 }
 
 impl Default for AppConfig {
@@ -87,6 +155,7 @@ impl Default for AppConfig {
             sidebar_transparency: DEFAULT_SIDEBAR_TRANSPARENCY,
             auto_backup: true,
             keybindings: BTreeMap::new(),
+            calendar_subscriptions: Vec::new(),
         }
     }
 }
@@ -125,7 +194,9 @@ impl AppConfig {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{AppConfig, FontSizePreset, ThemeMode};
+    use super::{
+        AppConfig, CalendarSubscription, CalendarSubscriptionRole, FontSizePreset, ThemeMode,
+    };
 
     #[test]
     fn round_trip_config_file() -> Result<(), Box<dyn std::error::Error>> {
@@ -142,6 +213,14 @@ mod tests {
             sidebar_transparency: 65,
             auto_backup: false,
             keybindings,
+            calendar_subscriptions: vec![CalendarSubscription {
+                id: "cn-holidays".into(),
+                name: "中国法定节假日".into(),
+                url: "https://example.com/cn.ics".into(),
+                enabled: true,
+                role: CalendarSubscriptionRole::Rest,
+                work_keywords: vec!["班".into(), "补班".into()],
+            }],
         };
         updated.save(&path)?;
 

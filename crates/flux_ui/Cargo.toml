@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+flux_calendar.workspace = true
 flux_config.workspace = true
 flux_core.workspace = true
 flux_macos.workspace = true

@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{GanttTask, SimpleDate};
+use crate::{GanttTask, ProjectId, SimpleDate, WorkCalendar, WorkScope};
 
 /// Strongly typed identifier for a `TaskStage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -265,29 +265,54 @@ impl TaskStage {
         }
     }
 
-    /// Number of workdays (Monday–Friday) spent waiting before this stage
-    /// started (or up to `today` while waiting).
+    /// Number of workdays spent waiting before this stage started (or up to
+    /// `today` while waiting), resolved through the shared [`WorkCalendar`].
     ///
-    /// Weekends are excluded from the statistic, while the Gantt wait block
-    /// still spans every calendar day for visual continuity.
-    pub fn wait_workdays(&self, today: SimpleDate) -> i64 {
+    /// Weekends and holidays are excluded from the statistic, while the Gantt
+    /// wait block still spans every calendar day for visual continuity.
+    pub fn wait_workdays(
+        &self,
+        today: SimpleDate,
+        calendar: &WorkCalendar,
+        project_id: ProjectId,
+    ) -> i64 {
         let Some(ready) = self.ready_date() else {
             return 0;
         };
+        let scope = WorkScope::task(project_id, self.task_id);
         let wait_start = ready.add_days(1);
         match self.started_date() {
-            Some(started) => wait_start.workdays_inclusive(started.add_days(-1)),
-            None if self.state() == StageState::Waiting => wait_start.workdays_inclusive(today),
+            Some(started) => calendar.workdays_inclusive(wait_start, started.add_days(-1), scope),
+            None if self.state() == StageState::Waiting => {
+                calendar.workdays_inclusive(wait_start, today, scope)
+            }
             None => 0,
         }
     }
 
+    /// Number of non-working calendar days covered by the wait interval
+    /// (weekends, holidays, manually declared rest days).
+    pub fn wait_rest_days(
+        &self,
+        today: SimpleDate,
+        calendar: &WorkCalendar,
+        project_id: ProjectId,
+    ) -> i64 {
+        self.wait_calendar_days(today)
+            .saturating_sub(self.wait_workdays(today, calendar, project_id))
+    }
+
     /// Compares `planned_end` (the expected delivery date) against actual
-    /// completion or `today`, using inclusive local calendar days.
+    /// completion or `today`.
+    ///
+    /// Remaining and overdue windows are measured in effective workdays so
+    /// weekends, holidays and declared overtime days flow into the status.
     pub fn expected_delivery_status(
         &self,
         today: SimpleDate,
         near_days: i64,
+        calendar: &WorkCalendar,
+        project_id: ProjectId,
     ) -> ExpectedDeliveryStatus {
         if self.skipped {
             return ExpectedDeliveryStatus::Skipped;
@@ -302,12 +327,67 @@ impl TaskStage {
                 ExpectedDeliveryStatus::DoneLate
             };
         }
+        let scope = WorkScope::task(project_id, self.task_id);
         if today > planned {
             ExpectedDeliveryStatus::Overdue
-        } else if today.days_between(planned) <= near_days.max(0) {
+        } else if calendar.workdays_after(today, planned, scope) <= near_days.max(0) {
             ExpectedDeliveryStatus::NearDue
         } else {
             ExpectedDeliveryStatus::Pending
+        }
+    }
+
+    /// Effective workdays remaining from `today` until `planned_end`
+    /// (workdays in `(today, planned_end]`). Returns `0` when overdue or unset.
+    pub fn delivery_remaining_workdays(
+        &self,
+        today: SimpleDate,
+        calendar: &WorkCalendar,
+        project_id: ProjectId,
+    ) -> i64 {
+        let Some(planned) = self.planned_end else {
+            return 0;
+        };
+        if planned < today {
+            return 0;
+        }
+        let scope = WorkScope::task(project_id, self.task_id);
+        calendar.workdays_after(today, planned, scope)
+    }
+
+    /// Effective workdays elapsed after `planned_end` through `today`.
+    pub fn delivery_overdue_workdays(
+        &self,
+        today: SimpleDate,
+        calendar: &WorkCalendar,
+        project_id: ProjectId,
+    ) -> i64 {
+        let Some(planned) = self.planned_end else {
+            return 0;
+        };
+        if today <= planned {
+            return 0;
+        }
+        let scope = WorkScope::task(project_id, self.task_id);
+        calendar.workdays_after(planned, today, scope)
+    }
+
+    /// Signed effective workday delta between completion and `planned_end`.
+    ///
+    /// Positive means completed early (N workdays before the planned date);
+    /// negative means completed late. Returns `None` unless both dates exist.
+    pub fn delivery_completion_delta_workdays(
+        &self,
+        calendar: &WorkCalendar,
+        project_id: ProjectId,
+    ) -> Option<i64> {
+        let planned = self.planned_end?;
+        let completed = self.completed_date()?;
+        let scope = WorkScope::task(project_id, self.task_id);
+        if completed <= planned {
+            Some(calendar.workdays_after(completed, planned, scope))
+        } else {
+            Some(-calendar.workdays_after(planned, completed, scope))
         }
     }
 
@@ -327,12 +407,18 @@ impl TaskStage {
         started.days_between(end).max(1)
     }
 
-    /// Number of workdays (Monday–Friday) actively worked on this stage.
+    /// Number of workdays actively worked on this stage, resolved through the
+    /// shared [`WorkCalendar`].
     ///
     /// Completed stages include their completion day (`[started, completed]`);
-    /// in-progress stages include today. Weekends are excluded from the
+    /// in-progress stages include today. Non-working days are excluded from the
     /// statistic, while the Gantt block itself stays calendar-continuous.
-    pub fn active_workdays(&self, today: SimpleDate) -> i64 {
+    pub fn active_workdays(
+        &self,
+        today: SimpleDate,
+        calendar: &WorkCalendar,
+        project_id: ProjectId,
+    ) -> i64 {
         let Some(started) = self.started_date() else {
             return 0;
         };
@@ -340,7 +426,8 @@ impl TaskStage {
             Some(completed) => completed.max(started),
             None => today.max(started),
         };
-        started.workdays_inclusive(end)
+        let scope = WorkScope::task(project_id, self.task_id);
+        calendar.workdays_inclusive(started, end, scope)
     }
 }
 
@@ -523,7 +610,15 @@ mod tests {
         ExpectedDeliveryStatus, StageAction, StageId, StageKey, StageState, TaskMilestone,
         TaskStage, date_from_unix, unix_day_start,
     };
-    use crate::{GanttTask, SimpleDate, TaskId, TaskPriority, TaskStatus};
+    use crate::{GanttTask, ProjectId, SimpleDate, TaskId, TaskPriority, TaskStatus, WorkCalendar};
+
+    fn calendar() -> WorkCalendar {
+        WorkCalendar::weekday_only()
+    }
+
+    fn project() -> ProjectId {
+        ProjectId(1)
+    }
 
     fn stage(id: i64, key: StageKey, sort_order: i64) -> TaskStage {
         TaskStage {
@@ -575,32 +670,52 @@ mod tests {
 
     #[test]
     fn stage_state_and_wait_days_derivation() {
+        let cal = calendar();
+        let pid = project();
         let mut s = stage(1, StageKey::Integration, 2);
         assert_eq!(s.state(), StageState::NotStarted);
-        assert_eq!(s.wait_workdays(SimpleDate::from_epoch_days(10)), 0);
+        assert_eq!(
+            s.wait_workdays(SimpleDate::from_epoch_days(10), &cal, pid),
+            0
+        );
 
         s.ready_at = Some(unix_day_start(SimpleDate::from_epoch_days(10)));
         assert_eq!(s.state(), StageState::Waiting);
-        assert_eq!(s.wait_workdays(SimpleDate::from_epoch_days(13)), 3);
+        assert_eq!(
+            s.wait_workdays(SimpleDate::from_epoch_days(13), &cal, pid),
+            3
+        );
 
         s.started_at = Some(unix_day_start(SimpleDate::from_epoch_days(12)));
         assert_eq!(s.state(), StageState::InProgress);
         // Ready on day 10, started on day 12: only day 11 was a waiting day.
-        assert_eq!(s.wait_workdays(SimpleDate::from_epoch_days(14)), 1);
+        assert_eq!(
+            s.wait_workdays(SimpleDate::from_epoch_days(14), &cal, pid),
+            1
+        );
         assert_eq!(s.active_calendar_days(SimpleDate::from_epoch_days(14)), 3);
-        assert_eq!(s.active_workdays(SimpleDate::from_epoch_days(14)), 3);
+        assert_eq!(
+            s.active_workdays(SimpleDate::from_epoch_days(14), &cal, pid),
+            3
+        );
 
         s.completed_at = Some(unix_day_start(SimpleDate::from_epoch_days(15)));
         assert_eq!(s.state(), StageState::Done);
         // Completion day itself is included: days 12, 13, 14, 15.
         assert_eq!(s.active_calendar_days(SimpleDate::from_epoch_days(20)), 4);
-        assert_eq!(s.active_workdays(SimpleDate::from_epoch_days(20)), 4);
+        assert_eq!(
+            s.active_workdays(SimpleDate::from_epoch_days(20), &cal, pid),
+            4
+        );
 
         // Starting on the day after ready means there was no waiting day at all.
         let mut adjacent = stage(2, StageKey::Integration, 3);
         adjacent.ready_at = Some(unix_day_start(SimpleDate::from_epoch_days(10)));
         adjacent.started_at = Some(unix_day_start(SimpleDate::from_epoch_days(11)));
-        assert_eq!(adjacent.wait_workdays(SimpleDate::from_epoch_days(14)), 0);
+        assert_eq!(
+            adjacent.wait_workdays(SimpleDate::from_epoch_days(14), &cal, pid),
+            0
+        );
 
         // 20_000 is Friday: spanning a weekend keeps the calendar span for
         // Gantt geometry while statistics exclude Saturday and Sunday.
@@ -610,13 +725,14 @@ mod tests {
         weekend_work.started_at = Some(unix_day_start(friday));
         weekend_work.completed_at = Some(unix_day_start(monday));
         assert_eq!(weekend_work.active_calendar_days(monday), 4);
-        assert_eq!(weekend_work.active_workdays(monday), 2);
+        assert_eq!(weekend_work.active_workdays(monday, &cal, pid), 2);
 
         let mut weekend_wait = stage(4, StageKey::Integration, 5);
         weekend_wait.ready_at = Some(unix_day_start(friday));
         weekend_wait.started_at = Some(unix_day_start(monday));
         assert_eq!(weekend_wait.wait_calendar_days(monday), 2);
-        assert_eq!(weekend_wait.wait_workdays(monday), 0);
+        assert_eq!(weekend_wait.wait_workdays(monday, &cal, pid), 0);
+        assert_eq!(weekend_wait.wait_rest_days(monday, &cal, pid), 2);
 
         s.skipped = true;
         assert_eq!(s.state(), StageState::Skipped);
@@ -624,47 +740,102 @@ mod tests {
 
     #[test]
     fn expected_delivery_status_handles_pending_near_overdue_and_completed() {
+        let cal = calendar();
+        let pid = project();
         let date = |offset: i64| SimpleDate::from_epoch_days(20_000 + offset);
         let mut s = stage(1, StageKey::Dev, 1);
         assert_eq!(
-            s.expected_delivery_status(date(0), 3),
+            s.expected_delivery_status(date(0), 3, &cal, pid),
             ExpectedDeliveryStatus::NotSet
         );
 
+        // 20_000 is Friday; date(10) is the Monday two weeks later.
         s.planned_end = Some(date(10));
+        // date(0) Friday -> remaining workdays (Mon-Fri, Mon) = 6 > 3.
         assert_eq!(
-            s.expected_delivery_status(date(5), 3),
+            s.expected_delivery_status(date(0), 3, &cal, pid),
             ExpectedDeliveryStatus::Pending
         );
+        // date(7) Friday -> remaining workdays (Mon) = 1 <= 3.
         assert_eq!(
-            s.expected_delivery_status(date(7), 3),
+            s.expected_delivery_status(date(7), 3, &cal, pid),
             ExpectedDeliveryStatus::NearDue
         );
         assert_eq!(
-            s.expected_delivery_status(date(10), 3),
+            s.expected_delivery_status(date(10), 3, &cal, pid),
             ExpectedDeliveryStatus::NearDue
         );
         assert_eq!(
-            s.expected_delivery_status(date(11), 3),
+            s.expected_delivery_status(date(11), 3, &cal, pid),
             ExpectedDeliveryStatus::Overdue
         );
+        assert_eq!(s.delivery_remaining_workdays(date(7), &cal, pid), 1);
+        assert_eq!(s.delivery_overdue_workdays(date(12), &cal, pid), 2);
 
         s.completed_at = Some(unix_day_start(date(10)));
         assert_eq!(
-            s.expected_delivery_status(date(11), 3),
+            s.expected_delivery_status(date(11), 3, &cal, pid),
             ExpectedDeliveryStatus::DoneOnTime
         );
+        assert_eq!(s.delivery_completion_delta_workdays(&cal, pid), Some(0));
         s.completed_at = Some(unix_day_start(date(12)));
         assert_eq!(
-            s.expected_delivery_status(date(12), 3),
+            s.expected_delivery_status(date(12), 3, &cal, pid),
             ExpectedDeliveryStatus::DoneLate
         );
+        assert_eq!(s.delivery_completion_delta_workdays(&cal, pid), Some(-2));
 
         s.skipped = true;
         assert_eq!(
-            s.expected_delivery_status(date(12), 3),
+            s.expected_delivery_status(date(12), 3, &cal, pid),
             ExpectedDeliveryStatus::Skipped
         );
+    }
+
+    #[test]
+    fn calendar_holidays_and_overtime_flow_into_stage_statistics() {
+        use crate::{CalendarEventRange, CalendarEventRole, OverrideEffect, WorkdayOverride};
+        let calendar = WorkCalendar::new(
+            vec![CalendarEventRange {
+                subscription_id: "cn".into(),
+                summary: "假期".into(),
+                start: SimpleDate::parse_iso("2026-12-21")
+                    .unwrap_or(SimpleDate::from_epoch_days(0)),
+                end: SimpleDate::parse_iso("2026-12-22").unwrap_or(SimpleDate::from_epoch_days(0)),
+                role: CalendarEventRole::Rest,
+            }],
+            vec![WorkdayOverride {
+                id: 1,
+                project_id: Some(ProjectId(1)),
+                task_id: None,
+                start: SimpleDate::parse_iso("2026-12-26")
+                    .unwrap_or(SimpleDate::from_epoch_days(0)),
+                end: SimpleDate::parse_iso("2026-12-26").unwrap_or(SimpleDate::from_epoch_days(0)),
+                effect: OverrideEffect::Work,
+                note: "周末加班".into(),
+            }],
+        );
+        let pid = ProjectId(1);
+        let mut s = stage(1, StageKey::Integration, 2);
+        s.ready_at = Some(unix_day_start(
+            SimpleDate::parse_iso("2026-12-18").unwrap_or(SimpleDate::from_epoch_days(0)),
+        ));
+        s.started_at = Some(unix_day_start(
+            SimpleDate::parse_iso("2026-12-23").unwrap_or(SimpleDate::from_epoch_days(0)),
+        ));
+        s.completed_at = Some(unix_day_start(
+            SimpleDate::parse_iso("2026-12-26").unwrap_or(SimpleDate::from_epoch_days(0)),
+        ));
+        let today = SimpleDate::parse_iso("2026-12-18").unwrap_or(SimpleDate::from_epoch_days(0));
+        // Waiting: weekend (19-20) + holiday (21-22) = 4 calendar days, 0 workdays.
+        assert_eq!(s.wait_calendar_days(today), 4);
+        assert_eq!(s.wait_workdays(today, &calendar, pid), 0);
+        assert_eq!(s.wait_rest_days(today, &calendar, pid), 4);
+        // Active: 12-23, 12-24, 12-25 plus the declared Saturday overtime day.
+        assert_eq!(s.active_workdays(today, &calendar, pid), 4);
+        s.planned_end =
+            Some(SimpleDate::parse_iso("2026-12-24").unwrap_or(SimpleDate::from_epoch_days(0)));
+        assert_eq!(s.delivery_remaining_workdays(today, &calendar, pid), 2);
     }
 
     #[test]

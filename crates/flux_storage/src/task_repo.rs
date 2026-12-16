@@ -1436,9 +1436,9 @@ fn sync_task_status(conn: &Connection, task_id: TaskId, now: i64) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use flux_core::{
-        MilestoneKey, NewProject, NewTask, PROJECT_COLORS, SimpleDate, StageAction, StageKey,
-        StageState, TaskPriority, TaskStatus, UpdateStage, UpdateStageWait, UpdateTask,
-        unix_day_start,
+        MilestoneKey, NewProject, NewTask, PROJECT_COLORS, ProjectId, SimpleDate, StageAction,
+        StageKey, StageState, TaskPriority, TaskStatus, UpdateStage, UpdateStageWait, UpdateTask,
+        WorkCalendar, unix_day_start,
     };
 
     use crate::{Database, ProjectRepository, TaskRepository};
@@ -1487,7 +1487,7 @@ mod tests {
         assert_eq!(task.expected_launch_date, Some(launch));
         assert_eq!(task.test_submit_date, Some(test_submit));
         assert_eq!(task.status, TaskStatus::InProgress);
-        assert_eq!(task.duration_workdays(), 5);
+        assert_eq!(task.duration_workdays(&WorkCalendar::weekday_only()), 5);
         assert!(!task.is_launch_at_risk());
         assert_eq!(task.stages.len(), StageKey::ALL.len());
         assert_eq!(task.stages[0].stage_key, StageKey::Design);
@@ -1633,7 +1633,10 @@ mod tests {
             integration_stage.wait_reason.as_deref(),
             Some("等待支付网关组")
         );
-        assert_eq!(integration_stage.wait_workdays(day(6)), 3);
+        assert_eq!(
+            integration_stage.wait_workdays(day(6), &WorkCalendar::weekday_only(), ProjectId(1)),
+            3
+        );
         assert_eq!(
             waiting
                 .milestone(MilestoneKey::TestSubmit)
@@ -1657,7 +1660,10 @@ mod tests {
         assert_eq!(integration_stage.state(), StageState::InProgress);
         assert_eq!(integration_stage.started_date(), Some(day(6)));
         // Ready on day 3, started on day 6: only days 4 and 5 were waiting days.
-        assert_eq!(integration_stage.wait_workdays(day(6)), 2);
+        assert_eq!(
+            integration_stage.wait_workdays(day(6), &WorkCalendar::weekday_only(), ProjectId(1)),
+            2
+        );
 
         // Complete the remaining stages through release.
         let test = stage_id(StageKey::Test)?;
@@ -2314,7 +2320,10 @@ mod tests {
             .find(|s| s.stage_key == StageKey::Dev)
             .ok_or("dev stage")?;
         assert_eq!(dev_stage.ready_date(), Some(day(4)));
-        assert_eq!(dev_stage.wait_workdays(day(5)), 0);
+        assert_eq!(
+            dev_stage.wait_workdays(day(5), &WorkCalendar::weekday_only(), ProjectId(1)),
+            0
+        );
 
         let resynced = task_repo.update_stage(
             task.id,
@@ -2333,7 +2342,10 @@ mod tests {
             .find(|s| s.stage_key == StageKey::Dev)
             .ok_or("dev stage")?;
         assert_eq!(dev_stage.ready_date(), Some(day(3)));
-        assert_eq!(dev_stage.wait_workdays(day(5)), 1);
+        assert_eq!(
+            dev_stage.wait_workdays(day(5), &WorkCalendar::weekday_only(), ProjectId(1)),
+            1
+        );
         Ok(())
     }
 
@@ -2481,7 +2493,10 @@ mod tests {
             .ok_or("dev stage")?;
         assert_eq!(dev_stage.wait_reason.as_deref(), Some("等待发布窗口"));
         assert_eq!(dev_stage.started_date(), Some(day(4)));
-        assert_eq!(dev_stage.wait_workdays(day(5)), 1);
+        assert_eq!(
+            dev_stage.wait_workdays(day(5), &WorkCalendar::weekday_only(), ProjectId(1)),
+            1
+        );
 
         // A stage without a wait record cannot be edited through this path.
         let rejected = task_repo.update_stage_wait(

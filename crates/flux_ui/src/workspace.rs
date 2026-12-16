@@ -1,17 +1,24 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
-use flux_config::{AppConfig, AppState, FontSizePreset, ThemeMode, WindowGeometry};
-use flux_core::{
-    AppPaths, GROUP_COLORS, GanttTask, NewProject, NewTask, PROJECT_COLORS, Project, ProjectId,
-    ProjectTaskSummary, SimpleDate, StageAction, StageId, StageKey, StageState, TaskGroup,
-    TaskGroupId, TaskId, TaskPriority, TaskStatus, UpdateProject, UpdateStage, UpdateStagePlan,
-    UpdateStageWait, UpdateTask, format_assignees, now_unix_seconds, parse_assignees,
-    unix_day_start,
+use flux_calendar::sync_subscription;
+use flux_config::{
+    AppConfig, AppState, CalendarSubscription, CalendarSubscriptionRole, FontSizePreset, ThemeMode,
+    WindowGeometry,
 };
-use flux_storage::{Database, ProjectRepository, TaskRepository};
+use flux_core::{
+    AppPaths, GROUP_COLORS, GanttTask, NewProject, NewTask, OverrideEffect, PROJECT_COLORS,
+    Project, ProjectId, ProjectTaskSummary, SimpleDate, StageAction, StageId, StageKey, StageState,
+    TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStatus, UpdateProject, UpdateStage,
+    UpdateStagePlan, UpdateStageWait, UpdateTask, WorkCalendar, WorkScope, WorkdayOverride,
+    format_assignees, now_unix_seconds, parse_assignees, unix_day_start,
+};
+use flux_storage::{
+    CalendarRepository, CalendarSyncState, Database, ProjectRepository, TaskRepository,
+};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString, Subscription,
@@ -474,6 +481,14 @@ pub struct WorkspaceView {
     pub(crate) filter_risky_only: bool,
     pub(crate) filter_menu_open: Option<Point<Pixels>>,
     pub(crate) confirm_dialog: Option<ConfirmDialog>,
+    calendar_repo: CalendarRepository,
+    pub(crate) calendar: Arc<WorkCalendar>,
+    pub(crate) calendar_overrides: Vec<WorkdayOverride>,
+    pub(crate) calendar_sync_states: HashMap<String, CalendarSyncState>,
+    pub(crate) calendar_name_input: Entity<TextInput>,
+    pub(crate) calendar_url_input: Entity<TextInput>,
+    pub(crate) calendar_form_error: Option<String>,
+    pub(crate) calendar_syncing: bool,
     pub(crate) config: AppConfig,
     pub(crate) settings_open: bool,
     pub(crate) settings_tab: SettingsTab,
@@ -526,6 +541,8 @@ impl WorkspaceView {
             .as_deref()
             .map_or(TimelineScale::Day, TimelineScale::parse);
         let calendar_only = state.calendar_only.unwrap_or(false);
+        let calendar_name_input = cx.new(|cx| TextInput::new("订阅名称（如：中国法定节假日）", cx));
+        let calendar_url_input = cx.new(|cx| TextInput::new("https://… 或本地 .ics 文件路径", cx));
         let search_input = cx.new(|cx| TextInput::new("搜索任务…", cx));
         let mut search_subscriptions = Vec::new();
         search_subscriptions.push(cx.observe(&search_input, |this, input, cx| {
@@ -544,6 +561,7 @@ impl WorkspaceView {
                 }
             }
         }));
+        let calendar_repo = CalendarRepository::new(db.clone());
         let view = Self {
             project_repo: ProjectRepository::new(db.clone()),
             task_repo: TaskRepository::new(db),
@@ -606,6 +624,14 @@ impl WorkspaceView {
             filter_risky_only: false,
             filter_menu_open: None,
             confirm_dialog: None,
+            calendar_repo,
+            calendar: Arc::new(WorkCalendar::weekday_only()),
+            calendar_overrides: Vec::new(),
+            calendar_sync_states: HashMap::new(),
+            calendar_name_input,
+            calendar_url_input,
+            calendar_form_error: None,
+            calendar_syncing: false,
             config,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
@@ -738,6 +764,8 @@ impl WorkspaceView {
     fn bootstrap_data(&self, cx: &mut Context<'_, Self>) {
         let project_repo = self.project_repo.clone();
         let task_repo = self.task_repo.clone();
+        let calendar_repo = self.calendar_repo.clone();
+        let calendar_config = self.config.clone();
         let preferred_id = self.state.last_project_id.map(ProjectId);
 
         cx.spawn(async move |this, cx| {
@@ -756,27 +784,48 @@ impl WorkspaceView {
                         ),
                         None => (Vec::new(), Vec::new()),
                     };
+                    let events = calendar_repo.load_events()?;
+                    let overrides = calendar_repo.load_overrides()?;
+                    let sync_states = calendar_repo.load_sync_states()?;
+                    let filtered = filter_calendar_events(events, &calendar_config);
+                    let calendar = WorkCalendar::new(filtered, overrides.clone());
                     Ok::<_, flux_storage::StorageError>((
                         projects,
                         summaries,
                         selected_id,
                         tasks,
                         groups,
+                        calendar,
+                        overrides,
+                        sync_states,
                     ))
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 match loaded {
-                    Ok((projects, summaries, selected_id, tasks, groups)) => {
+                    Ok((
+                        projects,
+                        summaries,
+                        selected_id,
+                        tasks,
+                        groups,
+                        calendar,
+                        overrides,
+                        sync_states,
+                    )) => {
                         this.projects = projects;
                         this.project_summaries = summaries;
                         this.selected_project_id = selected_id;
                         this.tasks = tasks;
                         this.task_groups = groups;
+                        this.calendar = Arc::new(calendar);
+                        this.calendar_overrides = overrides;
+                        this.calendar_sync_states = sync_states;
                         this.selected_task_ids.clear();
                         this.status_message = None;
                         this.scroll_timeline_to_default();
+                        this.sync_calendars(false, cx);
                     }
                     Err(err) => {
                         error!(error = %err, "failed to load projects from sqlite");
@@ -787,6 +836,312 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    /// Returns the calendar scope used for a task (project + task overrides).
+    pub(crate) fn scope_for_task(task: &GanttTask) -> WorkScope {
+        WorkScope::task(task.project_id, task.id)
+    }
+
+    /// Returns the calendar scope for a task id, falling back to the selected project.
+    pub(crate) fn scope_for_task_id(&self, task_id: TaskId) -> WorkScope {
+        self.tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .map_or_else(
+                || WorkScope::project(self.selected_project_id.unwrap_or(ProjectId(0))),
+                |task| WorkScope::task(task.project_id, task.id),
+            )
+    }
+
+    /// Reloads cached calendar events, overrides, and sync states from SQLite.
+    pub(crate) fn reload_calendar(&mut self, cx: &mut Context<'_, Self>) {
+        let repo = self.calendar_repo.clone();
+        let config = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let events = repo.load_events()?;
+                    let overrides = repo.load_overrides()?;
+                    let sync_states = repo.load_sync_states()?;
+                    let filtered = filter_calendar_events(events, &config);
+                    let calendar = WorkCalendar::new(filtered, overrides.clone());
+                    Ok::<_, flux_storage::StorageError>((calendar, overrides, sync_states))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match loaded {
+                    Ok((calendar, overrides, sync_states)) => {
+                        this.calendar = Arc::new(calendar);
+                        this.calendar_overrides = overrides;
+                        this.calendar_sync_states = sync_states;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to reload calendar data");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn subscription_needs_sync(&self, subscription_id: &str, now: i64) -> bool {
+        match self.calendar_sync_states.get(subscription_id) {
+            None => true,
+            Some(state) => {
+                state.last_synced_at <= 0 || now.saturating_sub(state.last_synced_at) >= 86_400
+            }
+        }
+    }
+
+    /// Synchronizes enabled calendar subscriptions in the background.
+    ///
+    /// When `force` is `false`, only subscriptions that have never synced or
+    /// whose cache is older than 24 hours are refreshed.
+    pub(crate) fn sync_calendars(&mut self, force: bool, cx: &mut Context<'_, Self>) {
+        if self.calendar_syncing || self.config.calendar_subscriptions.is_empty() {
+            return;
+        }
+        let now = now_unix_seconds();
+        let subscriptions: Vec<CalendarSubscription> = self
+            .config
+            .calendar_subscriptions
+            .iter()
+            .filter(|subscription| subscription.enabled)
+            .filter(|subscription| force || self.subscription_needs_sync(&subscription.id, now))
+            .cloned()
+            .collect();
+        if subscriptions.is_empty() {
+            return;
+        }
+        self.calendar_syncing = true;
+        cx.notify();
+        let repo = self.calendar_repo.clone();
+        let today = SimpleDate::today();
+        let window_start =
+            SimpleDate::new(today.year() - 1, 1, 1).unwrap_or_else(|| today.add_days(-366));
+        let window_end =
+            SimpleDate::new(today.year() + 2, 12, 31).unwrap_or_else(|| today.add_days(730));
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    for subscription in &subscriptions {
+                        match sync_subscription(subscription, window_start, window_end) {
+                            Ok(events) => {
+                                if let Err(err) =
+                                    repo.replace_subscription_events(&subscription.id, &events)
+                                {
+                                    error!(error = %err, subscription = %subscription.id, "failed to cache calendar events");
+                                    let _ = repo.record_sync_error(&subscription.id, &err.to_string());
+                                } else if let Err(err) =
+                                    repo.record_sync_success(&subscription.id, now)
+                                {
+                                    error!(error = %err, subscription = %subscription.id, "failed to record calendar sync state");
+                                }
+                            }
+                            Err(err) => {
+                                let message = err.to_string();
+                                error!(error = %message, subscription = %subscription.id, "calendar subscription sync failed");
+                                let _ = repo.record_sync_error(&subscription.id, &message);
+                            }
+                        }
+                    }
+                    let events = repo.load_events()?;
+                    let overrides = repo.load_overrides()?;
+                    let sync_states = repo.load_sync_states()?;
+                    Ok::<_, flux_storage::StorageError>((events, overrides, sync_states))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.calendar_syncing = false;
+                match result {
+                    Ok((events, overrides, sync_states)) => {
+                        let filtered = filter_calendar_events(events, &this.config);
+                        this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
+                        this.calendar_overrides = overrides;
+                        this.calendar_sync_states = sync_states;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to reload calendar after sync");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Adds a calendar subscription from the Settings form.
+    pub(crate) fn add_calendar_subscription(&mut self, cx: &mut Context<'_, Self>) {
+        let name = self.calendar_name_input.read(cx).value().trim().to_string();
+        let url = self.calendar_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.calendar_form_error = Some("请填写 .ics 地址或本地文件路径".into());
+            cx.notify();
+            return;
+        }
+        let name = if name.is_empty() {
+            "未命名日历".to_string()
+        } else {
+            name
+        };
+        let mut suffix = 0_u32;
+        let mut id = format!("sub-{}", now_unix_seconds());
+        while self
+            .config
+            .calendar_subscriptions
+            .iter()
+            .any(|subscription| subscription.id == id)
+        {
+            suffix = suffix.saturating_add(1);
+            id = format!("sub-{}-{suffix}", now_unix_seconds());
+        }
+        self.config
+            .calendar_subscriptions
+            .push(CalendarSubscription::new(id, name, url));
+        self.calendar_name_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.calendar_url_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.calendar_form_error = None;
+        self.persist_config(cx);
+        self.sync_calendars(true, cx);
+        cx.notify();
+    }
+
+    /// Removes a calendar subscription and its cached events.
+    pub(crate) fn remove_calendar_subscription(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let id = id.to_string();
+        self.config
+            .calendar_subscriptions
+            .retain(|subscription| subscription.id != id);
+        self.calendar_sync_states.remove(&id);
+        self.persist_config(cx);
+        let repo = self.calendar_repo.clone();
+        cx.spawn(async move |_this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move { repo.remove_subscription_events(&id) })
+                .await;
+        })
+        .detach();
+        self.reload_calendar(cx);
+        cx.notify();
+    }
+
+    /// Enables or disables a calendar subscription.
+    pub(crate) fn toggle_calendar_subscription(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        if let Some(subscription) = self
+            .config
+            .calendar_subscriptions
+            .iter_mut()
+            .find(|subscription| subscription.id == id)
+        {
+            subscription.enabled = !subscription.enabled;
+            let enabled = subscription.enabled;
+            self.persist_config(cx);
+            self.reload_calendar(cx);
+            if enabled {
+                self.sync_calendars(false, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Cycles the default event role of a subscription (rest → work → display).
+    pub(crate) fn cycle_calendar_subscription_role(
+        &mut self,
+        id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(subscription) = self
+            .config
+            .calendar_subscriptions
+            .iter_mut()
+            .find(|subscription| subscription.id == id)
+        {
+            subscription.role = match subscription.role {
+                CalendarSubscriptionRole::Rest => CalendarSubscriptionRole::Work,
+                CalendarSubscriptionRole::Work => CalendarSubscriptionRole::Display,
+                CalendarSubscriptionRole::Display => CalendarSubscriptionRole::Rest,
+            };
+            self.persist_config(cx);
+            self.sync_calendars(true, cx);
+            cx.notify();
+        }
+    }
+
+    /// Saves a task-level manual workday override and refreshes the calendar.
+    pub(crate) fn add_task_override(
+        &mut self,
+        task_id: TaskId,
+        effect: OverrideEffect,
+        start: SimpleDate,
+        end: SimpleDate,
+        note: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .map(|task| task.project_id)
+            .or(self.selected_project_id)
+        else {
+            return;
+        };
+        self.date_cell_menu = None;
+        let repo = self.calendar_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    repo.add_override(Some(project_id), Some(task_id), start, end, effect, &note)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.status_message = None;
+                        this.reload_calendar(cx);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to add workday override");
+                        this.status_message = Some("保存工作日覆盖失败，请重试".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Deletes a manual workday override and refreshes the calendar.
+    pub(crate) fn delete_workday_override(&mut self, id: i64, cx: &mut Context<'_, Self>) {
+        let repo = self.calendar_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { repo.delete_override(id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = result {
+                    error!(error = %err, "failed to delete workday override");
+                    this.status_message = Some("删除工作日覆盖失败，请重试".into());
+                } else {
+                    this.reload_calendar(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn selected_project(&self) -> Option<&Project> {
@@ -1531,6 +1886,10 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.date_cell_menu = None;
+        let planned_end = planned_end.map(|date| {
+            let scope = self.scope_for_task_id(task_id);
+            self.calendar.next_workday_on_or_after(date, scope)
+        });
         if planned_end.is_some() {
             self.selected_task_id = Some(task_id);
         }
@@ -2334,6 +2693,7 @@ impl WorkspaceView {
         };
 
         let mut payload = update_payload_from(&existing);
+        let scope = WorkScope::task(existing.project_id, task_id);
 
         match field {
             DateField::ExpectedLaunch => {
@@ -2344,9 +2704,10 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                payload.start_date = date;
-                if payload.end_date < date {
-                    payload.end_date = date;
+                let snapped = self.calendar.next_workday_on_or_after(date, scope);
+                payload.start_date = snapped;
+                if payload.end_date < snapped {
+                    payload.end_date = snapped;
                 }
             }
             DateField::EndDate => {
@@ -2359,7 +2720,13 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                payload.end_date = date;
+                let snapped = self.calendar.prev_workday_on_or_before(date, scope);
+                if snapped < payload.start_date {
+                    self.status_message = Some("结束日期不能早于开始日期（已跳过非工作日）".into());
+                    cx.notify();
+                    return;
+                }
+                payload.end_date = snapped;
             }
         }
 
@@ -2886,7 +3253,9 @@ impl WorkspaceView {
             stage_label: stage.stage_key.label().to_string(),
             ready_date,
             started_date: stage.started_date(),
-            wait_days: stage.wait_workdays(today).max(0),
+            wait_days: stage
+                .wait_workdays(today, &self.calendar, task.project_id)
+                .max(0),
             input,
             _subscription: subscription,
         });
@@ -4711,23 +5080,41 @@ impl WorkspaceView {
         if let Some(mut drag) = self.bar_drag {
             let day_width = self.day_width();
             let delta_days = ((current_x - drag.start_x) / day_width).round() as i64;
+            let calendar = Arc::clone(&self.calendar);
+            let scope = self.scope_for_task_id(drag.task_id);
+            let duration_workdays = calendar
+                .workdays_inclusive(drag.original_start, drag.original_end, scope)
+                .max(1);
             let (start, end) = match drag.mode {
-                BarDragMode::Move => (
-                    drag.original_start.add_days(delta_days),
-                    drag.original_end.add_days(delta_days),
-                ),
-                BarDragMode::ResizeStart => (
-                    drag.original_start
+                BarDragMode::Move => {
+                    let raw_start = drag.original_start.add_days(delta_days);
+                    let snapped_start = calendar.next_workday_on_or_after(raw_start, scope);
+                    let snapped_end =
+                        calendar.shift_workdays(snapped_start, duration_workdays - 1, scope);
+                    (snapped_start, snapped_end.max(snapped_start))
+                }
+                BarDragMode::ResizeStart => {
+                    let raw = drag
+                        .original_start
                         .add_days(delta_days)
-                        .min(drag.original_end),
-                    drag.original_end,
-                ),
-                BarDragMode::ResizeEnd => (
-                    drag.original_start,
-                    drag.original_end
+                        .min(drag.original_end);
+                    let mut snapped = calendar.next_workday_on_or_after(raw, scope);
+                    if snapped > drag.original_end {
+                        snapped = drag.original_end;
+                    }
+                    (snapped, drag.original_end)
+                }
+                BarDragMode::ResizeEnd => {
+                    let raw = drag
+                        .original_end
                         .add_days(delta_days)
-                        .max(drag.original_start),
-                ),
+                        .max(drag.original_start);
+                    let mut snapped = calendar.prev_workday_on_or_before(raw, scope);
+                    if snapped < drag.original_start {
+                        snapped = drag.original_start;
+                    }
+                    (drag.original_start, snapped)
+                }
             };
             if start != drag.current_start || end != drag.current_end {
                 drag.current_start = start;
@@ -4741,10 +5128,19 @@ impl WorkspaceView {
             let delta_days = ((current_x - drag.start_x) / self.day_width()).round() as i64;
             let (timeline_start, total_days) = self.compute_timeline_window();
             let max_offset = i64::try_from(total_days.saturating_sub(1)).unwrap_or(0);
-            let next_date = drag
+            let max_date = timeline_start.add_days(max_offset);
+            let raw_date = drag
                 .original_date
                 .add_days(delta_days)
-                .clamp(timeline_start, timeline_start.add_days(max_offset));
+                .clamp(timeline_start, max_date);
+            let scope = self.scope_for_task_id(drag.task_id);
+            let mut next_date = self.calendar.next_workday_on_or_after(raw_date, scope);
+            if next_date > max_date {
+                next_date = self
+                    .calendar
+                    .prev_workday_on_or_before(max_date, scope)
+                    .max(timeline_start);
+            }
             if next_date != drag.current_date {
                 drag.current_date = next_date;
                 self.expected_marker_drag = Some(drag);
@@ -5376,6 +5772,22 @@ impl Render for WorkspaceView {
                 })
             })
     }
+}
+
+fn filter_calendar_events(
+    events: Vec<flux_core::CalendarEventRange>,
+    config: &AppConfig,
+) -> Vec<flux_core::CalendarEventRange> {
+    let enabled: Vec<&str> = config
+        .calendar_subscriptions
+        .iter()
+        .filter(|subscription| subscription.enabled)
+        .map(|subscription| subscription.id.as_str())
+        .collect();
+    events
+        .into_iter()
+        .filter(|event| enabled.contains(&event.subscription_id.as_str()))
+        .collect()
 }
 
 fn noon_timestamp(date: SimpleDate) -> i64 {

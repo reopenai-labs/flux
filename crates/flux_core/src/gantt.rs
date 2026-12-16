@@ -207,14 +207,15 @@ pub struct GanttTask {
 }
 
 impl GanttTask {
-    /// Inclusive duration in workdays (Monday–Friday, excluding weekends).
+    /// Inclusive duration in effective workdays, resolved through the shared
+    /// [`crate::WorkCalendar`] (weekends, holidays and declared overtime days).
     ///
     /// Both `start_date` and `end_date` are included, so a task starting and
-    /// ending on the same workday spans one workday. Weekends are excluded
-    /// from the statistic, while the Gantt bar itself stays calendar-continuous.
-    pub fn duration_workdays(&self) -> i64 {
+    /// ending on the same workday spans one workday.
+    pub fn duration_workdays(&self, calendar: &crate::WorkCalendar) -> i64 {
         let end = self.end_date.max(self.start_date);
-        self.start_date.workdays_inclusive(end)
+        let scope = crate::WorkScope::task(self.project_id, self.id);
+        calendar.workdays_inclusive(self.start_date, end, scope)
     }
 
     /// Returns `true` when the scheduled end date exceeds the expected launch date.

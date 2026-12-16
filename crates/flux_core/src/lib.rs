@@ -1,3 +1,4 @@
+pub mod calendar;
 pub mod date;
 pub mod error;
 pub mod gantt;
@@ -5,6 +6,10 @@ pub mod paths;
 pub mod pipeline;
 pub mod project;
 
+pub use calendar::{
+    CalendarEventRange, CalendarEventRole, CalendarSpan, CalendarSpanKind, DayKind, OverrideEffect,
+    WorkCalendar, WorkScope, WorkdayOverride,
+};
 pub use date::SimpleDate;
 pub use error::CoreError;
 pub use gantt::{

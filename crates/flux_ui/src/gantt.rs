@@ -1,9 +1,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use flux_core::{
-    ExpectedDeliveryStatus, GROUP_COLORS, GanttTask, Project, SimpleDate, StageKey, StageState,
-    TaskGroup, TaskId, TaskPriority, format_assignees,
+    CalendarSpan, CalendarSpanKind, DayKind, ExpectedDeliveryStatus, GROUP_COLORS, GanttTask,
+    OverrideEffect, Project, ProjectId, SimpleDate, StageKey, StageState, TaskGroup, TaskId,
+    TaskPriority, WorkCalendar, WorkScope, format_assignees,
 };
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString,
@@ -25,6 +27,8 @@ const GROUP_HEADER_HEIGHT: f32 = 28.0;
 const GROUP_MARGIN_Y: f32 = 5.0;
 const GROUP_BOTTOM_PAD: f32 = 0.0;
 const MILESTONE_TRACK_HEIGHT: f32 = 20.0;
+/// Fixed height of the always-visible footer calendar track.
+const CALENDAR_TRACK_HEIGHT: f32 = 20.0;
 
 fn header_height_with_track(has_track: bool) -> f32 {
     HEADER_HEIGHT
@@ -318,7 +322,14 @@ pub(crate) fn render_gantt(
             el.child(render_duplicate_task_dialog(prompt, theme, cx))
         })
         .when_some(view.stage_editor.as_ref(), |el, editor| {
-            el.child(render_stage_editor(editor, theme, cx))
+            let project_id = view.selected_project_id.unwrap_or(ProjectId(0));
+            el.child(render_stage_editor(
+                editor,
+                &view.calendar,
+                project_id,
+                theme,
+                cx,
+            ))
         })
         .when_some(view.stage_wait_editor.as_ref(), |el, editor| {
             el.child(render_stage_wait_editor(editor, theme, cx))
@@ -349,8 +360,16 @@ pub(crate) fn render_gantt(
                 let hovered_expected = view
                     .hovered_expected_stage
                     .and_then(|(task_id, stage_id)| (task_id == task.id).then_some(stage_id));
+                let hovered_date = timeline_date_at_x(
+                    view.timeline_origin_x.get(),
+                    f32::from(view.hover_anchor.x),
+                    timeline_start,
+                    day_width,
+                );
                 el.child(render_timeline_hover_card(
                     task,
+                    &view.calendar,
+                    hovered_date,
                     view.hover_anchor,
                     hovered_stage,
                     hovered_wait,
@@ -710,6 +729,8 @@ fn render_gantt_body(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     let today = SimpleDate::today();
+    let calendar = Arc::clone(&view.calendar);
+    let project_scope = WorkScope::project(view.selected_project_id.unwrap_or(ProjectId(0)));
     let total_timeline_width = f32_from_usize(total_days) * day_width;
     let visible_tasks = view.visible_tasks();
     let visual_blocks = build_visual_blocks(&visible_tasks, &view.task_groups);
@@ -732,7 +753,8 @@ fn render_gantt_body(
     } else {
         0.0
     };
-    let available_body_h = (window_height - 52.0 - status_banner_h - header_h - 14.0).max(0.0);
+    let available_body_h =
+        (window_height - 52.0 - status_banner_h - header_h - 14.0 - CALENDAR_TRACK_HEIGHT).max(0.0);
     let blank_rows = if filters_active {
         0
     } else if content_height + ROW_HEIGHT + 1.0 <= available_body_h {
@@ -826,6 +848,8 @@ fn render_gantt_body(
                                     today,
                                     timeline_scroll_left,
                                     release_milestone.as_ref(),
+                                    &calendar,
+                                    project_scope,
                                     theme,
                                 )),
                         ),
@@ -878,6 +902,8 @@ fn render_gantt_body(
                                             day_width,
                                             today,
                                             release_milestone.as_ref().map(|m| m.date),
+                                            &calendar,
+                                            project_scope,
                                             theme,
                                         )),
                                 ),
@@ -1134,6 +1160,15 @@ fn render_gantt_body(
                         )),
                 ),
         )
+        .child(render_calendar_track(
+            view,
+            timeline_start,
+            total_days,
+            day_width,
+            timeline_scroll_left,
+            pane_width,
+            theme,
+        ))
         .when(!view.calendar_only, |el| {
             el.child(
                 // Soft left-edge shadow cast from the data table onto the calendar pane.
@@ -1483,13 +1518,9 @@ fn render_table_group_box(
                 .hover(move |s| s.bg(group_color.opacity(0.22)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.listener(move |this, _event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        if event.click_count >= 2 {
-                            this.begin_rename_group(group_id, window, cx);
-                        } else {
-                            this.select_group_tasks(group_id, cx);
-                        }
+                        this.begin_rename_group(group_id, window, cx);
                     }),
                 )
                 .on_mouse_down(
@@ -3453,17 +3484,231 @@ fn render_header_context_menu(
     .with_priority(3)
 }
 
+#[derive(Clone)]
+enum OverrideAction {
+    Add {
+        effect: OverrideEffect,
+        start: SimpleDate,
+        end: SimpleDate,
+        note: String,
+    },
+    Delete(i64),
+}
+
+struct OverrideMenuItem {
+    id: u64,
+    text: String,
+    dot: Hsla,
+    color: Hsla,
+    action: OverrideAction,
+}
+
+fn build_override_menu_items(
+    view: &WorkspaceView,
+    project_id: ProjectId,
+    task_id: TaskId,
+    date: SimpleDate,
+    theme: Theme,
+) -> (DayKind, Vec<OverrideMenuItem>) {
+    let project_scope = WorkScope::project(project_id);
+    let task_scope = WorkScope::task(project_id, task_id);
+    let day_kind = view.calendar.day_kind(date, task_scope);
+    let mut items = Vec::new();
+    if let Some(existing) = view.calendar.override_at(date, task_scope) {
+        let action_word = match existing.effect {
+            OverrideEffect::Work => "加班",
+            OverrideEffect::Rest => "休息",
+        };
+        let text = if existing.task_id == Some(task_id) {
+            format!("移除{action_word}")
+        } else if existing.project_id.is_some() {
+            format!("移除项目{action_word}")
+        } else {
+            format!("移除全局{action_word}")
+        };
+        items.push(OverrideMenuItem {
+            id: 1,
+            text,
+            dot: theme.text_muted,
+            color: theme.danger,
+            action: OverrideAction::Delete(existing.id),
+        });
+        return (day_kind, items);
+    }
+
+    items.push(OverrideMenuItem {
+        id: 1,
+        text: "将本日设为加班日".to_string(),
+        dot: theme.overtime.fill,
+        color: theme.text_primary,
+        action: OverrideAction::Add {
+            effect: OverrideEffect::Work,
+            start: date,
+            end: date,
+            note: "加班".to_string(),
+        },
+    });
+
+    let search_start = date.add_days(-62);
+    let search_end = date.add_days(62);
+    let holiday_span = view
+        .calendar
+        .spans_in(search_start, search_end, project_scope)
+        .into_iter()
+        .find(|span| {
+            matches!(
+                span.kind,
+                CalendarSpanKind::Holiday | CalendarSpanKind::ManualRest
+            ) && span.start <= date
+                && date <= span.end
+                && span.calendar_days() >= 2
+        });
+    if let Some(span) = holiday_span {
+        items.push(OverrideMenuItem {
+            id: 2,
+            text: format!(
+                "整个「{}」设为加班日（{}–{}）",
+                span.name,
+                span.start.format_short(),
+                span.end.format_short()
+            ),
+            dot: theme.overtime.fill,
+            color: theme.text_primary,
+            action: OverrideAction::Add {
+                effect: OverrideEffect::Work,
+                start: span.start,
+                end: span.end,
+                note: format!("{}加班", span.name),
+            },
+        });
+    } else if date.weekday_monday_zero() >= 5 {
+        let saturday = date.add_days(-i64::from(date.weekday_monday_zero() - 5));
+        let sunday = saturday.add_days(1);
+        items.push(OverrideMenuItem {
+            id: 2,
+            text: format!(
+                "本周末设为加班日（{}–{}）",
+                saturday.format_short(),
+                sunday.format_short()
+            ),
+            dot: theme.overtime.fill,
+            color: theme.text_primary,
+            action: OverrideAction::Add {
+                effect: OverrideEffect::Work,
+                start: saturday,
+                end: sunday,
+                note: "周末加班".to_string(),
+            },
+        });
+    }
+
+    let is_already_rest = matches!(
+        day_kind,
+        DayKind::Holiday { .. } | DayKind::Weekend | DayKind::ManualRest { .. }
+    );
+    if !is_already_rest {
+        items.push(OverrideMenuItem {
+            id: 3,
+            text: "将本日设为休息日".to_string(),
+            dot: theme.holiday.fill,
+            color: theme.text_primary,
+            action: OverrideAction::Add {
+                effect: OverrideEffect::Rest,
+                start: date,
+                end: date,
+                note: "休息".to_string(),
+            },
+        });
+    }
+    (day_kind, items)
+}
+
+fn render_override_menu_rows(
+    view: &WorkspaceView,
+    project_id: ProjectId,
+    task_id: TaskId,
+    date: SimpleDate,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> (DayKind, Vec<Stateful<Div>>) {
+    let (day_kind, items) = build_override_menu_items(view, project_id, task_id, date, theme);
+    let rows = items
+        .into_iter()
+        .map(|item| {
+            let action = item.action;
+            div()
+                .id(("override-menu-item", item.id))
+                .h(px(28.0))
+                .px_2()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(theme.font_px(12.0))
+                .text_color(item.color)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        this.date_cell_menu = None;
+                        match &action {
+                            OverrideAction::Add {
+                                effect,
+                                start,
+                                end,
+                                note,
+                            } => this.add_task_override(
+                                task_id,
+                                *effect,
+                                *start,
+                                *end,
+                                note.clone(),
+                                cx,
+                            ),
+                            OverrideAction::Delete(id) => {
+                                this.delete_workday_override(*id, cx);
+                            }
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(item.dot),
+                )
+                .child(div().min_w_0().truncate().child(item.text))
+        })
+        .collect();
+    (day_kind, rows)
+}
+
 fn render_date_cell_menu(
     view: &WorkspaceView,
     menu: DateCellMenu,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
-    let stages = view
-        .tasks
-        .iter()
-        .find(|task| task.id == menu.task_id)
-        .map_or_else(Vec::new, |task| task.stages.clone());
+    let task = view.tasks.iter().find(|task| task.id == menu.task_id);
+    let stages = task.map_or_else(Vec::new, |task| task.stages.clone());
+    let project_id = task.map_or_else(
+        || view.selected_project_id.unwrap_or(ProjectId(0)),
+        |task| task.project_id,
+    );
+    let task_scope = WorkScope::task(project_id, menu.task_id);
+    let planned_date = view
+        .calendar
+        .next_workday_on_or_after(menu.date, task_scope);
+    let snap_note = (planned_date != menu.date).then(|| {
+        format!(
+            "本日为非工作日，期望交付将顺延至 {}",
+            planned_date.format_iso()
+        )
+    });
 
     let rows: Vec<Stateful<Div>> = stages
         .iter()
@@ -3473,27 +3718,28 @@ fn render_date_cell_menu(
             let color: Hsla = theme.stage_pair(stage.stage_key).text;
             let skipped = stage.skipped;
             let current = stage.planned_end;
-            let same_day = current == Some(menu.date);
+            let same_day = current == Some(planned_date);
             let (text, text_color, action_date, clickable) = if skipped {
                 (format!("{label} · 已跳过"), theme.text_muted, None, false)
             } else if same_day {
-                (format!("删除「{label}」期望交付"), theme.danger, None, true)
-            } else if let Some(existing) = current {
                 (
-                    format!(
-                        "将「{label}」从 {} 改到 {}",
-                        existing.format_short(),
-                        menu.date.format_short()
-                    ),
+                    format!("删除「{label}」本日期望交付"),
+                    theme.danger,
+                    None,
+                    true,
+                )
+            } else if current.is_some() {
+                (
+                    format!("将「{label}」期望交付改到本日"),
                     theme.text_primary,
-                    Some(menu.date),
+                    Some(planned_date),
                     true,
                 )
             } else {
                 (
-                    format!("设置「{label}」期望交付为 {}", menu.date.format_short()),
+                    format!("设置「{label}」期望交付为本日"),
                     theme.text_primary,
-                    Some(menu.date),
+                    Some(planned_date),
                     true,
                 )
             };
@@ -3533,13 +3779,16 @@ fn render_date_cell_menu(
         })
         .collect();
 
+    let (day_kind, override_rows) =
+        render_override_menu_rows(view, project_id, menu.task_id, menu.date, theme, cx);
+
     deferred(
         anchored()
             .position(menu.position)
             .snap_to_window_with_margin(px(8.0))
             .child(
                 div()
-                    .w(px(256.0))
+                    .w(px(276.0))
                     .p_1()
                     .rounded(px(10.0))
                     .bg(theme.surface_elevated)
@@ -3564,10 +3813,24 @@ fn render_date_cell_menu(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(theme.font_px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_muted)
-                                    .child(format!("期望交付 · {}", menu.date.format_iso())),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(menu.date.format_iso()),
+                                    )
+                                    .when_some(snap_note.clone(), |el, note| {
+                                        el.child(
+                                            div()
+                                                .text_size(theme.font_px(10.5))
+                                                .text_color(theme.holiday.text)
+                                                .child(note),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -3591,7 +3854,18 @@ fn render_date_cell_menu(
                                     .child("×"),
                             ),
                     )
-                    .children(rows),
+                    .children(rows)
+                    .child(div().mx_1().my_0p5().h(px(1.0)).bg(theme.grid_line))
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child(format!("工作日历 · {}", day_kind.label())),
+                    )
+                    .children(override_rows),
             ),
     )
     .with_priority(3)
@@ -3794,8 +4068,15 @@ fn render_task_context_menu(
         })
     };
 
+    let override_section = menu.from_timeline.then(|| {
+        let project_id = task.map_or_else(
+            || view.selected_project_id.unwrap_or(ProjectId(0)),
+            |task| task.project_id,
+        );
+        render_override_menu_rows(view, project_id, task_id, date, theme, cx)
+    });
     let mut panel = div()
-        .w(px(204.0))
+        .w(px(if menu.from_timeline { 268.0 } else { 204.0 }))
         .p_1()
         .rounded(px(10.0))
         .bg(theme.surface_elevated)
@@ -3815,12 +4096,27 @@ fn render_task_context_menu(
             div()
                 .px_2()
                 .py_1()
-                .min_w_0()
-                .truncate()
-                .text_size(theme.font_px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_muted)
-                .child(title),
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child(title),
+                )
+                .when(menu.from_timeline, |el| {
+                    el.child(
+                        div()
+                            .text_size(theme.font_px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(date.format_iso()),
+                    )
+                }),
         );
 
     if let Some((stage_id, stage_label)) = clicked_stage {
@@ -3867,7 +4163,7 @@ fn render_task_context_menu(
         .when(menu.from_timeline, |el| {
             el.child(context_menu_action(
                 "ctx-set-delivery",
-                format!("在 {} 设置期望交付…", date.format_short()).into(),
+                "设置本日期望交付…".into(),
                 theme.text_primary,
                 theme,
                 cx,
@@ -3880,6 +4176,19 @@ fn render_task_context_menu(
                     );
                 },
             ))
+        })
+        .when_some(override_section, |el, (day_kind, override_rows)| {
+            el.child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child(format!("工作日历 · {}", day_kind.label())),
+                )
+                .children(override_rows)
         })
         .when(!menu.from_timeline, |el| {
             el.child(context_menu_action(
@@ -4486,6 +4795,8 @@ fn render_empty_timeline_row(
     day_width: f32,
     today: SimpleDate,
     release_date: Option<SimpleDate>,
+    calendar: &WorkCalendar,
+    project_scope: WorkScope,
     theme: Theme,
 ) -> Div {
     let release_color: Hsla = theme.release.fill;
@@ -4547,7 +4858,10 @@ fn render_empty_timeline_row(
             let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
             let is_today = date == today;
             let is_release = release_date == Some(date);
-            let is_weekend = date.is_weekend();
+            let day_kind = calendar.day_kind(date, project_scope);
+            let day_tint = (!is_today && !is_release)
+                .then(|| theme.day_kind_bg(&day_kind))
+                .flatten();
             let is_week_start = date.weekday_monday_zero() == 0;
 
             div()
@@ -4555,9 +4869,7 @@ fn render_empty_timeline_row(
                 .w(px(day_width))
                 .h_full()
                 .flex_shrink_0()
-                .when(is_weekend && !is_today && !is_release, |el| {
-                    el.bg(theme.weekend_bg)
-                })
+                .when_some(day_tint, gpui::Styled::bg)
                 .when(is_release && !is_today, |el| {
                     el.bg(release_color.opacity(0.045))
                 })
@@ -4603,6 +4915,8 @@ fn render_timeline_header(
     today: SimpleDate,
     timeline_scroll_left: f32,
     release: Option<&ProjectReleaseMilestone>,
+    calendar: &WorkCalendar,
+    project_scope: WorkScope,
     theme: Theme,
 ) -> Div {
     let month_spans = compute_month_spans(timeline_start, total_days);
@@ -4683,7 +4997,10 @@ fn render_timeline_header(
                 let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
                 let is_today = date == today;
                 let is_release = release.is_some_and(|m| m.date == date);
-                let is_weekend = date.is_weekend();
+                let day_kind = calendar.day_kind(date, project_scope);
+                let day_tint = (!is_today && !is_release)
+                    .then(|| theme.day_kind_bg(&day_kind))
+                    .flatten();
                 let wd = WEEKDAY_LABELS
                     .get(usize::from(date.weekday_monday_zero()))
                     .copied()
@@ -4697,9 +5014,7 @@ fn render_timeline_header(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(is_weekend && !is_today && !is_release, |el| {
-                        el.bg(theme.weekend_bg)
-                    })
+                    .when_some(day_tint, gpui::Styled::bg)
                     .when(is_release && !is_today, |el| {
                         el.bg(release_fill.opacity(0.08))
                     })
@@ -4725,10 +5040,16 @@ fn render_timeline_header(
                                 theme.on_accent
                             } else if is_release {
                                 release_text
-                            } else if is_weekend {
-                                theme.text_muted
                             } else {
-                                theme.text_primary
+                                match &day_kind {
+                                    DayKind::Weekend => theme.text_muted,
+                                    DayKind::Holiday { .. } | DayKind::ManualRest { .. } => {
+                                        theme.holiday.text
+                                    }
+                                    DayKind::MakeupWorkday { .. } => theme.makeup.text,
+                                    DayKind::Overtime { .. } => theme.overtime.text,
+                                    DayKind::Workday => theme.text_primary,
+                                }
                             })
                             .child(label),
                     )
@@ -5053,6 +5374,7 @@ fn render_timeline_row(
     let fills = if has_pipeline_segments {
         build_pipeline_fills(
             effective_task,
+            &view.calendar,
             bar_start_date,
             bar_left,
             visible_left,
@@ -5084,13 +5406,61 @@ fn render_timeline_row(
                 "{} → {} ({}天)",
                 drag.current_start.format_short(),
                 drag.current_end.format_short(),
-                drag.current_start.workdays_inclusive(drag.current_end)
+                view.calendar.workdays_inclusive(
+                    drag.current_start,
+                    drag.current_end,
+                    WorkspaceView::scope_for_task(task),
+                )
             )
         })
     };
 
     let inline_bar_label = !has_pipeline_segments && bar_width >= 88.0;
     let show_outside_title = has_pipeline_segments || !inline_bar_label;
+    let timeline_end =
+        timeline_start.add_days(i64::try_from(total_days.saturating_sub(1)).unwrap_or(0));
+    let task_override_overlays: Vec<Div> = view
+        .calendar_overrides
+        .iter()
+        .filter(|item| item.task_id == Some(task_id))
+        .filter_map(|item| {
+            let start = item.start.max(timeline_start);
+            let end = item.end.min(timeline_end);
+            if end < start {
+                return None;
+            }
+            let offset = timeline_start.days_between(start);
+            let days = start.days_between(end) + 1;
+            let (tint, strip) = match item.effect {
+                OverrideEffect::Work => (
+                    theme.overtime.fill.opacity(0.10),
+                    theme.overtime.fill.opacity(0.65),
+                ),
+                OverrideEffect::Rest => (
+                    theme.holiday.fill.opacity(0.10),
+                    theme.holiday.fill.opacity(0.65),
+                ),
+            };
+            Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(f32_from_i64(offset) * day_width))
+                    .w(px(f32_from_i64(days) * day_width))
+                    .h_full()
+                    .bg(tint)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.5))
+                            .bg(strip),
+                    ),
+            )
+        })
+        .collect();
     div()
         .id(("timeline-row", raw_id))
         .relative()
@@ -5129,6 +5499,7 @@ fn render_timeline_row(
                 this.open_task_context_menu(task_id, date, event.position, cx);
             }),
         )
+        .children(task_override_overlays)
         .child(
             div()
                 .id(("gantt-bar", raw_id))
@@ -5499,34 +5870,46 @@ fn expected_status_color_and_glow(
     }
 }
 
-fn expected_status_text(stage: &flux_core::TaskStage, today: SimpleDate) -> Option<String> {
-    let planned = stage.planned_end?;
-    match stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS) {
+fn expected_status_text(
+    stage: &flux_core::TaskStage,
+    today: SimpleDate,
+    calendar: &WorkCalendar,
+    project_id: ProjectId,
+) -> Option<String> {
+    stage.planned_end?;
+    match stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS, calendar, project_id) {
         ExpectedDeliveryStatus::NotSet | ExpectedDeliveryStatus::Skipped => None,
-        ExpectedDeliveryStatus::Pending => Some(format!("剩 {} 天", today.days_between(planned))),
-        ExpectedDeliveryStatus::NearDue => {
-            let days = today.days_between(planned);
-            Some(if days == 0 {
+        ExpectedDeliveryStatus::Pending | ExpectedDeliveryStatus::NearDue => {
+            let remaining = stage.delivery_remaining_workdays(today, calendar, project_id);
+            Some(if remaining == 0 {
                 "今日到期".to_string()
             } else {
-                format!("剩 {days} 天")
+                format!("剩 {remaining} 个工作日")
             })
         }
         ExpectedDeliveryStatus::Overdue => {
-            Some(format!("已延期 {} 天", planned.days_between(today)))
+            let late = stage
+                .delivery_overdue_workdays(today, calendar, project_id)
+                .max(1);
+            Some(format!("已延期 {late} 个工作日"))
         }
         ExpectedDeliveryStatus::DoneOnTime => {
-            let completed = stage.completed_date()?;
-            let early = completed.days_between(planned);
+            let early = stage
+                .delivery_completion_delta_workdays(calendar, project_id)
+                .unwrap_or(0);
             Some(if early > 0 {
-                format!("提前 {early} 天完成")
+                format!("提前 {early} 个工作日完成")
             } else {
                 "按期完成".to_string()
             })
         }
         ExpectedDeliveryStatus::DoneLate => {
-            let completed = stage.completed_date().unwrap_or(today);
-            Some(format!("延期 {} 天完成", planned.days_between(completed)))
+            let late = stage
+                .delivery_completion_delta_workdays(calendar, project_id)
+                .unwrap_or(0)
+                .saturating_neg()
+                .max(1);
+            Some(format!("延期 {late} 个工作日完成"))
         }
     }
 }
@@ -5566,7 +5949,12 @@ fn render_expected_delivery_markers(
         .filter_map(|(entry_index, (stage_index, display_date))| {
             let stage = task.stages.get(*stage_index)?;
             let planned = stage.planned_end?;
-            let status = stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS);
+            let status = stage.expected_delivery_status(
+                today,
+                EXPECTED_NEAR_DAYS,
+                &view.calendar,
+                task.project_id,
+            );
             let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
             let (status_color, glow) = expected_status_color_and_glow(status, stage_color, theme);
             let count = entries
@@ -5592,11 +5980,18 @@ fn render_expected_delivery_markers(
                 _ => 0.45,
             };
             let delay_days = match status {
-                ExpectedDeliveryStatus::Overdue => Some(planned.days_between(today).max(1)),
-                ExpectedDeliveryStatus::DoneLate => {
-                    let completed = stage.completed_date().unwrap_or(today);
-                    Some(planned.days_between(completed).max(1))
-                }
+                ExpectedDeliveryStatus::Overdue => Some(
+                    stage
+                        .delivery_overdue_workdays(today, &view.calendar, task.project_id)
+                        .max(1),
+                ),
+                ExpectedDeliveryStatus::DoneLate => Some(
+                    stage
+                        .delivery_completion_delta_workdays(&view.calendar, task.project_id)
+                        .unwrap_or(0)
+                        .saturating_neg()
+                        .max(1),
+                ),
                 _ => None,
             };
             let mut pin_head = if let Some(days) = delay_days {
@@ -5790,6 +6185,7 @@ fn stage_active_spans(
 #[allow(clippy::too_many_arguments)]
 fn build_pipeline_fills(
     task: &GanttTask,
+    calendar: &WorkCalendar,
     bar_start: SimpleDate,
     bar_left: f32,
     visible_left: f32,
@@ -5816,7 +6212,8 @@ fn build_pipeline_fills(
             // Geometry stays calendar-continuous across weekends; the label
             // reports workdays only.
             let calendar_days = stage.wait_calendar_days(today);
-            let workdays = stage.wait_workdays(today);
+            let workdays = stage.wait_workdays(today, calendar, task.project_id);
+            let rest_only = workdays <= 0;
             if calendar_days > 0 {
                 let left = f32_from_i64(bar_start.days_between(wait_start)) * day_width
                     + GANTT_BAR_PADDING_X
@@ -5847,13 +6244,20 @@ fn build_pipeline_fills(
                         .w(px(width))
                         .h(px(20.0))
                         .rounded(px(4.0))
-                        .bg(theme
-                            .warning
-                            .fill
-                            .opacity(if theme.is_dark { 0.16 } else { 0.12 }))
+                        .bg(theme.warning.fill.opacity(if rest_only {
+                            if theme.is_dark { 0.05 } else { 0.035 }
+                        } else if theme.is_dark {
+                            0.16
+                        } else {
+                            0.12
+                        }))
                         .border_1()
                         .border_dashed()
-                        .border_color(theme.warning.text.opacity(0.58))
+                        .border_color(theme.warning.text.opacity(if rest_only {
+                            0.26
+                        } else {
+                            0.58
+                        }))
                         .overflow_hidden()
                         .flex()
                         .items_center()
@@ -6075,6 +6479,279 @@ fn render_timeline_horizontal_scrollbar(
                         ),
                 ),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_calendar_track(
+    view: &WorkspaceView,
+    timeline_start: SimpleDate,
+    total_days: usize,
+    day_width: f32,
+    timeline_scroll_left: f32,
+    pane_width: f32,
+    theme: Theme,
+) -> Div {
+    let project_scope = WorkScope::project(view.selected_project_id.unwrap_or(ProjectId(0)));
+    let last_offset = i64::try_from(total_days.saturating_sub(1)).unwrap_or(0);
+    let timeline_end = timeline_start.add_days(last_offset);
+    let mut spans = view
+        .calendar
+        .spans_in(timeline_start, timeline_end, project_scope);
+    spans.extend(
+        view.calendar
+            .event_spans_in(timeline_start, timeline_end, project_scope),
+    );
+    spans.sort_by_key(|span| (span.start, span.end));
+
+    let total_w = f32_from_usize(total_days) * day_width;
+    let legend_item = |label: &'static str, color: Hsla, theme: Theme| {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().size(px(6.0)).rounded_full().bg(color))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(theme.font_px(10.0))
+                    .text_color(theme.text_secondary)
+                    .child(label),
+            )
+    };
+
+    div()
+        .h(px(CALENDAR_TRACK_HEIGHT))
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .when(!view.calendar_only, |el| {
+            el.child(
+                div()
+                    .w(px(pane_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(theme.surface)
+                    .border_t_1()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(theme.font_px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("节假日"),
+                    )
+                    .when(pane_width >= 300.0, |el| {
+                        el.child(legend_item("休", theme.holiday.fill, theme))
+                            .child(legend_item("班", theme.makeup.fill, theme))
+                            .child(legend_item("加班", theme.overtime.fill, theme))
+                    }),
+            )
+        })
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .bg(theme.sidebar)
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(timeline_scroll_left))
+                        .w(px(total_w))
+                        .h_full()
+                        .children(spans.iter().enumerate().filter_map(|(index, span)| {
+                            render_calendar_span(
+                                index,
+                                span,
+                                timeline_start,
+                                total_days,
+                                day_width,
+                                theme,
+                            )
+                        })),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_calendar_span(
+    index: usize,
+    span: &CalendarSpan,
+    timeline_start: SimpleDate,
+    total_days: usize,
+    day_width: f32,
+    theme: Theme,
+) -> Option<Stateful<Div>> {
+    let start_offset = timeline_start.days_between(span.start);
+    let end_offset = timeline_start.days_between(span.end);
+    let total = i64::try_from(total_days).unwrap_or(i64::MAX);
+    if end_offset < 0 || start_offset >= total {
+        return None;
+    }
+    let x = f32_from_i64(start_offset.max(0)) * day_width;
+    let width = (f32_from_i64(span.calendar_days()) * day_width).max(day_width);
+    let pair = theme.calendar_span_pair(span.kind);
+    let is_single = span.calendar_days() == 1;
+    let is_event = span.kind == CalendarSpanKind::Event;
+    let key = u64::try_from(index).unwrap_or(0);
+
+    let container = div()
+        .id(("calendar-span", key))
+        .absolute()
+        .top_0()
+        .left(px(x))
+        .w(px(width))
+        .h_full();
+
+    if day_width < 12.0 {
+        return Some(
+            container
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(5.0)).rounded_full().bg(pair.fill)),
+        );
+    }
+
+    if is_single {
+        let label = single_day_span_label(span, day_width);
+        return Some(
+            container.flex().items_center().justify_center().child(
+                div()
+                    .h(px(16.0))
+                    .px_1p5()
+                    .rounded_full()
+                    .when(is_event, |el| {
+                        el.border_1()
+                            .border_color(pair.text.opacity(0.65))
+                            .bg(theme.sidebar)
+                    })
+                    .when(!is_event, |el| el.bg(pair.fill))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .text_size(theme.font_px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_event { pair.text } else { theme.on_accent })
+                    .child(label),
+            ),
+        );
+    }
+
+    let line_left = day_width * 0.5;
+    let line_width = (width - day_width).max(0.0);
+    let node_size = 6.0_f32;
+    let node_top = (CALENDAR_TRACK_HEIGHT - node_size) * 0.5 - 0.5;
+    let line_top = node_top + node_size * 0.5 - 0.75;
+    let start_node_left = line_left - node_size * 0.5;
+    let end_node_left = width - day_width * 0.5 - node_size * 0.5;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let max_chars = (((width - 26.0) / 11.0).max(1.0)) as usize;
+    let show_label = width >= 56.0;
+    let label = shorten_chars(&span.name, max_chars.max(2));
+    let mut view_el = container.child(
+        div()
+            .absolute()
+            .top(px(line_top))
+            .left(px(line_left))
+            .w(px(line_width))
+            .h(px(1.5))
+            .rounded_full()
+            .bg(pair.fill.opacity(0.55)),
+    );
+    for node_left in [start_node_left, end_node_left] {
+        view_el = view_el.child(
+            div()
+                .absolute()
+                .top(px(node_top))
+                .left(px(node_left))
+                .size(px(node_size))
+                .rounded_full()
+                .bg(pair.fill)
+                .border_1()
+                .border_color(theme.sidebar),
+        );
+    }
+    if show_label {
+        view_el = view_el.child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .px_1()
+                        .py(px(0.5))
+                        .rounded(px(3.0))
+                        .bg(theme.sidebar)
+                        .whitespace_nowrap()
+                        .text_size(theme.font_px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pair.text)
+                        .child(label),
+                ),
+        );
+    }
+    Some(view_el)
+}
+
+fn single_day_span_label(span: &CalendarSpan, day_width: f32) -> String {
+    let max_chars = if day_width >= 46.0 {
+        3
+    } else if day_width >= 30.0 {
+        2
+    } else {
+        1
+    };
+    let raw = match span.kind {
+        CalendarSpanKind::MakeupWorkday | CalendarSpanKind::Overtime => {
+            if span.name.chars().count() <= max_chars {
+                span.name.clone()
+            } else {
+                match span.kind {
+                    CalendarSpanKind::MakeupWorkday => "班".to_string(),
+                    _ => "加".to_string(),
+                }
+            }
+        }
+        CalendarSpanKind::ManualRest => {
+            if span.name.chars().count() <= max_chars {
+                span.name.clone()
+            } else {
+                "休".to_string()
+            }
+        }
+        CalendarSpanKind::Holiday | CalendarSpanKind::Event => span.name.clone(),
+    };
+    shorten_chars(&raw, max_chars)
+}
+
+fn shorten_chars(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_string();
+    }
+    if max_chars <= 1 {
+        return value.chars().take(1).collect();
+    }
+    let mut out: String = value.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 fn render_stage_editor_date_field(
@@ -6403,6 +7080,8 @@ fn render_stage_editor_calendar(
 
 fn render_stage_editor(
     editor: &StageEditState,
+    calendar: &WorkCalendar,
+    project_id: ProjectId,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
@@ -6492,7 +7171,9 @@ fn render_stage_editor(
                         cx,
                     ))
                     .when_some(editor.ready_date, |el, ready_date| {
-                        el.child(render_stage_editor_wait_section(editor, ready_date, theme))
+                        el.child(render_stage_editor_wait_section(
+                            editor, ready_date, calendar, project_id, theme,
+                        ))
                     })
                     .child(field("备注", editor.note_input.clone(), theme))
                     .when_some(editor.error.clone(), |el, error| {
@@ -6717,19 +7398,28 @@ fn render_stage_editor_assignees_section(
 fn render_stage_editor_wait_section(
     editor: &StageEditState,
     ready_date: SimpleDate,
+    calendar: &WorkCalendar,
+    project_id: ProjectId,
     theme: Theme,
 ) -> Div {
     let today = SimpleDate::today();
+    let scope = WorkScope::task(project_id, editor.task_id);
     let wait_days = match editor.start_date {
-        Some(started) => ready_date
-            .add_days(1)
-            .workdays_inclusive(started.add_days(-1)),
-        None => ready_date.add_days(1).workdays_inclusive(today),
+        Some(started) => {
+            calendar.workdays_inclusive(ready_date.add_days(1), started.add_days(-1), scope)
+        }
+        None => calendar.workdays_inclusive(ready_date.add_days(1), today, scope),
     };
     let status = if editor.start_date.is_some() {
-        format!("已结束 · 等待 {wait_days} 天")
+        if wait_days > 0 {
+            format!("已结束 · 等待 {wait_days} 个工作日")
+        } else {
+            "休息间隔 · 无工作日等待".to_string()
+        }
+    } else if wait_days > 0 {
+        format!("等待中 · 已等待 {wait_days} 个工作日")
     } else {
-        format!("等待中 · 已等待 {wait_days} 天")
+        "休息间隔 · 无工作日等待".to_string()
     };
     div()
         .pt_2()
@@ -6792,7 +7482,7 @@ fn render_stage_wait_editor(
                 )
             } else {
                 format!(
-                    "{} 结束，{} 开始 · 无等待天数",
+                    "{} 结束，{} 开始 · 无工作日等待（仅跨越非工作日）",
                     editor.ready_date.format_iso(),
                     started.format_iso()
                 )
@@ -6801,13 +7491,16 @@ fn render_stage_wait_editor(
         None => {
             if editor.wait_days > 0 {
                 format!(
-                    "{} ~ {} · 已等待 {} 天",
+                    "{} ~ {} · 已等待 {} 个工作日",
                     wait_start.format_iso(),
                     today.format_iso(),
                     editor.wait_days
                 )
             } else {
-                format!("{} 就绪 · 等待中", editor.ready_date.format_iso())
+                format!(
+                    "{} 就绪 · 等待中（仅跨越非工作日）",
+                    editor.ready_date.format_iso()
+                )
             }
         }
     };
@@ -7086,6 +7779,8 @@ fn render_duplicate_task_dialog(
 
 fn render_timeline_hover_card(
     task: &GanttTask,
+    calendar: &WorkCalendar,
+    hovered_date: SimpleDate,
     cursor: gpui::Point<gpui::Pixels>,
     hovered_stage: Option<flux_core::StageId>,
     hovered_wait_stage: Option<flux_core::StageId>,
@@ -7113,15 +7808,16 @@ fn render_timeline_hover_card(
 
     // Optional top highlighted focus block matching the exact hovered region
     // (expected pin, wait segment, or stage block), using one unified visual style.
-    let (top_focus, footer_hint): (Option<Div>, &'static str) = if let Some(stage_id) =
-        hovered_expected_stage
+    let top_focus: Option<Div> = if let Some(stage_id) = hovered_expected_stage
         && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
         && let Some(planned) = stage.planned_end
     {
-        let status = stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS);
+        let status =
+            stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS, calendar, task.project_id);
         let stage_color = theme.stage_pair(stage.stage_key).text;
         let (status_color, _) = expected_status_color_and_glow(status, stage_color, theme);
-        let status_text = expected_status_text(stage, today).unwrap_or_default();
+        let status_text =
+            expected_status_text(stage, today, calendar, task.project_id).unwrap_or_default();
         let (stage_owner, stage_owner_color) = format_stage_owner(stage);
         let completed_text = stage.completed_date().map(SimpleDate::format_iso);
 
@@ -7202,12 +7898,19 @@ fn render_timeline_hover_card(
                     theme,
                 ))
             });
-        (Some(focus_box), "左右拖拽可调整期望日期 · 右键打开菜单")
+        Some(focus_box)
     } else if let Some(stage_id) = hovered_wait_stage
         && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
     {
         let wait_color = theme.warning.text;
-        let days = stage.wait_workdays(today);
+        let days = stage.wait_workdays(today, calendar, task.project_id);
+        let calendar_days = stage.wait_calendar_days(today);
+        let rest_days = stage.wait_rest_days(today, calendar, task.project_id);
+        let wait_badge = if days > 0 {
+            format!("已等待 {days} 个工作日")
+        } else {
+            "无工作日等待".to_string()
+        };
         let reason_text: SharedString = stage
             .wait_reason
             .clone()
@@ -7262,7 +7965,7 @@ fn render_timeline_hover_card(
                             .text_size(theme.font_px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(wait_color)
-                            .child(format!("已等待 {days} 天")),
+                            .child(wait_badge),
                     ),
             )
             .child(
@@ -7291,14 +7994,23 @@ fn render_timeline_hover_card(
                     theme.text_muted
                 },
                 theme,
-            ));
-        (Some(focus_box), "双击可编辑等待原因 · 右键打开菜单")
+            ))
+            .when(rest_days > 0, |el| {
+                el.child(render_detail_field(
+                    "等待构成",
+                    format!("日历 {calendar_days} 天 · 工作日 {days} 天 · 非工作日 {rest_days} 天")
+                        .into(),
+                    theme.text_secondary,
+                    theme,
+                ))
+            });
+        Some(focus_box)
     } else if let Some(stage_id) = hovered_stage
         && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
     {
         let stage_color = theme.stage_pair(stage.stage_key).text;
         let state_label = stage.state().label();
-        let span_days = stage.active_workdays(today);
+        let span_days = stage.active_workdays(today, calendar, task.project_id);
         let date_range: SharedString = match (stage.started_date(), stage.completed_date()) {
             (Some(s), Some(e)) => format!(
                 "{} → {} ({span_days}天)",
@@ -7378,9 +8090,9 @@ fn render_timeline_hover_card(
                     theme,
                 ))
             });
-        (Some(focus_box), "双击编辑阶段 · 右键打开菜单")
+        Some(focus_box)
     } else {
-        (None, "双击阶段块可编辑 · 右键打开更多操作")
+        None
     };
 
     // Full Task Detail section (always shown below any hovered region focus block).
@@ -7410,6 +8122,138 @@ fn render_timeline_hover_card(
         .iter()
         .rev()
         .find_map(|stage| stage.note.clone().filter(|text| !text.trim().is_empty()));
+
+    let day_scope = WorkScope::task(task.project_id, task.id);
+    let day_kind = calendar.day_kind(hovered_date, day_scope);
+    let event_names: Vec<String> = calendar
+        .event_spans_in(hovered_date, hovered_date, day_scope)
+        .into_iter()
+        .map(|span| span.name)
+        .collect();
+    let day_annotation_spec = match &day_kind {
+        DayKind::Workday => {
+            if event_names.is_empty() {
+                None
+            } else {
+                Some((
+                    "日程",
+                    "仅展示 · 不影响排期",
+                    theme.calendar_event,
+                    Some(event_names.join("、")),
+                    false,
+                ))
+            }
+        }
+        DayKind::Weekend => Some(("周末", "休息 · 不计入排期", theme.priority_p2, None, true)),
+        DayKind::Holiday { name, .. } => Some((
+            "节假日",
+            "休息 · 不计入排期",
+            theme.holiday,
+            (!name.trim().is_empty()).then(|| name.trim().to_string()),
+            true,
+        )),
+        DayKind::ManualRest { name } => {
+            let trimmed = name.trim();
+            Some((
+                "休息日",
+                "休息 · 不计入排期",
+                theme.holiday,
+                (!trimmed.is_empty() && trimmed != "休息").then(|| trimmed.to_string()),
+                true,
+            ))
+        }
+        DayKind::MakeupWorkday { name, .. } => Some((
+            "调休补班",
+            "上班 · 计入排期",
+            theme.makeup,
+            (!name.trim().is_empty()).then(|| name.trim().to_string()),
+            true,
+        )),
+        DayKind::Overtime { name } => {
+            let trimmed = name.trim();
+            Some((
+                "加班",
+                "上班 · 计入排期",
+                theme.overtime,
+                (!trimmed.is_empty() && trimmed != "加班").then(|| trimmed.to_string()),
+                true,
+            ))
+        }
+    };
+    let day_annotation =
+        day_annotation_spec.map(|(kind_label, impact_label, pair, name, show_event_line)| {
+            div()
+                .px_2p5()
+                .py_2()
+                .rounded(px(8.0))
+                .bg(pair.fill.opacity(if theme.is_dark { 0.12 } else { 0.08 }))
+                .border_1()
+                .border_color(pair.fill.opacity(0.22))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(pair.fill),
+                                )
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_size(theme.font_px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pair.text)
+                                        .child(format!(
+                                            "{} · {}",
+                                            hovered_date.format_short(),
+                                            kind_label
+                                        )),
+                                )
+                                .when_some(name, |el, name| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(theme.font_px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(name),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(theme.font_px(10.5))
+                                .text_color(theme.text_muted)
+                                .child(impact_label),
+                        ),
+                )
+                .when(show_event_line && !event_names.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .pl(px(15.0))
+                            .text_size(theme.font_px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child(format!("日程 · {}", event_names.join("、"))),
+                    )
+                })
+        });
 
     let mut card = div()
         .w(px(316.0))
@@ -7470,6 +8314,7 @@ fn render_timeline_hover_card(
                         .child(stage_label),
                 ),
         )
+        .when_some(day_annotation, gpui::ParentElement::child)
         .child(
             div()
                 .flex()
@@ -7503,7 +8348,7 @@ fn render_timeline_hover_card(
                                     "{} → {} ({}天)",
                                     task.start_date.format_short(),
                                     task.end_date.format_short(),
-                                    task.duration_workdays()
+                                    task.duration_workdays(calendar)
                                 )
                                 .into(),
                                 theme.text_primary,
@@ -7532,11 +8377,12 @@ fn render_timeline_hover_card(
                 .child(render_stage_summary_section(
                     task,
                     hovered_wait_stage,
+                    calendar,
                     theme,
                 )),
         );
     }
-    if let Some(section) = render_expected_delivery_section(task, today, theme) {
+    if let Some(section) = render_expected_delivery_section(task, today, calendar, theme) {
         card = card.child(
             div()
                 .pt_2()
@@ -7559,15 +8405,6 @@ fn render_timeline_hover_card(
                 )),
         );
     }
-    card = card.child(
-        div()
-            .pt_1p5()
-            .border_t_1()
-            .border_color(theme.grid_line)
-            .text_size(theme.font_px(11.0))
-            .text_color(theme.text_muted)
-            .child(footer_hint),
-    );
 
     deferred(
         anchored()
@@ -7581,6 +8418,7 @@ fn render_timeline_hover_card(
 fn render_expected_delivery_section(
     task: &GanttTask,
     today: SimpleDate,
+    calendar: &WorkCalendar,
     theme: Theme,
 ) -> Option<Div> {
     let stages: Vec<&flux_core::TaskStage> = task
@@ -7595,10 +8433,16 @@ fn render_expected_delivery_section(
         .into_iter()
         .filter_map(|stage| {
             let planned = stage.planned_end?;
-            let status = stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS);
+            let status = stage.expected_delivery_status(
+                today,
+                EXPECTED_NEAR_DAYS,
+                calendar,
+                task.project_id,
+            );
             let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
             let (status_color, _) = expected_status_color_and_glow(status, stage_color, theme);
-            let status_text = expected_status_text(stage, today).unwrap_or_default();
+            let status_text =
+                expected_status_text(stage, today, calendar, task.project_id).unwrap_or_default();
             Some(
                 div()
                     .flex()
@@ -7663,16 +8507,18 @@ fn render_expected_delivery_section(
 fn render_stage_summary_section(
     task: &GanttTask,
     hovered_wait_stage: Option<flux_core::StageId>,
+    calendar: &WorkCalendar,
     theme: Theme,
 ) -> Div {
     let today = SimpleDate::today();
     let current_id = task.current_stage().map(|stage| stage.id);
-    let total_days = task_recorded_total_days(task, today);
+    let total_days = task_recorded_total_days(task, today, calendar);
     let total_wait_days: i64 = task
         .stages
         .iter()
-        .map(|stage| stage_counted_wait_days(stage, today))
+        .map(|stage| stage_counted_wait_days(stage, today, calendar, task.project_id))
         .sum();
+    let overtime_days = task_overtime_days(task, today, calendar);
     let dash = "—".to_string();
     let mut rows: Vec<Div> = vec![
         div()
@@ -7727,8 +8573,8 @@ fn render_stage_summary_section(
         } else {
             theme.stage_pair(stage.stage_key).text
         };
-        let active_days = stage_counted_active_days(stage, today);
-        let wait_days = stage_counted_wait_days(stage, today);
+        let active_days = stage_counted_active_days(stage, today, calendar, task.project_id);
+        let wait_days = stage_counted_wait_days(stage, today, calendar, task.project_id);
         let active_pct = format_share_percent(active_days, total_days);
         let wait_pct = format_share_percent(wait_days, total_days);
         let started_text = stage
@@ -7882,13 +8728,76 @@ fn render_stage_summary_section(
                 .child(stage_table_cell(wait_pct, 38.0, theme.text_secondary, true)),
         );
     }
+    if overtime_days > 0 {
+        let overtime_pct =
+            format_share_percent(overtime_days, total_days).unwrap_or_else(|| "0%".into());
+        rows.push(
+            div()
+                .mt_1()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(19.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(theme.overtime.fill),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme.font_px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.overtime.text)
+                                .child("加班合计"),
+                        ),
+                )
+                .child(stage_table_cell(
+                    dash.clone(),
+                    38.0,
+                    theme.text_muted,
+                    false,
+                ))
+                .child(stage_table_cell(
+                    dash.clone(),
+                    48.0,
+                    theme.text_muted,
+                    false,
+                ))
+                .child(stage_table_cell(
+                    format!("{overtime_days}天"),
+                    36.0,
+                    theme.overtime.text,
+                    false,
+                ))
+                .child(stage_table_cell(
+                    overtime_pct,
+                    38.0,
+                    theme.text_secondary,
+                    true,
+                )),
+        );
+    }
     if let Some(hovered_id) = hovered_wait_stage
         && let Some(stage) = task
             .stages
             .iter()
             .find(|stage| stage.id == hovered_id && stage.state() != StageState::Skipped)
     {
-        let wait_days = stage_counted_wait_days(stage, today);
+        let wait_days = stage_counted_wait_days(stage, today, calendar, task.project_id);
         let mut parts: Vec<String> = Vec::new();
         if wait_days > 0 {
             parts.push(format!("本次等待 {wait_days}天"));
@@ -7953,29 +8862,65 @@ fn stage_table_cell(value: String, width: f32, color: Hsla, align_right: bool) -
     cell.child(value)
 }
 
-fn task_recorded_total_days(task: &GanttTask, today: SimpleDate) -> i64 {
+fn task_overtime_days(task: &GanttTask, today: SimpleDate, calendar: &WorkCalendar) -> i64 {
+    let scope = WorkScope::task(task.project_id, task.id);
+    let mut days = std::collections::BTreeSet::new();
+    for stage in &task.stages {
+        if stage.skipped {
+            continue;
+        }
+        let Some(started) = stage.started_date() else {
+            continue;
+        };
+        let end = match stage.completed_date() {
+            Some(completed) => completed.max(started),
+            None => today.max(started),
+        };
+        let mut day = started;
+        while day <= end {
+            if matches!(calendar.day_kind(day, scope), DayKind::Overtime { .. }) {
+                days.insert(day.to_epoch_days());
+            }
+            day = day.add_days(1);
+        }
+    }
+    i64::try_from(days.len()).unwrap_or(0)
+}
+
+fn task_recorded_total_days(task: &GanttTask, today: SimpleDate, calendar: &WorkCalendar) -> i64 {
     task.stages
         .iter()
         .map(|stage| {
-            stage_counted_active_days(stage, today) + stage_counted_wait_days(stage, today)
+            stage_counted_active_days(stage, today, calendar, task.project_id)
+                + stage_counted_wait_days(stage, today, calendar, task.project_id)
         })
         .sum()
 }
 
-fn stage_counted_active_days(stage: &flux_core::TaskStage, today: SimpleDate) -> i64 {
+fn stage_counted_active_days(
+    stage: &flux_core::TaskStage,
+    today: SimpleDate,
+    calendar: &WorkCalendar,
+    project_id: ProjectId,
+) -> i64 {
     if matches!(stage.state(), StageState::Done | StageState::InProgress) {
-        stage.active_workdays(today)
+        stage.active_workdays(today, calendar, project_id)
     } else {
         0
     }
 }
 
-fn stage_counted_wait_days(stage: &flux_core::TaskStage, today: SimpleDate) -> i64 {
+fn stage_counted_wait_days(
+    stage: &flux_core::TaskStage,
+    today: SimpleDate,
+    calendar: &WorkCalendar,
+    project_id: ProjectId,
+) -> i64 {
     if matches!(
         stage.state(),
         StageState::Done | StageState::InProgress | StageState::Waiting
     ) {
-        stage.wait_workdays(today).max(0)
+        stage.wait_workdays(today, calendar, project_id).max(0)
     } else {
         0
     }
@@ -8118,7 +9063,14 @@ mod tests {
         let task = task(vec![stage(1, StageKey::Design, 0, Some(0), Some(3))]);
         let spans = stage_active_spans(&task, day(0), day(3));
         assert!(assert_span(spans[0], 0.0, 4.0));
-        assert_eq!(task.stages[0].active_workdays(day(3)), 2);
+        assert_eq!(
+            task.stages[0].active_workdays(
+                day(3),
+                &flux_core::WorkCalendar::weekday_only(),
+                ProjectId(1),
+            ),
+            2
+        );
     }
 
     #[test]

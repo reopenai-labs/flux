@@ -1,5 +1,5 @@
 use flux_config::{AppConfig, DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
-use flux_core::{GanttTask, StageKey, TaskPriority, TaskStatus};
+use flux_core::{CalendarSpanKind, DayKind, GanttTask, StageKey, TaskPriority, TaskStatus};
 use gpui::{Global, Hsla, Pixels, WindowAppearance, px, rgb};
 
 /// A semantic color pair distinguishing decorative fills from accessible text colors.
@@ -58,6 +58,13 @@ pub struct Theme {
     pub border: Hsla,
     pub grid_line: Hsla,
     pub weekend_bg: Hsla,
+    pub holiday: ColorPair,
+    pub holiday_bg: Hsla,
+    pub makeup: ColorPair,
+    pub makeup_bg: Hsla,
+    pub overtime: ColorPair,
+    pub overtime_bg: Hsla,
+    pub calendar_event: ColorPair,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
@@ -107,6 +114,13 @@ impl Theme {
             border: gpui::black().opacity(0.09),
             grid_line: gpui::black().opacity(0.05),
             weekend_bg: rgb(0x00F2_F3F6).into(),
+            holiday: pair(0x00D9_7706, 0x0092_400E),
+            holiday_bg: rgb(0x00FB_F4EC).into(),
+            makeup: pair(0x0002_84C7, 0x0003_69A1),
+            makeup_bg: rgb(0x00F1_F7FD).into(),
+            overtime: pair(0x0005_9669, 0x0004_7857),
+            overtime_bg: rgb(0x00EF_F8F4).into(),
+            calendar_event: pair(0x0064_748B, 0x0047_5569),
             text_primary: rgb(0x001D_1D1F).into(),
             text_secondary: rgb(0x0048_484A).into(),
             text_muted: rgb(0x0058_585E).into(),
@@ -161,6 +175,13 @@ impl Theme {
             border: gpui::white().opacity(0.11),
             grid_line: gpui::white().opacity(0.06),
             weekend_bg: rgb(0x0018_181B).into(),
+            holiday: pair(0x00F5_9E0B, 0x00FC_D34D),
+            holiday_bg: rgb(0x001B_1815).into(),
+            makeup: pair(0x0038_BDF8, 0x007D_D3FC),
+            makeup_bg: rgb(0x0016_1B21).into(),
+            overtime: pair(0x0034_D399, 0x006E_E7B7),
+            overtime_bg: rgb(0x0015_1D19).into(),
+            calendar_event: pair(0x0094_A3B8, 0x00CB_D5E1),
             text_primary: rgb(0x00F5_F5F7).into(),
             text_secondary: rgb(0x00C7_C7CC).into(),
             text_muted: rgb(0x0098_989F).into(),
@@ -313,6 +334,37 @@ impl Theme {
             (true, true) => 0.26,
         };
         bar_color.opacity(opacity)
+    }
+
+    /// Returns the semantic fill/text color pair for a calendar day kind.
+    pub fn day_kind_pair(&self, kind: &DayKind) -> ColorPair {
+        match kind {
+            DayKind::Holiday { .. } | DayKind::ManualRest { .. } => self.holiday,
+            DayKind::MakeupWorkday { .. } => self.makeup,
+            DayKind::Overtime { .. } => self.overtime,
+            DayKind::Workday | DayKind::Weekend => self.priority_p2,
+        }
+    }
+
+    /// Returns the subtle column background tint for a calendar day kind.
+    pub fn day_kind_bg(&self, kind: &DayKind) -> Option<Hsla> {
+        match kind {
+            DayKind::Weekend => Some(self.weekend_bg),
+            DayKind::Holiday { .. } | DayKind::ManualRest { .. } => Some(self.holiday_bg),
+            DayKind::MakeupWorkday { .. } => Some(self.makeup_bg),
+            DayKind::Overtime { .. } => Some(self.overtime_bg),
+            DayKind::Workday => None,
+        }
+    }
+
+    /// Returns the semantic color pair for a footer calendar span kind.
+    pub fn calendar_span_pair(&self, kind: CalendarSpanKind) -> ColorPair {
+        match kind {
+            CalendarSpanKind::Holiday | CalendarSpanKind::ManualRest => self.holiday,
+            CalendarSpanKind::MakeupWorkday => self.makeup,
+            CalendarSpanKind::Overtime => self.overtime,
+            CalendarSpanKind::Event => self.calendar_event,
+        }
     }
 
     /// Returns a calm, denoised badge background for a task priority.

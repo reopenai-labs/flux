@@ -1,4 +1,5 @@
 use flux_config::{DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
+use flux_core::{OverrideEffect, SimpleDate};
 use gpui::{
     Context, Div, FontWeight, IntoElement, MouseButton, WindowControlArea, canvas, div, prelude::*,
     px, relative,
@@ -14,6 +15,7 @@ pub(crate) enum SettingsTab {
     #[default]
     Appearance,
     Shortcuts,
+    Calendar,
 }
 
 /// Renders the dedicated full-page macOS Settings view (`⌘,`).
@@ -170,6 +172,11 @@ pub(crate) fn render_settings_page(
                             SettingsTab::Shortcuts,
                             "settings-tab-shortcuts",
                             "快捷键",
+                        ))
+                        .child(nav_item(
+                            SettingsTab::Calendar,
+                            "settings-tab-calendar",
+                            "日历",
                         )),
                 ),
         )
@@ -194,6 +201,7 @@ pub(crate) fn render_settings_page(
                         .child(match tab {
                             SettingsTab::Appearance => render_appearance_pane(view, theme, cx),
                             SettingsTab::Shortcuts => render_shortcuts_pane(view, theme, cx),
+                            SettingsTab::Calendar => render_calendar_pane(view, theme, cx),
                         }),
                 ),
         )
@@ -764,6 +772,499 @@ fn render_appearance_pane(
                         ),
                 ),
         )
+}
+
+fn render_settings_field(
+    label: &'static str,
+    input: gpui::Entity<crate::text_input::TextInput>,
+    theme: Theme,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(theme.font_px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .child(label),
+        )
+        .child(input)
+}
+
+fn render_calendar_pane(
+    view: &WorkspaceView,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let syncing = view.calendar_syncing;
+    let has_subscriptions = !view.config.calendar_subscriptions.is_empty();
+
+    let mut content = div().flex().flex_col().gap_4().child(
+        div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(theme.font_px(18.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child("节假日与工作日历"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(12.5))
+                            .text_color(theme.text_muted)
+                            .child("订阅 iCalendar (.ics) 日历，让节假日、调休补班与手动加班进入甘特图和排期计算。"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-calendar-sync-all")
+                    .h(px(28.0))
+                    .px_3()
+                    .rounded(px(7.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(if syncing || !has_subscriptions {
+                        theme.grid_line
+                    } else {
+                        theme.border
+                    })
+                    .flex()
+                    .items_center()
+                    .text_size(theme.font_px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if syncing || !has_subscriptions {
+                        theme.text_muted.opacity(0.6)
+                    } else {
+                        theme.text_secondary
+                    })
+                    .when(!syncing && has_subscriptions, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(theme.surface_hover).text_color(theme.text_primary)
+                            })
+                            .active(move |s| s.bg(theme.surface_active))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.sync_calendars(true, cx);
+                                }),
+                            )
+                    })
+                    .child(if syncing { "同步中…" } else { "立即同步" }),
+            ),
+    );
+
+    if let Some(error) = &view.calendar_form_error {
+        content = content.child(
+            div()
+                .px_3()
+                .py_2()
+                .rounded(px(8.0))
+                .bg(theme.danger.opacity(0.12))
+                .border_1()
+                .border_color(theme.danger.opacity(0.35))
+                .text_size(theme.font_px(12.0))
+                .text_color(theme.danger)
+                .child(error.clone()),
+        );
+    }
+
+    content = content.child(
+        div()
+            .p_4()
+            .rounded(px(10.0))
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(theme.font_px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child("添加订阅"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("支持 https://、webcal:// 地址或本地 .ics 文件路径；标题含「班 / 上班 / 补班」的事件会自动识别为补班工作日。"),
+                    ),
+            )
+            .child(render_settings_field(
+                "日历名称",
+                view.calendar_name_input.clone(),
+                theme,
+            ))
+            .child(render_settings_field(
+                "日历地址 / 路径",
+                view.calendar_url_input.clone(),
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("settings-calendar-add-btn")
+                            .h(px(30.0))
+                            .px_3p5()
+                            .rounded(px(7.0))
+                            .bg(theme.accent_fill)
+                            .flex()
+                            .items_center()
+                            .text_size(theme.font_px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.on_accent)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.accent_fill_hover))
+                            .active(move |s| s.bg(theme.accent_fill_active))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.add_calendar_subscription(cx);
+                                }),
+                            )
+                            .child("添加订阅"),
+                    ),
+            ),
+    );
+
+    let mut list_section = div().flex().flex_col().gap_1p5().child(
+        div()
+            .px_1()
+            .text_size(theme.font_px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_muted)
+            .child("已订阅日历"),
+    );
+    if view.config.calendar_subscriptions.is_empty() {
+        list_section = list_section.child(
+            div()
+                .px_3p5()
+                .py_4()
+                .rounded(px(10.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .text_size(theme.font_px(12.5))
+                .text_color(theme.text_muted)
+                .child("尚未订阅任何日历。添加节假日日历后，甘特图底部会显示节假日轨道，排期与等待也会自动跳过节假日。"),
+        );
+    } else {
+        let rows = view
+            .config
+            .calendar_subscriptions
+            .iter()
+            .enumerate()
+            .map(|(idx, subscription)| {
+                let id = subscription.id.clone();
+                let role_label = format!("角色：{}", subscription.role.label());
+                let enabled = subscription.enabled;
+                let sync_state = view.calendar_sync_states.get(&subscription.id);
+                let status_text = match sync_state {
+                    Some(state) if !state.last_error.is_empty() => {
+                        (format!("同步失败：{}", state.last_error), theme.danger)
+                    }
+                    Some(state) if state.last_synced_at > 0 => (
+                        format!(
+                            "上次同步 {}",
+                            SimpleDate::from_epoch_days(state.last_synced_at.div_euclid(86_400))
+                                .format_iso()
+                        ),
+                        theme.text_muted,
+                    ),
+                    _ => ("尚未同步".to_string(), theme.text_muted),
+                };
+                let delete_id = id.clone();
+                let toggle_id = id.clone();
+                let role_id = id.clone();
+                div()
+                    .px_3p5()
+                    .py_3()
+                    .when(idx > 0, |el| el.border_t_1().border_color(theme.grid_line))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(8.0)).rounded_full().flex_shrink_0().bg(
+                                        if enabled {
+                                            theme.makeup.fill
+                                        } else {
+                                            theme.text_muted.opacity(0.45)
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(theme.font_px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(subscription.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("settings-calendar-role", idx))
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(theme.font_px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.cycle_calendar_subscription_role(&role_id, cx);
+                                        }),
+                                    )
+                                    .child(role_label),
+                            )
+                            .child(
+                                div()
+                                    .id(("settings-calendar-toggle", idx))
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(theme.font_px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_calendar_subscription(&toggle_id, cx);
+                                        }),
+                                    )
+                                    .child(if enabled { "已启用" } else { "已停用" }),
+                            )
+                            .child(
+                                div()
+                                    .id(("settings-calendar-delete", idx))
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(theme.font_px(11.5))
+                                    .text_color(theme.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.danger.opacity(0.10)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_calendar_subscription(&delete_id, cx);
+                                        }),
+                                    )
+                                    .child("删除"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(16.0))
+                            .text_size(theme.font_px(11.5))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(subscription.url.clone()),
+                    )
+                    .child(
+                        div()
+                            .pl(px(16.0))
+                            .text_size(theme.font_px(11.0))
+                            .text_color(status_text.1)
+                            .child(status_text.0),
+                    )
+            })
+            .collect::<Vec<_>>();
+        list_section = list_section.child(
+            div()
+                .rounded(px(10.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .children(rows),
+        );
+    }
+    content = content.child(list_section);
+
+    let mut overrides_section = div().flex().flex_col().gap_1p5().child(
+        div()
+            .px_1()
+            .text_size(theme.font_px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_muted)
+            .child("手动工作日覆盖（加班 / 休息）"),
+    );
+    if view.calendar_overrides.is_empty() {
+        overrides_section = overrides_section.child(
+            div()
+                .px_3p5()
+                .py_4()
+                .rounded(px(10.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .text_size(theme.font_px(12.5))
+                .text_color(theme.text_muted)
+                .child("暂无手动覆盖。在甘特图任务行的时间轴单元格上右键，可将某天、整个周末或整个节假日设为加班日 / 休息日。"),
+        );
+    } else {
+        let rows = view
+            .calendar_overrides
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let (effect_label, dot) = match item.effect {
+                    OverrideEffect::Work => ("加班日", theme.overtime.fill),
+                    OverrideEffect::Rest => ("休息日", theme.holiday.fill),
+                };
+                let range = if item.start == item.end {
+                    item.start.format_iso()
+                } else {
+                    format!("{} ~ {}", item.start.format_iso(), item.end.format_iso())
+                };
+                let scope_label = if let Some(task_id) = item.task_id {
+                    view.tasks
+                        .iter()
+                        .find(|task| task.id == task_id)
+                        .map_or_else(
+                            || format!("任务 #{}", task_id.as_i64()),
+                            |task| format!("任务 · {}", task.title),
+                        )
+                } else if let Some(project_id) = item.project_id {
+                    view.projects
+                        .iter()
+                        .find(|project| project.id == project_id)
+                        .map_or_else(
+                            || format!("项目 #{}", project_id.as_i64()),
+                            |project| format!("项目 · {}", project.name),
+                        )
+                } else {
+                    "全局".to_string()
+                };
+                let note = if item.note.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", item.note.trim())
+                };
+                let id = item.id;
+                div()
+                    .px_3p5()
+                    .py_2p5()
+                    .when(idx > 0, |el| el.border_t_1().border_color(theme.grid_line))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(7.0)).rounded_full().flex_shrink_0().bg(dot))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{effect_label} · {range}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .truncate()
+                                    .child(format!("{scope_label}{note}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("settings-override-delete", idx))
+                            .h(px(24.0))
+                            .px_2()
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .text_size(theme.font_px(11.5))
+                            .text_color(theme.danger)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.danger.opacity(0.10)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_workday_override(id, cx);
+                                }),
+                            )
+                            .child("删除"),
+                    )
+            })
+            .collect::<Vec<_>>();
+        overrides_section = overrides_section.child(
+            div()
+                .rounded(px(10.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .children(rows),
+        );
+    }
+    content = content.child(overrides_section);
+    content
 }
 
 fn render_shortcuts_pane(

@@ -1,4 +1,6 @@
-use flux_core::{PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, SimpleDate};
+use flux_core::{
+    PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, SimpleDate, WorkCalendar, WorkScope,
+};
 use gpui::{
     Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString, Stateful,
     Window, WindowControlArea, div, img, prelude::*, px, relative, rgb, svg,
@@ -251,7 +253,9 @@ fn render_project_row(
     let group_name: SharedString = format!("project-row-{raw_id}").into();
 
     let version_badge = format_version_badge(&project.current_version, &project.next_version);
-    let release_badge = project.next_release_date.map(format_release_countdown);
+    let release_badge = project
+        .next_release_date
+        .map(|date| format_release_countdown(date, &view.calendar, project.id));
 
     div()
         .id(("project-row", raw_id))
@@ -446,9 +450,13 @@ fn format_version_badge(current: &str, next: &str) -> Option<String> {
     }
 }
 
-fn format_release_countdown(release_date: SimpleDate) -> (String, ReleaseTone) {
+fn format_release_countdown(
+    release_date: SimpleDate,
+    calendar: &WorkCalendar,
+    project_id: ProjectId,
+) -> (String, ReleaseTone) {
     let today = SimpleDate::today();
-    let diff = today.days_between(release_date);
+    let scope = WorkScope::project(project_id);
     let date_str = if release_date.year() == today.year() {
         format!("{:02}-{:02}", release_date.month(), release_date.day())
     } else {
@@ -459,17 +467,24 @@ fn format_release_countdown(release_date: SimpleDate) -> (String, ReleaseTone) {
             release_date.day()
         )
     };
-    if diff < 0 {
-        (
-            format!("⚠ {date_str} 逾期{}天", -diff),
-            ReleaseTone::Overdue,
-        )
-    } else if diff == 0 {
-        (format!("{date_str} 今日发布"), ReleaseTone::Soon)
-    } else if diff <= 3 {
-        (format!("{date_str} 剩{diff}天"), ReleaseTone::Soon)
-    } else {
-        (format!("{date_str} 剩{diff}天"), ReleaseTone::Normal)
+    match release_date.cmp(&today) {
+        std::cmp::Ordering::Less => {
+            let overdue = calendar.workdays_after(release_date, today, scope).max(1);
+            (
+                format!("⚠ {date_str} 逾期{overdue}个工作日"),
+                ReleaseTone::Overdue,
+            )
+        }
+        std::cmp::Ordering::Equal => (format!("{date_str} 今日发布"), ReleaseTone::Soon),
+        std::cmp::Ordering::Greater => {
+            let remaining = calendar.workdays_after(today, release_date, scope);
+            let tone = if remaining <= 3 {
+                ReleaseTone::Soon
+            } else {
+                ReleaseTone::Normal
+            };
+            (format!("{date_str} 剩{remaining}个工作日"), tone)
+        }
     }
 }
 
