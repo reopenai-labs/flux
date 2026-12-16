@@ -16,8 +16,7 @@ use crate::workspace::{
     ActiveDatePicker, ActiveDropdown, BarDragMode, CellEditTarget, ColumnHeaderContextMenu,
     ConfirmDialog, DateCellMenu, DateField, DraggedColumn, DraggedGroup, DraggedTask, DropdownKind,
     DuplicateTaskPrompt, EditableField, GroupContextMenu, StageAdjustPrompt, StageEditState,
-    StageEditorDateField, StageWaitEditState, TaskContextMenu, TimelineScale, WaitReasonPrompt,
-    WorkspaceView,
+    StageEditorDateField, StageWaitEditState, TaskContextMenu, WaitReasonPrompt, WorkspaceView,
 };
 
 const HEADER_HEIGHT: f32 = 46.0;
@@ -310,14 +309,6 @@ pub(crate) fn render_gantt(
         .when_some(view.header_context_menu, |el, menu| {
             el.child(render_header_context_menu(menu, theme, cx))
         })
-        .when_some(view.column_picker_open, |el, pos| {
-            el.child(render_column_picker_popover(
-                pos,
-                view.col_visible,
-                theme,
-                cx,
-            ))
-        })
         .when_some(view.filter_menu_open, |el, pos| {
             el.child(render_filter_popover(view, pos, theme, cx))
         })
@@ -379,7 +370,6 @@ fn timeline_hover_busy(view: &WorkspaceView) -> bool {
         || view.group_context_menu.is_some()
         || view.header_context_menu.is_some()
         || view.group_name_edit.is_some()
-        || view.column_picker_open.is_some()
         || view.filter_menu_open.is_some()
         || view.confirm_dialog.is_some()
         || view.date_cell_menu.is_some()
@@ -457,45 +447,16 @@ fn render_gantt_toolbar(
     };
     let release_summary = build_project_release_summary(project);
     let filters_active = view.filters_active();
-    let scale = view.timeline_scale;
-    let show_legend = toolbar_width >= 880.0;
-    let show_release_summary = toolbar_width >= 800.0;
-    let show_task_count = toolbar_width >= 700.0;
-    let compact = toolbar_width < 680.0;
-    let search_width = if toolbar_width >= 840.0 {
+    let show_legend = toolbar_width >= 760.0;
+    let show_release_summary = toolbar_width >= 700.0;
+    let show_task_count = toolbar_width >= 600.0;
+    let compact = toolbar_width < 600.0;
+    let search_width = if toolbar_width >= 760.0 {
         160.0
-    } else if toolbar_width >= 680.0 {
+    } else if toolbar_width >= 600.0 {
         124.0
     } else {
         96.0
-    };
-
-    let scale_segment = |target: TimelineScale, label: &'static str| {
-        let selected = scale == target;
-        div()
-            .h_full()
-            .px(px(if compact { 7.0 } else { 10.0 }))
-            .flex()
-            .items_center()
-            .text_size(theme.font_px(12.0))
-            .font_weight(if selected {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
-            .when(selected, |el| {
-                el.bg(theme.surface_selected).text_color(theme.accent_text)
-            })
-            .when(!selected, |el| el.text_color(theme.text_secondary))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.set_timeline_scale(target, cx);
-                }),
-            )
-            .child(label)
     };
 
     let left_pad = if reserve_traffic_lights {
@@ -689,45 +650,6 @@ fn render_gantt_toolbar(
                 )
                 .child(
                     div()
-                        .h(px(28.0))
-                        .flex()
-                        .items_center()
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface)
-                        .overflow_hidden()
-                        .child(scale_segment(TimelineScale::Day, "日"))
-                        .child(scale_segment(TimelineScale::Week, "周"))
-                        .child(scale_segment(TimelineScale::Month, "月")),
-                )
-                .child(
-                    div()
-                        .id("timeline-today-btn")
-                        .h(px(28.0))
-                        .px(px(if compact { 8.0 } else { 10.0 }))
-                        .flex()
-                        .items_center()
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface)
-                        .text_size(theme.font_px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.jump_timeline_to_today(cx);
-                            }),
-                        )
-                        .child("今天"),
-                )
-                .child(
-                    div()
                         .id("calendar-only-btn")
                         .h(px(28.0))
                         .px(px(if compact { 8.0 } else { 10.0 }))
@@ -800,51 +722,6 @@ fn render_gantt_toolbar(
                                     )
                                     .child("风险"),
                             ),
-                    )
-                })
-                .when(!view.calendar_only, |el| {
-                    el.child(
-                        div()
-                            .id("view-options-btn")
-                            .h(px(28.0))
-                            .px(px(if compact { 8.0 } else { 10.0 }))
-                            .flex()
-                            .items_center()
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(if view.column_picker_open.is_some() {
-                                theme.accent
-                            } else {
-                                theme.border
-                            })
-                            .bg(if view.column_picker_open.is_some() {
-                                theme.surface_selected
-                            } else {
-                                theme.surface
-                            })
-                            .text_size(theme.font_px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if view.column_picker_open.is_some() {
-                                theme.accent_text
-                            } else {
-                                theme.text_secondary
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                s.bg(theme.surface_hover).text_color(theme.text_primary)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                                    cx.stop_propagation();
-                                    let pos = point(
-                                        event.position.x - px(120.0),
-                                        event.position.y + px(16.0),
-                                    );
-                                    this.toggle_column_picker(pos, cx);
-                                }),
-                            )
-                            .child("视图 ▾"),
                     )
                 }),
         )
@@ -1400,6 +1277,23 @@ fn render_table_group_box(
         color_hex: group.color_hex,
     };
 
+    let header_bg = if theme.is_dark {
+        theme.surface_elevated.opacity(0.45)
+    } else {
+        theme.sidebar.opacity(0.7)
+    };
+    let pill_bg = theme
+        .surface_hover
+        .opacity(if theme.is_dark { 0.55 } else { 0.65 });
+    let pill_hover_bg = theme.surface_hover;
+    let count_bg = if theme.is_dark {
+        gpui::white().opacity(0.08)
+    } else {
+        gpui::black().opacity(0.06)
+    };
+    let rail_color = group_color.opacity(if theme.is_dark { 0.85 } else { 0.9 });
+    let frame_border = group_color.opacity(if theme.is_dark { 0.42 } else { 0.48 });
+
     let header_bar = div()
         .id(("group-header-bar", raw_gid))
         .h(px(GROUP_HEADER_HEIGHT))
@@ -1409,9 +1303,9 @@ fn render_table_group_box(
         .items_center()
         .justify_between()
         .gap_2()
-        .bg(group_color.opacity(0.055))
+        .bg(header_bg)
         .border_b_1()
-        .border_color(group_color.opacity(0.14))
+        .border_color(theme.grid_line)
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -1475,15 +1369,15 @@ fn render_table_group_box(
                 .h(px(20.0))
                 .px_2()
                 .rounded_full()
-                .bg(group_color.opacity(0.14))
+                .bg(pill_bg)
                 .border_1()
-                .border_color(group_color.opacity(0.32))
+                .border_color(theme.border)
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .max_w(px(260.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(group_color.opacity(0.22)))
+                .hover(move |s| s.bg(pill_hover_bg))
                 .on_drag(drag_payload, |payload, _offset, _window, cx| {
                     cx.new(|_| DragGroupPreview {
                         name: payload.name.clone(),
@@ -1536,10 +1430,10 @@ fn render_table_group_box(
                     div()
                         .px_1()
                         .rounded_full()
-                        .bg(group_color.opacity(0.2))
+                        .bg(count_bg)
                         .text_size(theme.font_px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(group_color)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
                         .child(format!("{}", tasks.len())),
                 )
                 .into_any_element()
@@ -1552,11 +1446,10 @@ fn render_table_group_box(
         .relative()
         .rounded_l(px(4.0))
         .overflow_hidden()
-        .bg(group_color.opacity(0.018))
         .border_t_1()
         .border_b_1()
         .border_l_1()
-        .border_color(group_color.opacity(0.35))
+        .border_color(frame_border)
         .flex()
         .flex_col()
         .child(
@@ -1567,7 +1460,7 @@ fn render_table_group_box(
                 .bottom_0()
                 .left_0()
                 .w(px(2.5))
-                .bg(group_color),
+                .bg(rail_color),
         )
         .child(header_bar)
         .children(tasks.iter().enumerate().map(|(idx, task)| {
@@ -1591,18 +1484,24 @@ fn render_timeline_group_box(
 ) -> Div {
     let group_id = group.id;
     let group_color: Hsla = rgb(group.color_hex).into();
+    let frame_border = group_color.opacity(if theme.is_dark { 0.42 } else { 0.48 });
     let box_height = group_box_height(tasks.len());
     let total_width = f32_from_usize(total_days) * day_width;
+    let header_bg = if theme.is_dark {
+        theme.surface_elevated.opacity(0.78)
+    } else {
+        theme.sidebar.opacity(0.4)
+    };
 
-    // Clean, hollow-frame group band across the timeline so weekend shading
-    // and stage capsules stay crisp and unobstructed.
+    // Quiet, neutral header strip across the timeline so weekend shading
+    // and inner stage capsules stay completely unobstructed.
     let header_strip = div()
         .relative()
         .h(px(GROUP_HEADER_HEIGHT))
         .w(px(total_width))
-        .bg(group_color.opacity(0.055))
+        .bg(header_bg)
         .border_b_1()
-        .border_color(group_color.opacity(0.14))
+        .border_color(theme.grid_line)
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -1625,7 +1524,7 @@ fn render_timeline_group_box(
         .w(px(total_width))
         .border_t_1()
         .border_b_1()
-        .border_color(group_color.opacity(0.35))
+        .border_color(frame_border)
         .flex()
         .flex_col()
         .child(header_strip)
@@ -3430,95 +3329,6 @@ fn render_header_context_menu(
     .with_priority(3)
 }
 
-fn render_column_picker_popover(
-    position: gpui::Point<gpui::Pixels>,
-    visible: [bool; 8],
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
-    deferred(
-        anchored()
-            .position(position)
-            .snap_to_window_with_margin(px(8.0))
-            .child(
-                div()
-                    .w(px(164.0))
-                    .p_1p5()
-                    .rounded(px(10.0))
-                    .bg(theme.surface_elevated)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _event, _window, cx| {
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_size(theme.font_px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .child("选择展示字段"),
-                    )
-                    .children(
-                        COLUMN_HEADERS
-                            .iter()
-                            .enumerate()
-                            .skip(1)
-                            .map(|(idx, label)| {
-                                let is_shown = visible[idx];
-                                div()
-                                    .id(("col-toggle", idx))
-                                    .h(px(28.0))
-                                    .px_2()
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.surface_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _event, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_column_visibility(idx, cx);
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme.font_px(13.0))
-                                            .text_color(if is_shown {
-                                                theme.text_primary
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(*label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme.font_px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if is_shown {
-                                                theme.accent_text
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .child("✓"),
-                                    )
-                            }),
-                    ),
-            ),
-    )
-    .with_priority(3)
-}
-
 fn render_date_cell_menu(
     view: &WorkspaceView,
     menu: DateCellMenu,
@@ -4529,6 +4339,22 @@ fn empty_cell(width: f32, theme: Theme) -> Div {
         .border_color(theme.grid_line)
 }
 
+fn compute_month_spans(timeline_start: SimpleDate, total_days: usize) -> Vec<(i32, u8, usize)> {
+    let mut month_spans: Vec<(i32, u8, usize)> = Vec::new();
+    for offset in 0..total_days {
+        let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
+        if let Some(last) = month_spans.last_mut()
+            && last.0 == date.year()
+            && last.1 == date.month()
+        {
+            last.2 += 1;
+        } else {
+            month_spans.push((date.year(), date.month(), 1));
+        }
+    }
+    month_spans
+}
+
 fn render_empty_timeline_row(
     timeline_start: SimpleDate,
     total_days: usize,
@@ -4539,6 +4365,56 @@ fn render_empty_timeline_row(
 ) -> Div {
     let release_color: Hsla = theme.release.fill;
 
+    if day_width < 12.0 {
+        let month_spans = compute_month_spans(timeline_start, total_days);
+        let today_x = {
+            let offset = timeline_start.days_between(today);
+            (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days))
+                .then(|| (f32_from_i64(offset) + 0.5) * day_width - 0.75)
+        };
+        let release_x = release_date.and_then(|date| {
+            let offset = timeline_start.days_between(date);
+            (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then(|| {
+                let shift = if date == today { 2.5 } else { -0.75 };
+                (f32_from_i64(offset) + 0.5) * day_width + shift
+            })
+        });
+        return div()
+            .relative()
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .children(month_spans.into_iter().map(|(_, _, count)| {
+                div()
+                    .w(px(f32_from_usize(count) * day_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(theme.border.opacity(0.45))
+            }))
+            .when_some(today_x, |el, x| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(x))
+                        .w(px(1.5))
+                        .h_full()
+                        .bg(theme.accent.opacity(0.55)),
+                )
+            })
+            .when_some(release_x, |el, x| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(x))
+                        .w(px(1.5))
+                        .h_full()
+                        .bg(release_color.opacity(0.55)),
+                )
+            });
+    }
+
     div()
         .h(px(ROW_HEIGHT))
         .flex()
@@ -4547,6 +4423,7 @@ fn render_empty_timeline_row(
             let is_today = date == today;
             let is_release = release_date == Some(date);
             let is_weekend = date.is_weekend();
+            let is_week_start = date.weekday_monday_zero() == 0;
 
             div()
                 .relative()
@@ -4558,6 +4435,17 @@ fn render_empty_timeline_row(
                 })
                 .when(is_release && !is_today, |el| {
                     el.bg(release_color.opacity(0.045))
+                })
+                .when(is_week_start && day_width >= 12.0, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(1.0))
+                            .h_full()
+                            .bg(theme.border.opacity(0.55)),
+                    )
                 })
                 .when(is_today, |el| {
                     el.bg(theme.accent.opacity(0.06)).child(
@@ -4592,41 +4480,64 @@ fn render_timeline_header(
     release: Option<&ProjectReleaseMilestone>,
     theme: Theme,
 ) -> Div {
-    let mut month_spans: Vec<(i32, u8, usize)> = Vec::new();
-    for offset in 0..total_days {
-        let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
-        if let Some(last) = month_spans.last_mut()
-            && last.0 == date.year()
-            && last.1 == date.month()
-        {
-            last.2 += 1;
-        } else {
-            month_spans.push((date.year(), date.month(), 1));
-        }
-    }
+    let month_spans = compute_month_spans(timeline_start, total_days);
+    let is_day_scale = day_width >= 48.0;
+    let is_week_scale = !is_day_scale && day_width >= 12.0;
 
     let scrolled_x = (-timeline_scroll_left).max(0.0);
-    let mut month_items: Vec<(Option<String>, f32, f32)> = Vec::with_capacity(month_spans.len());
-    let mut cursor_x = 0.0_f32;
-    for (year, month, count) in month_spans {
-        let span_width = f32_from_usize(count) * day_width;
-        let visible_start = scrolled_x.max(cursor_x);
-        let visible_width = (cursor_x + span_width - visible_start).max(0.0);
-        let label = if visible_width >= 66.0 {
-            Some(format!("{year:04}-{month:02}"))
-        } else if visible_width >= 30.0 {
-            Some(format!("{month}月"))
-        } else {
-            None
-        };
-        let label_reserve = if visible_width >= 66.0 { 72.0 } else { 36.0 };
-        let sticky_offset =
-            (scrolled_x - cursor_x).clamp(0.0, (span_width - label_reserve).max(0.0));
-        month_items.push((label, span_width, sticky_offset));
-        cursor_x += span_width;
-    }
+    let top_row_items: Vec<(Option<String>, f32, f32)> = if is_day_scale || is_week_scale {
+        let mut items = Vec::with_capacity(month_spans.len());
+        let mut cursor_x = 0.0_f32;
+        for &(year, month, count) in &month_spans {
+            let span_width = f32_from_usize(count) * day_width;
+            let visible_start = scrolled_x.max(cursor_x);
+            let visible_width = (cursor_x + span_width - visible_start).max(0.0);
+            let label = if visible_width >= 66.0 {
+                Some(format!("{year:04}-{month:02}"))
+            } else if visible_width >= 30.0 {
+                Some(format!("{month}月"))
+            } else {
+                None
+            };
+            let label_reserve = if visible_width >= 66.0 { 72.0 } else { 36.0 };
+            let sticky_offset =
+                (scrolled_x - cursor_x).clamp(0.0, (span_width - label_reserve).max(0.0));
+            items.push((label, span_width, sticky_offset));
+            cursor_x += span_width;
+        }
+        items
+    } else {
+        // Month view: top row shows years, bottom row shows months.
+        let mut year_spans: Vec<(i32, usize)> = Vec::new();
+        for &(year, _, count) in &month_spans {
+            if let Some(last) = year_spans.last_mut()
+                && last.0 == year
+            {
+                last.1 += count;
+            } else {
+                year_spans.push((year, count));
+            }
+        }
+        let mut items = Vec::with_capacity(year_spans.len());
+        let mut cursor_x = 0.0_f32;
+        for (year, count) in year_spans {
+            let span_width = f32_from_usize(count) * day_width;
+            let visible_start = scrolled_x.max(cursor_x);
+            let visible_width = (cursor_x + span_width - visible_start).max(0.0);
+            let label = (visible_width >= 44.0).then(|| format!("{year}年"));
+            let sticky_offset = (scrolled_x - cursor_x).clamp(0.0, (span_width - 56.0).max(0.0));
+            items.push((label, span_width, sticky_offset));
+            cursor_x += span_width;
+        }
+        items
+    };
 
-    let show_weekday = day_width >= 48.0;
+    let today_offset = {
+        let offset = timeline_start.days_between(today);
+        (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then_some(offset)
+    };
+    let today_x = today_offset.map(|offset| (f32_from_i64(offset) + 0.5) * day_width);
+
     let release_fill: Hsla = theme.release.fill;
     let release_text: Hsla = theme.release.text;
     let release_flag = release.and_then(|milestone| {
@@ -4638,6 +4549,196 @@ fn render_timeline_header(
             None
         }
     });
+
+    let bottom_row = if is_day_scale {
+        div()
+            .flex_1()
+            .flex()
+            .children((0..total_days).map(|offset| {
+                let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
+                let is_today = date == today;
+                let is_release = release.is_some_and(|m| m.date == date);
+                let is_weekend = date.is_weekend();
+                let wd = WEEKDAY_LABELS
+                    .get(usize::from(date.weekday_monday_zero()))
+                    .copied()
+                    .unwrap_or("");
+                let label = format!("{:02} {wd}", date.day());
+
+                div()
+                    .w(px(day_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_weekend && !is_today && !is_release, |el| {
+                        el.bg(theme.weekend_bg)
+                    })
+                    .when(is_release && !is_today, |el| {
+                        el.bg(release_fill.opacity(0.08))
+                    })
+                    .child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .whitespace_nowrap()
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(if is_today || is_release {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .bg(if is_today {
+                                theme.accent_fill
+                            } else if is_release {
+                                release_fill.opacity(0.16)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .text_color(if is_today {
+                                theme.on_accent
+                            } else if is_release {
+                                release_text
+                            } else if is_weekend {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(label),
+                    )
+            }))
+    } else if is_week_scale {
+        // Week view: group into Monday-aligned weekly cells with readable date ranges.
+        let mut week_spans: Vec<(SimpleDate, SimpleDate, usize, bool)> = Vec::new();
+        let mut cursor = 0_usize;
+        while cursor < total_days {
+            let start = timeline_start.add_days(i64::try_from(cursor).unwrap_or(0));
+            let days_to_sunday = 7 - usize::from(start.weekday_monday_zero());
+            let count = days_to_sunday.min(total_days - cursor);
+            let end = start.add_days(i64::try_from(count.saturating_sub(1)).unwrap_or(0));
+            let contains_today = today >= start && today <= end;
+            week_spans.push((start, end, count, contains_today));
+            cursor += count;
+        }
+
+        div()
+            .relative()
+            .flex_1()
+            .flex()
+            .children(
+                week_spans
+                    .into_iter()
+                    .map(|(start, end, count, contains_today)| {
+                        let span_width = f32_from_usize(count) * day_width;
+                        let label = if span_width >= 82.0 {
+                            format!(
+                                "{:02}/{:02}–{:02}/{:02}",
+                                start.month(),
+                                start.day(),
+                                end.month(),
+                                end.day()
+                            )
+                        } else if span_width >= 40.0 {
+                            format!("{:02}/{:02}", start.month(), start.day())
+                        } else {
+                            String::new()
+                        };
+
+                        div()
+                            .w(px(span_width))
+                            .h_full()
+                            .pl(px(6.0))
+                            .pr_1()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .border_r_1()
+                            .border_color(theme.grid_line)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(theme.font_px(11.0))
+                                    .font_weight(if contains_today {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if contains_today {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .child(label),
+                            )
+                    }),
+            )
+            .when_some(today_x, |el, x| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(2.0))
+                        .left(px(x - 3.0))
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(theme.accent_fill),
+                )
+            })
+    } else {
+        // Month view: clean monthly cells with a subtle dot indicator for today.
+        div()
+            .relative()
+            .flex_1()
+            .flex()
+            .children(month_spans.into_iter().map(|(year, month, count)| {
+                let span_width = f32_from_usize(count) * day_width;
+                let is_current_month = year == today.year() && month == today.month();
+                let label = if span_width >= 36.0 {
+                    format!("{month}月")
+                } else {
+                    String::new()
+                };
+                div()
+                    .w(px(span_width))
+                    .h_full()
+                    .pl(px(8.0))
+                    .pr_1()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .border_r_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(if is_current_month {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_current_month {
+                                theme.accent_text
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(label),
+                    )
+            }))
+            .when_some(today_x, |el, x| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(2.0))
+                        .left(px(x - 3.0))
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(theme.accent_fill),
+                )
+            })
+    };
 
     div()
         .relative()
@@ -4652,7 +4753,7 @@ fn render_timeline_header(
                 .border_b_1()
                 .border_color(theme.grid_line)
                 .children(
-                    month_items
+                    top_row_items
                         .into_iter()
                         .map(|(label, span_width, sticky_offset)| {
                             div()
@@ -4679,75 +4780,7 @@ fn render_timeline_header(
                         }),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .children((0..total_days).map(|offset| {
-                    let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
-                    let is_today = date == today;
-                    let is_release = release.is_some_and(|m| m.date == date);
-                    let is_weekend = date.is_weekend();
-                    let label = if show_weekday {
-                        let wd = WEEKDAY_LABELS
-                            .get(usize::from(date.weekday_monday_zero()))
-                            .copied()
-                            .unwrap_or("");
-                        format!("{:02} {wd}", date.day())
-                    } else if day_width >= 14.0 {
-                        if date.weekday_monday_zero() == 0 {
-                            format!("{:02}", date.day())
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-
-                    div()
-                        .w(px(day_width))
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(is_weekend && !is_today && !is_release, |el| {
-                            el.bg(theme.weekend_bg)
-                        })
-                        .when(is_release && !is_today, |el| {
-                            el.bg(release_fill.opacity(0.08))
-                        })
-                        .child(
-                            div()
-                                .px_1()
-                                .rounded_sm()
-                                .whitespace_nowrap()
-                                .text_size(theme.font_px(11.0))
-                                .font_weight(if is_today || is_release {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .bg(if is_today {
-                                    theme.accent_fill
-                                } else if is_release {
-                                    release_fill.opacity(0.16)
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .text_color(if is_today {
-                                    theme.on_accent
-                                } else if is_release {
-                                    release_text
-                                } else if is_weekend {
-                                    theme.text_muted
-                                } else {
-                                    theme.text_primary
-                                })
-                                .child(label),
-                        )
-                })),
-        )
+        .child(bottom_row)
         .when_some(release_flag, |el, (x, label)| {
             el.child(
                 div()
@@ -4930,6 +4963,114 @@ fn render_timeline_row(
         })
     };
 
+    let inline_bar_label = !has_pipeline_segments && bar_width >= 88.0;
+    let show_outside_title = has_pipeline_segments || !inline_bar_label;
+    let row_bg_layer = if day_width < 12.0 {
+        let month_spans = compute_month_spans(timeline_start, total_days);
+        let today_x = {
+            let offset = timeline_start.days_between(today);
+            (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days))
+                .then(|| (f32_from_i64(offset) + 0.5) * day_width - 0.75)
+        };
+        let release_x = release_date.and_then(|date| {
+            let offset = timeline_start.days_between(date);
+            (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then(|| {
+                let shift = if date == today { 2.5 } else { -0.75 };
+                (f32_from_i64(offset) + 0.5) * day_width + shift
+            })
+        });
+        div()
+            .relative()
+            .flex()
+            .h_full()
+            .children(month_spans.into_iter().map(|(_, _, count)| {
+                div()
+                    .w(px(f32_from_usize(count) * day_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(theme.border.opacity(0.45))
+            }))
+            .when_some(today_x, |el, x| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(x))
+                        .w(px(1.5))
+                        .h_full()
+                        .bg(theme.accent.opacity(0.6)),
+                )
+            })
+            .when_some(release_x, |el, x| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(x))
+                        .w(px(1.5))
+                        .h_full()
+                        .bg(release_color.opacity(0.55)),
+                )
+            })
+    } else {
+        div()
+            .flex()
+            .h_full()
+            .children((0..total_days).map(|offset| {
+                let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
+                let is_today = date == today;
+                let is_release = release_date == Some(date);
+                let is_weekend = date.is_weekend();
+                let is_week_start = date.weekday_monday_zero() == 0;
+
+                div()
+                    .relative()
+                    .w(px(day_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .when(
+                        is_weekend && !is_selected && !is_today && !is_release,
+                        |el| el.bg(theme.weekend_bg),
+                    )
+                    .when(is_release && !is_selected && !is_today, |el| {
+                        el.bg(release_color.opacity(0.045))
+                    })
+                    .when(is_week_start && day_width >= 12.0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(px(1.0))
+                                .h_full()
+                                .bg(theme.border.opacity(0.55)),
+                        )
+                    })
+                    .when(is_today, |el| {
+                        el.when(!is_selected, |t| t.bg(theme.accent.opacity(0.06)))
+                            .child(
+                                div()
+                                    .mx_auto()
+                                    .w(px(1.5))
+                                    .h_full()
+                                    .bg(theme.accent.opacity(0.6)),
+                            )
+                    })
+                    .when(is_release, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(day_width * 0.5 + if is_today { 2.5 } else { -0.75 }))
+                                .w(px(1.5))
+                                .h_full()
+                                .bg(release_color.opacity(0.55)),
+                        )
+                    })
+            }))
+    };
+
     div()
         .id(("timeline-row", raw_id))
         .relative()
@@ -4966,58 +5107,7 @@ fn render_timeline_row(
                 this.open_task_context_menu(task_id, date, event.position, cx);
             }),
         )
-        .children((0..total_days).map(|offset| {
-            let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
-            let is_today = date == today;
-            let is_release = release_date == Some(date);
-            let is_weekend = date.is_weekend();
-            let is_week_start = date.weekday_monday_zero() == 0;
-
-            div()
-                .relative()
-                .w(px(day_width))
-                .h_full()
-                .flex_shrink_0()
-                .when(
-                    is_weekend && !is_selected && !is_today && !is_release,
-                    |el| el.bg(theme.weekend_bg),
-                )
-                .when(is_release && !is_selected && !is_today, |el| {
-                    el.bg(release_color.opacity(0.045))
-                })
-                .when(is_week_start && day_width >= 12.0, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w(px(1.0))
-                            .h_full()
-                            .bg(theme.border.opacity(0.55)),
-                    )
-                })
-                .when(is_today, |el| {
-                    el.when(!is_selected, |t| t.bg(theme.accent.opacity(0.06)))
-                        .child(
-                            div()
-                                .mx_auto()
-                                .w(px(1.5))
-                                .h_full()
-                                .bg(theme.accent.opacity(0.6)),
-                        )
-                })
-                .when(is_release, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(day_width * 0.5 + if is_today { 2.5 } else { -0.75 }))
-                            .w(px(1.5))
-                            .h_full()
-                            .bg(release_color.opacity(0.55)),
-                    )
-                })
-        }))
+        .child(row_bg_layer)
         .child(
             div()
                 .id(("gantt-bar", raw_id))
@@ -5077,26 +5167,28 @@ fn render_timeline_row(
                             .h_full()
                             .bg(bar_color),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h_full()
-                            .pl_2p5()
-                            .pr_2()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_size(theme.font_px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_primary)
-                                    .truncate()
-                                    .child(bar_label),
-                            ),
-                    )
+                    .when(inline_bar_label, |el| {
+                        el.child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h_full()
+                                .pl_2p5()
+                                .pr_2()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(theme.font_px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .truncate()
+                                        .child(bar_label),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id(("bar-resize-start", raw_id))
@@ -5148,7 +5240,7 @@ fn render_timeline_row(
                             ),
                     )
                 })
-                .when(has_pipeline_segments, |el| {
+                .when(show_outside_title, |el| {
                     el.children(fills).child(
                         div()
                             .absolute()
@@ -5212,7 +5304,7 @@ fn render_timeline_row(
                     )
                 }),
         )
-        .when(has_pipeline_segments, |el| {
+        .when(show_outside_title, |el| {
             let mut title_left = bar_left + bar_width + 8.0;
             if let Some(marker_x) = launch_marker_left
                 && marker_x >= bar_left + bar_width - 2.0
@@ -5640,8 +5732,6 @@ fn build_pipeline_fills(
                     (Some(format!("等待{days}天")), false)
                 } else if width >= 40.0 {
                     (Some(format!("等{days}天")), true)
-                } else if width >= 22.0 {
-                    (Some("等".to_string()), true)
                 } else {
                     (None, true)
                 };
@@ -5790,7 +5880,7 @@ fn build_pipeline_fills(
                         );
                     }),
                 );
-            if width >= 38.0 {
+            if width >= 46.0 {
                 let label: SharedString = if is_active {
                     format!("{}中", stage.stage_key.label()).into()
                 } else {

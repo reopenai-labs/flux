@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-use gpui::{App, KeyBinding, Keystroke, actions};
+use gpui::{App, KeyBinding, Keystroke, Menu, MenuItem, OsAction, actions};
 
 actions!(
     flux,
@@ -25,6 +25,13 @@ actions!(
         TimelineMonthAction,
         MinimizeWindow,
         ZoomWindow,
+        ToggleColPriority,
+        ToggleColAssignee,
+        ToggleColStage,
+        ToggleColExpectedLaunch,
+        ToggleColStartDate,
+        ToggleColEndDate,
+        ToggleColDependencies,
     ]
 );
 
@@ -204,6 +211,89 @@ pub fn register_keybindings(cx: &mut App, overrides: &BTreeMap<String, String>) 
         KeyBinding::new(key("timeline_week", "cmd-2"), TimelineWeekAction, None),
         KeyBinding::new(key("timeline_month", "cmd-3"), TimelineMonthAction, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
+    ]);
+}
+
+/// Registers (or refreshes) the native macOS application menu bar, including
+/// live checkmarks for visible Gantt table columns under `视图 → 显示字段`.
+pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
+    let visible = col_visible.unwrap_or(crate::workspace::DEFAULT_COL_VISIBLE);
+    let col_label = |idx: usize, name: &str| -> String {
+        if visible[idx] {
+            format!("✓ {name}")
+        } else {
+            format!("    {name}")
+        }
+    };
+
+    cx.set_menus(vec![
+        Menu {
+            name: "Flux".into(),
+            items: vec![
+                MenuItem::action("设置…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("退出 Flux", Quit),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "文件".into(),
+            items: vec![
+                MenuItem::action("新建项目…", NewProjectAction),
+                MenuItem::action("新建任务…", NewTaskAction),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "编辑".into(),
+            items: vec![
+                MenuItem::os_action("撤销", UndoAction, OsAction::Undo),
+                MenuItem::os_action("重做", RedoAction, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("剪切", CutAction, OsAction::Cut),
+                MenuItem::os_action("复制", CopyAction, OsAction::Copy),
+                MenuItem::os_action("粘贴", PasteAction, OsAction::Paste),
+                MenuItem::os_action("全选", SelectAllAction, OsAction::SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("查找任务…", FocusSearch),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "视图".into(),
+            items: vec![
+                MenuItem::action("切换侧边栏", ToggleSidebar),
+                MenuItem::action("仅日历视图", ToggleCalendarOnly),
+                MenuItem::action("跳到今天", JumpToToday),
+                MenuItem::separator(),
+                MenuItem::action("日视图", TimelineDayAction),
+                MenuItem::action("周视图", TimelineWeekAction),
+                MenuItem::action("月视图", TimelineMonthAction),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: "显示字段".into(),
+                    items: vec![
+                        MenuItem::action(col_label(1, "优先级"), ToggleColPriority),
+                        MenuItem::action(col_label(2, "负责人"), ToggleColAssignee),
+                        MenuItem::action(col_label(3, "当前阶段"), ToggleColStage),
+                        MenuItem::action(col_label(4, "预计上线"), ToggleColExpectedLaunch),
+                        MenuItem::action(col_label(5, "开始日期"), ToggleColStartDate),
+                        MenuItem::action(col_label(6, "结束日期"), ToggleColEndDate),
+                        MenuItem::action(col_label(7, "外部依赖"), ToggleColDependencies),
+                    ],
+                    disabled: false,
+                }),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "窗口".into(),
+            items: vec![
+                MenuItem::action("最小化", MinimizeWindow),
+                MenuItem::action("缩放", ZoomWindow),
+            ],
+            disabled: false,
+        },
     ]);
 }
 

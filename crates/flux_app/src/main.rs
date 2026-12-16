@@ -5,15 +5,10 @@ use flux_assets::FluxAssets;
 use flux_config::{AppConfig, AppState};
 use flux_core::AppPaths;
 use flux_storage::Database;
-use flux_ui::{
-    CopyAction, CutAction, FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction,
-    NewTaskAction, OpenSettings, PasteAction, Quit, RedoAction, SelectAllAction, Theme,
-    TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly, ToggleSidebar,
-    UndoAction, WorkspaceView, ZoomWindow, register_keybindings,
-};
+use flux_ui::{OpenSettings, Quit, Theme, WorkspaceView, register_app_menus, register_keybindings};
 use gpui::{
-    App, AppContext, Bounds, Focusable, Menu, MenuItem, OsAction, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
+    App, AppContext, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, point, px, size,
 };
 use tracing::{error, info};
 
@@ -52,61 +47,7 @@ fn main() -> Result<()> {
                 cx.quit();
             });
 
-            cx.set_menus(vec![
-                Menu {
-                    name: "Flux".into(),
-                    items: vec![
-                        MenuItem::action("设置…", OpenSettings),
-                        MenuItem::separator(),
-                        MenuItem::action("退出 Flux", Quit),
-                    ],
-                    disabled: false,
-                },
-                Menu {
-                    name: "文件".into(),
-                    items: vec![
-                        MenuItem::action("新建项目…", NewProjectAction),
-                        MenuItem::action("新建任务…", NewTaskAction),
-                    ],
-                    disabled: false,
-                },
-                Menu {
-                    name: "编辑".into(),
-                    items: vec![
-                        MenuItem::os_action("撤销", UndoAction, OsAction::Undo),
-                        MenuItem::os_action("重做", RedoAction, OsAction::Redo),
-                        MenuItem::separator(),
-                        MenuItem::os_action("剪切", CutAction, OsAction::Cut),
-                        MenuItem::os_action("复制", CopyAction, OsAction::Copy),
-                        MenuItem::os_action("粘贴", PasteAction, OsAction::Paste),
-                        MenuItem::os_action("全选", SelectAllAction, OsAction::SelectAll),
-                        MenuItem::separator(),
-                        MenuItem::action("查找任务…", FocusSearch),
-                    ],
-                    disabled: false,
-                },
-                Menu {
-                    name: "视图".into(),
-                    items: vec![
-                        MenuItem::action("切换侧边栏", ToggleSidebar),
-                        MenuItem::action("仅日历视图", ToggleCalendarOnly),
-                        MenuItem::action("跳到今天", JumpToToday),
-                        MenuItem::separator(),
-                        MenuItem::action("日视图", TimelineDayAction),
-                        MenuItem::action("周视图", TimelineWeekAction),
-                        MenuItem::action("月视图", TimelineMonthAction),
-                    ],
-                    disabled: false,
-                },
-                Menu {
-                    name: "窗口".into(),
-                    items: vec![
-                        MenuItem::action("最小化", MinimizeWindow),
-                        MenuItem::action("缩放", ZoomWindow),
-                    ],
-                    disabled: false,
-                },
-            ]);
+            register_app_menus(cx, state.col_visible);
 
             let saved_width = state.window.width.clamp(800.0, 4000.0);
             let saved_height = state.window.height.clamp(560.0, 3000.0);

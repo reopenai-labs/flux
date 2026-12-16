@@ -23,7 +23,9 @@ use crate::Theme;
 use crate::actions::{
     FocusSearch, JumpToToday, MinimizeWindow, NewProjectAction, NewTaskAction, OpenSettings,
     SHORTCUT_SPECS, TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly,
-    ToggleSidebar, ZoomWindow, effective_key_for, keystroke_to_spec, register_keybindings,
+    ToggleColAssignee, ToggleColDependencies, ToggleColEndDate, ToggleColExpectedLaunch,
+    ToggleColPriority, ToggleColStage, ToggleColStartDate, ToggleSidebar, ZoomWindow,
+    effective_key_for, keystroke_to_spec, register_app_menus, register_keybindings,
 };
 use crate::gantt::{render_confirm_dialog, render_gantt};
 use crate::settings::{SettingsTab, render_settings_page};
@@ -86,8 +88,16 @@ impl TimelineScale {
     pub(crate) const fn day_width(self) -> f32 {
         match self {
             Self::Day => DAY_COLUMN_WIDTH,
-            Self::Week => 16.0,
-            Self::Month => 5.0,
+            Self::Week => 22.0,
+            Self::Month => 8.0,
+        }
+    }
+
+    pub(crate) const fn min_span_days(self) -> i64 {
+        match self {
+            Self::Day => 31,
+            Self::Week => 112,
+            Self::Month => 240,
         }
     }
 
@@ -436,7 +446,6 @@ pub struct WorkspaceView {
     pub(crate) col_widths: [f32; 8],
     pub(crate) col_visible: [bool; 8],
     pub(crate) col_order: [usize; 8],
-    pub(crate) column_picker_open: Option<Point<Pixels>>,
     pub(crate) header_context_menu: Option<ColumnHeaderContextMenu>,
     pub(crate) resizing_col: Option<ColumnResizeState>,
     pub(crate) project_form: Option<ProjectFormState>,
@@ -567,7 +576,6 @@ impl WorkspaceView {
             col_widths,
             col_visible,
             col_order,
-            column_picker_open: None,
             header_context_menu: None,
             resizing_col: None,
             project_form: None,
@@ -826,28 +834,7 @@ impl WorkspaceView {
         self.group_context_menu = None;
         self.header_context_menu = None;
         self.filter_menu_open = None;
-        self.column_picker_open = None;
         self.date_cell_menu = None;
-    }
-
-    pub(crate) fn toggle_column_picker(
-        &mut self,
-        position: Point<Pixels>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.active_cell_edit.is_some() {
-            self.commit_cell_edit(cx);
-        }
-        if self.group_name_edit.is_some() {
-            self.commit_group_name_edit(cx);
-        }
-        self.clear_task_selection();
-        let was_open = self.column_picker_open.is_some();
-        self.clear_all_popovers();
-        if !was_open {
-            self.column_picker_open = Some(position);
-        }
-        cx.notify();
     }
 
     pub(crate) fn toggle_column_visibility(
@@ -875,6 +862,7 @@ impl WorkspaceView {
         self.table_h_scroll
             .set_offset(point(px(-cur_scroll), px(0.0)));
         self.persist_ui_state(cx);
+        register_app_menus(cx, Some(self.col_visible));
         cx.notify();
     }
 
@@ -1323,6 +1311,7 @@ impl WorkspaceView {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<'_, Self>) {
         self.sidebar_visible = !self.sidebar_visible;
         self.persist_ui_state(cx);
+        register_app_menus(cx, Some(self.col_visible));
         cx.notify();
     }
 
@@ -1345,6 +1334,7 @@ impl WorkspaceView {
         self.timeline_h_scroll
             .set_offset(point(px(-next_scroll), offset.y));
         self.persist_ui_state(cx);
+        register_app_menus(cx, Some(self.col_visible));
         cx.notify();
     }
 
@@ -2072,6 +2062,7 @@ impl WorkspaceView {
         self.table_pane_width = total.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         self.table_h_scroll.set_offset(point(px(0.0), px(0.0)));
         self.persist_ui_state(cx);
+        register_app_menus(cx, Some(self.col_visible));
         cx.notify();
     }
 
@@ -2091,6 +2082,7 @@ impl WorkspaceView {
             .min(total)
             .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         self.persist_ui_state(cx);
+        register_app_menus(cx, Some(self.col_visible));
         cx.notify();
     }
 
@@ -2479,7 +2471,6 @@ impl WorkspaceView {
             || self.context_menu.is_some()
             || self.group_context_menu.is_some()
             || self.header_context_menu.is_some()
-            || self.column_picker_open.is_some()
             || self.filter_menu_open.is_some()
             || self.date_cell_menu.is_some()
         {
@@ -4334,9 +4325,25 @@ impl WorkspaceView {
             .chain(stage_dates.clone().flatten())
             .min();
         let default_left = compute_default_left_date(today, earliest_start);
-        let min_date = earliest_start.map_or(default_left, |earliest| {
+        let mut min_date = earliest_start.map_or(default_left, |earliest| {
             default_left.min(earliest.add_days(-1))
         });
+        match self.timeline_scale {
+            TimelineScale::Day => {}
+            TimelineScale::Week => {
+                // Align to Monday so weekly header blocks and grid lines start cleanly.
+                let wd = i64::from(min_date.weekday_monday_zero());
+                if wd > 0 {
+                    min_date = min_date.add_days(-wd);
+                }
+            }
+            TimelineScale::Month => {
+                // Align to the first day of the month for crisp monthly columns.
+                if let Some(month_start) = SimpleDate::new(min_date.year(), min_date.month(), 1) {
+                    min_date = month_start;
+                }
+            }
+        }
 
         let project_release = self.selected_project().and_then(|p| p.next_release_date);
         let latest_tail = self
@@ -4350,12 +4357,19 @@ impl WorkspaceView {
             .chain(milestone_dates)
             .chain(project_release)
             .max();
+        let min_span = self.timeline_scale.min_span_days();
+        let tail_pad = match self.timeline_scale {
+            TimelineScale::Day => 7,
+            TimelineScale::Week => 14,
+            TimelineScale::Month => 30,
+        };
         let max_date = latest_tail
-            .map_or(today.add_days(25), |tail| tail.add_days(7))
+            .map_or(today.add_days(25), |tail| tail.add_days(tail_pad))
             .max(default_left.add_days(30))
-            .max(today.add_days(20));
+            .max(today.add_days(20))
+            .max(min_date.add_days(min_span - 1));
 
-        let span = (min_date.days_between(max_date) + 1).clamp(31, 730);
+        let span = (min_date.days_between(max_date) + 1).clamp(min_span, 730);
         let total_days = usize::try_from(span).unwrap_or(31);
         (min_date, total_days)
     }
@@ -4920,6 +4934,7 @@ impl WorkspaceView {
         self.clear_all_popovers();
         self.calendar_only = !self.calendar_only;
         self.persist_ui_state(cx);
+        register_app_menus(cx, Some(self.col_visible));
         cx.notify();
     }
 
@@ -5134,7 +5149,6 @@ impl WorkspaceView {
             || self.context_menu.is_some()
             || self.group_context_menu.is_some()
             || self.header_context_menu.is_some()
-            || self.column_picker_open.is_some()
             || self.filter_menu_open.is_some()
             || self.date_cell_menu.is_some()
         {
@@ -5261,6 +5275,29 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &TimelineMonthAction, _window, cx| {
                 this.set_timeline_scale(TimelineScale::Month, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleColPriority, _window, cx| {
+                this.toggle_column_visibility(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleColAssignee, _window, cx| {
+                this.toggle_column_visibility(2, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleColStage, _window, cx| {
+                this.toggle_column_visibility(3, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleColExpectedLaunch, _window, cx| {
+                    this.toggle_column_visibility(4, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ToggleColStartDate, _window, cx| {
+                this.toggle_column_visibility(5, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleColEndDate, _window, cx| {
+                this.toggle_column_visibility(6, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleColDependencies, _window, cx| {
+                this.toggle_column_visibility(7, cx);
             }))
             .on_action(cx.listener(|_this, _: &MinimizeWindow, window, _cx| {
                 window.minimize_window();
