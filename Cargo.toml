@@ -5,6 +5,7 @@ members = [
     "crates/flux_assets",
     "crates/flux_config",
     "crates/flux_core",
+    "crates/flux_macos",
     "crates/flux_storage",
     "crates/flux_ui",
 ]
@@ -20,6 +21,7 @@ license = "MIT OR Apache-2.0"
 flux_assets = { path = "crates/flux_assets" }
 flux_config = { path = "crates/flux_config" }
 flux_core = { path = "crates/flux_core" }
+flux_macos = { path = "crates/flux_macos" }
 flux_storage = { path = "crates/flux_storage" }
 flux_ui = { path = "crates/flux_ui" }
 
@@ -27,6 +29,12 @@ flux_ui = { path = "crates/flux_ui" }
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
 rust-embed = "8"
+
+# macOS native interop (isolated in flux_macos)
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppearance", "NSGraphics", "NSResponder", "NSView", "NSVisualEffectView"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSEnumerator", "NSGeometry", "NSObject", "NSString"] }
+raw-window-handle = "0.6"
 
 # Storage
 rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }

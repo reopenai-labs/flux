@@ -1,0 +1,97 @@
+//! Minimal `AppKit` FFI bridge for platform capabilities GPUI does not expose.
+//!
+//! All `unsafe` in this crate is confined to bridging `raw-window-handle`
+//! pointers into typed `objc2` objects on the `AppKit` main thread.
+
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSAutoresizingMaskOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+/// Installs or updates the native macOS sidebar material behind the window.
+///
+/// GPUI's `WindowBackgroundAppearance::Blurred` uses an `NSVisualEffectView`
+/// but strips its material tint and color-saturation filters, leaving only the
+/// raw blur of the desktop. This installs a standard `NSVisualEffectView`
+/// configured with `NSVisualEffectMaterial::Sidebar` below GPUI's content view
+/// so the sidebar renders with the same system material as Finder and other
+/// native macOS apps.
+///
+/// The first call creates and attaches the effect view; later calls only sync
+/// its light/dark appearance when `dark` changes, so it is safe to invoke on
+/// every render pass.
+pub fn sync_sidebar_material(window: &impl HasWindowHandle, dark: bool) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+
+    // SAFETY: `AppKitWindowHandle::ns_view` is documented to be a live `NSView`
+    // owned by the platform window for the lifetime of the handle, and we
+    // verified we are on the main thread above.
+    let ns_view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+
+    // SAFETY: `ns_view` is GPUI's content view installed in the window's
+    // content view hierarchy, so it has a superview that stays alive for this
+    // synchronous call while the window handle is borrowed.
+    let Some(container) = (unsafe { ns_view.superview() }) else {
+        return;
+    };
+
+    let effect_view = match find_sidebar_material(&container) {
+        Some(view) => view,
+        None => install_sidebar_material(&container, mtm),
+    };
+
+    // SAFETY: AppKit's appearance name constants are immutable strings that
+    // live for the entire process lifetime.
+    let desired_name = unsafe {
+        if dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        }
+    };
+    if let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
+        let already_matches = effect_view
+            .appearance()
+            .is_some_and(|current| current.name().isEqualToString(desired_name));
+        if !already_matches {
+            effect_view.setAppearance(Some(&desired));
+        }
+    }
+}
+
+fn find_sidebar_material(container: &NSView) -> Option<objc2::rc::Retained<NSVisualEffectView>> {
+    container.subviews().iter().find_map(|subview| {
+        subview
+            .downcast::<NSVisualEffectView>()
+            .ok()
+            .filter(|effect| effect.material() == NSVisualEffectMaterial::Sidebar)
+    })
+}
+
+fn install_sidebar_material(
+    container: &NSView,
+    mtm: MainThreadMarker,
+) -> objc2::rc::Retained<NSVisualEffectView> {
+    let effect_view = NSVisualEffectView::new(mtm);
+    effect_view.setMaterial(NSVisualEffectMaterial::Sidebar);
+    effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    effect_view.setState(NSVisualEffectState::FollowsWindowActiveState);
+    effect_view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    effect_view.setFrame(container.bounds());
+    let effect_as_view: &NSView = &effect_view;
+    container.addSubview_positioned_relativeTo(effect_as_view, NSWindowOrderingMode::Below, None);
+    effect_view
+}

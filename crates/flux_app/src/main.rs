@@ -61,7 +61,9 @@ fn main() -> Result<()> {
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(14.0), px(18.0))),
                     }),
-                    window_background: WindowBackgroundAppearance::Blurred,
+                    // The sidebar's native NSVisualEffectView material is
+                    // installed behind the content view by `flux_macos`.
+                    window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
                 move |window, cx| {

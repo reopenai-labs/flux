@@ -28,6 +28,12 @@ pub struct Theme {
     pub font_delta: f32,
     pub background: Hsla,
     pub sidebar: Hsla,
+    /// Dense tint layered over the native macOS sidebar material.
+    ///
+    /// The system `Sidebar` material is quite transparent over bright or
+    /// inactive backdrops, so this tint keeps the sidebar reading as the calm
+    /// charcoal/frosted surface native apps show, while still letting a hint
+    /// of backdrop vibrancy through.
     pub sidebar_vibrant: Hsla,
     pub surface: Hsla,
     pub surface_elevated: Hsla,
@@ -72,7 +78,7 @@ impl Theme {
             font_delta: 0.0,
             background: rgb(0x00F5_F5F7).into(),
             sidebar: rgb(0x00EC_EDF0).into(),
-            sidebar_vibrant: Hsla::from(rgb(0x00EC_EDF0)).opacity(0.74),
+            sidebar_vibrant: Hsla::from(rgb(0x00EC_EDF0)).opacity(0.80),
             surface: rgb(0x00FF_FFFF).into(),
             surface_elevated: rgb(0x00FF_FFFF).into(),
             surface_hover: rgb(0x00E4_E6EB).into(),
@@ -121,7 +127,7 @@ impl Theme {
             font_delta: 0.0,
             background: rgb(0x0014_1416).into(),
             sidebar: rgb(0x001A_1A1D).into(),
-            sidebar_vibrant: Hsla::from(rgb(0x0016_161A)).opacity(0.68),
+            sidebar_vibrant: Hsla::from(rgb(0x001F_1F23)).opacity(0.78),
             surface: rgb(0x001F_1F23).into(),
             surface_elevated: rgb(0x0026_272C).into(),
             surface_hover: rgb(0x002A_2A2F).into(),

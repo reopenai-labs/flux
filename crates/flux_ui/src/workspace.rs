@@ -5197,6 +5197,7 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
+        flux_macos::sync_sidebar_material(&*window, theme.is_dark);
         let viewport_width = f32::from(window.viewport_size().width);
         let max_sidebar = (viewport_width - MIN_TABLE_PANE_WIDTH - 240.0)
             .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
