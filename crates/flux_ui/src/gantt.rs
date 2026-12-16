@@ -727,53 +727,87 @@ fn render_gantt_body(
     let has_release_track = release_milestone.is_some();
     let header_h = header_height_with_track(has_release_track);
     let content_height = blocks_total_height(&visual_blocks, 0);
-    let available_body_h = (window_height - 52.0 - header_h - 14.0).max(0.0);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let viewport_fill_rows =
-        ((available_body_h - content_height).max(0.0) / ROW_HEIGHT).ceil() as usize;
+    let status_banner_h = if view.status_message.is_some() {
+        34.0
+    } else {
+        0.0
+    };
+    let available_body_h = (window_height - 52.0 - status_banner_h - header_h - 14.0).max(0.0);
     let blank_rows = if filters_active {
         0
+    } else if content_height + ROW_HEIGHT + 1.0 <= available_body_h {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fit = ((available_body_h - content_height - 1.0) / ROW_HEIGHT).floor() as usize;
+        fit
     } else {
-        viewport_fill_rows.max(4)
+        4
     };
     let rows_height = blocks_total_height(&visual_blocks, blank_rows);
+
+    let widths = view.col_widths;
+    let visible = view.col_visible;
+    let total_cols_width = view.total_table_columns_width();
+    let pane_width = view.table_pane_width.min(total_cols_width);
+    let max_table_h_scroll = (total_cols_width - pane_width).max(0.0);
+    let has_table_h_overflow = max_table_h_scroll > 1.0;
+    let table_header_scroll_left =
+        f32::from(view.table_h_scroll.offset().x).clamp(-max_table_h_scroll, 0.0);
+
     let max_timeline_scroll = f32::from(view.timeline_h_scroll.max_offset().x).max(0.0);
     let timeline_scroll_left =
         f32::from(view.timeline_h_scroll.offset().x).clamp(-max_timeline_scroll, 0.0);
-    let timeline_scroll_top = f32::from(view.timeline_h_scroll.offset().y).min(0.0);
-    let tail_guide_top = (rows_height + timeline_scroll_top).max(0.0);
 
     div()
+        .relative()
         .flex_1()
         .min_h_0()
         .flex()
+        .flex_col()
         .overflow_hidden()
-        .when(!view.calendar_only, |el| {
-            el.child(render_task_table_columns(
-                view,
-                &visual_blocks,
-                blank_rows,
-                has_release_track,
-                theme,
-                cx,
-            ))
-        })
+        .bg(theme.background)
         .child(
+            // Sticky header row shared across the data table and calendar timeline.
             div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_hidden()
+                .h(px(header_h))
+                .w_full()
+                .flex_shrink_0()
                 .flex()
-                .flex_col()
-                .bg(theme.background)
+                .when(!view.calendar_only, |el| {
+                    el.child(
+                        div()
+                            .relative()
+                            .w(px(pane_width))
+                            .h_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .bg(theme.surface)
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(table_header_scroll_left))
+                                    .w(px(total_cols_width))
+                                    .h(px(header_h))
+                                    .child(render_table_header_row(
+                                        widths,
+                                        visible,
+                                        view.col_order,
+                                        header_h,
+                                        theme,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .relative()
-                        .h(px(header_h))
-                        .w_full()
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
                         .overflow_hidden()
                         .bg(theme.sidebar)
                         .border_b_1()
@@ -795,125 +829,224 @@ fn render_gantt_body(
                                     theme,
                                 )),
                         ),
+                ),
+        )
+        .child(
+            // Unified vertical scroll viewport so table rows and timeline rows always move together.
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    // Full-height static column backdrop (weekends, week dividers, today & release guides)
+                    // rendered once behind the scrollable timeline so semi-transparent tints never stack.
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .when(!view.calendar_only, |el| {
+                            el.child(
+                                div()
+                                    .w(px(pane_width))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .bg(theme.surface)
+                                    .border_r_1()
+                                    .border_color(theme.border),
+                            )
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_hidden()
+                                .bg(theme.background)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(timeline_scroll_left))
+                                        .w(px(total_timeline_width))
+                                        .child(render_empty_timeline_row(
+                                            timeline_start,
+                                            total_days,
+                                            day_width,
+                                            today,
+                                            release_milestone.as_ref().map(|m| m.date),
+                                            theme,
+                                        )),
+                                ),
+                        ),
                 )
                 .child(
                     div()
+                        .id("gantt-body-v-scroll")
                         .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_hidden()
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&view.task_v_scroll)
                         .child(
                             div()
-                                .absolute()
-                                .top(px(tail_guide_top))
-                                .bottom_0()
-                                .left(px(timeline_scroll_left))
-                                .w(px(total_timeline_width))
-                                .child(render_empty_timeline_row(
-                                    timeline_start,
-                                    total_days,
-                                    day_width,
-                                    today,
-                                    release_milestone.as_ref().map(|m| m.date),
-                                    theme,
-                                    None,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("gantt-timeline-scroll")
-                                .relative()
-                                .size_full()
-                                .overflow_scroll()
-                                .track_scroll(&view.timeline_h_scroll)
-                                .cursor_grab()
-                                .on_scroll(cx.listener(|this, _event, _window, cx| {
-                                    this.on_timeline_scroll(cx);
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(
-                                        |this, event: &gpui::MouseDownEvent, _window, cx| {
-                                            this.dismiss_overlays(cx);
-                                            cx.stop_propagation();
-                                            let start_x: f32 = event.position.x.into();
-                                            this.start_timeline_pan(start_x, cx);
-                                        },
-                                    ),
-                                )
+                                .w_full()
+                                .h(px(rows_height))
+                                .min_h_full()
+                                .flex()
+                                .when(!view.calendar_only, |el| {
+                                    el.child(
+                                        div()
+                                            .id("gantt-table-h-scroll")
+                                            .w(px(pane_width))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .overflow_x_scroll()
+                                            .track_scroll(&view.table_h_scroll)
+                                            .bg(theme.surface)
+                                            .border_r_1()
+                                            .border_color(theme.border)
+                                            .on_scroll(cx.listener(|this, _event, _window, cx| {
+                                                this.on_task_table_scroll(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(total_cols_width))
+                                                    .h(px(rows_height))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .children(visual_blocks.iter().map(|block| {
+                                                        match block {
+                                                            VisualBlock::Solo(task) => {
+                                                                render_task_table_row(
+                                                                    view,
+                                                                    task,
+                                                                    widths,
+                                                                    visible,
+                                                                    false,
+                                                                    theme,
+                                                                    cx,
+                                                                )
+                                                                .into_any_element()
+                                                            }
+                                                            VisualBlock::Group { group, tasks } => {
+                                                                render_table_group_box(
+                                                                    view,
+                                                                    group,
+                                                                    tasks,
+                                                                    widths,
+                                                                    visible,
+                                                                    theme,
+                                                                    cx,
+                                                                )
+                                                                .into_any_element()
+                                                            }
+                                                        }
+                                                    }))
+                                                    .children((0..blank_rows).map(|blank_idx| {
+                                                        render_blank_table_row(
+                                                            view,
+                                                            blank_idx,
+                                                            widths,
+                                                            visible,
+                                                            theme,
+                                                            cx,
+                                                        )
+                                                    })),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     div()
+                                        .id("gantt-timeline-scroll")
                                         .relative()
-                                        .w(px(total_timeline_width))
-                                        .h(px(rows_height))
-                                        .flex()
-                                        .flex_col()
-                                        .child({
-                                            let origin_cell = Rc::clone(&view.timeline_origin_x);
-                                            canvas(
-                                                |_, _, _| (),
-                                                move |bounds, (), _window, _cx| {
-                                                    origin_cell.set(f32::from(bounds.origin.x));
-                                                },
-                                            )
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .w(px(total_timeline_width))
-                                            .h(px(rows_height))
-                                        })
-                                        .children(visual_blocks.iter().map(|block| {
-                                            match block {
-                                                VisualBlock::Solo(task) => render_timeline_row(
-                                                    view,
-                                                    task,
-                                                    timeline_start,
-                                                    total_days,
-                                                    day_width,
-                                                    today,
-                                                    release_milestone.as_ref().map(|m| m.date),
-                                                    theme,
-                                                    cx,
-                                                )
-                                                .into_any_element(),
-                                                VisualBlock::Group { group, tasks } => {
-                                                    render_timeline_group_box(
-                                                        view,
-                                                        group,
-                                                        tasks,
-                                                        timeline_start,
-                                                        total_days,
-                                                        day_width,
-                                                        today,
-                                                        release_milestone.as_ref().map(|m| m.date),
-                                                        theme,
-                                                        cx,
-                                                    )
-                                                    .into_any_element()
-                                                }
-                                            }
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .overflow_x_scroll()
+                                        .track_scroll(&view.timeline_h_scroll)
+                                        .cursor_grab()
+                                        .on_scroll(cx.listener(|this, _event, _window, cx| {
+                                            this.on_timeline_scroll(cx);
                                         }))
-                                        .children((0..blank_rows).map(|_| {
-                                            render_empty_timeline_row(
-                                                timeline_start,
-                                                total_days,
-                                                day_width,
-                                                today,
-                                                release_milestone.as_ref().map(|m| m.date),
-                                                theme,
-                                                Some(ROW_HEIGHT),
-                                            )
-                                        })),
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                                    this.dismiss_overlays(cx);
+                                                    cx.stop_propagation();
+                                                    let start_x: f32 = event.position.x.into();
+                                                    this.start_timeline_pan(start_x, cx);
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w(px(total_timeline_width))
+                                                .h(px(rows_height))
+                                                .flex()
+                                                .flex_col()
+                                                .child({
+                                                    let origin_cell =
+                                                        Rc::clone(&view.timeline_origin_x);
+                                                    canvas(
+                                                        |_, _, _| (),
+                                                        move |bounds, (), _window, _cx| {
+                                                            origin_cell
+                                                                .set(f32::from(bounds.origin.x));
+                                                        },
+                                                    )
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .w(px(total_timeline_width))
+                                                    .h(px(rows_height))
+                                                })
+                                                .children(visual_blocks.iter().map(|block| {
+                                                    match block {
+                                                        VisualBlock::Solo(task) => {
+                                                            render_timeline_row(
+                                                                view,
+                                                                task,
+                                                                timeline_start,
+                                                                total_days,
+                                                                day_width,
+                                                                today,
+                                                                theme,
+                                                                cx,
+                                                            )
+                                                            .into_any_element()
+                                                        }
+                                                        VisualBlock::Group { group, tasks } => {
+                                                            render_timeline_group_box(
+                                                                view,
+                                                                group,
+                                                                tasks,
+                                                                timeline_start,
+                                                                total_days,
+                                                                day_width,
+                                                                today,
+                                                                theme,
+                                                                cx,
+                                                            )
+                                                            .into_any_element()
+                                                        }
+                                                    }
+                                                })),
+                                        ),
                                 ),
                         ),
                 )
                 .when(filters_active && visible_tasks.is_empty(), |el| {
+                    let left_offset = if view.calendar_only { 0.0 } else { pane_width };
                     el.child(
                         div()
                             .absolute()
-                            .top(px(header_h + 40.0))
-                            .left_0()
+                            .top(px(40.0))
+                            .left(px(left_offset))
                             .right_0()
                             .flex()
                             .justify_center()
@@ -921,183 +1054,100 @@ fn render_gantt_body(
                             .text_color(theme.text_muted)
                             .child("没有匹配当前筛选条件的任务"),
                     )
-                })
-                .child(render_timeline_horizontal_scrollbar(
-                    view,
-                    total_timeline_width,
-                    theme,
-                    cx,
-                ))
-                .child(
-                    // Soft left-edge shadow cast from the data table onto the calendar pane.
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(-1.0))
-                        .w(px(1.0))
-                        .h_full()
-                        .shadow(vec![
-                            BoxShadow {
-                                color: gpui::black().opacity(0.10),
-                                offset: point(px(3.0), px(0.0)),
-                                blur_radius: px(10.0),
-                                spread_radius: px(0.0),
-                                inset: false,
-                            },
-                            BoxShadow {
-                                color: gpui::black().opacity(0.05),
-                                offset: point(px(1.0), px(0.0)),
-                                blur_radius: px(3.0),
-                                spread_radius: px(0.0),
-                                inset: false,
-                            },
-                        ]),
-                )
-                .child(
-                    // Invisible draggable split resize handle along the seam.
-                    div()
-                        .id("gantt-split-divider")
-                        .absolute()
-                        .top_0()
-                        .left(px(-3.0))
-                        .w(px(6.0))
-                        .h_full()
-                        .cursor_col_resize()
-                        .hover(move |s| s.bg(theme.accent.opacity(0.45)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                let start_x: f32 = event.position.x.into();
-                                this.start_split_resize(start_x, cx);
-                            }),
-                        ),
-                ),
+                }),
         )
-}
-
-fn render_task_table_columns(
-    view: &WorkspaceView,
-    blocks: &[VisualBlock<'_>],
-    blank_rows: usize,
-    has_release_track: bool,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    let widths = view.col_widths;
-    let visible = view.col_visible;
-    let total_cols_width = view.total_table_columns_width();
-    let pane_width = view.table_pane_width.min(total_cols_width);
-    let max_h_scroll = (total_cols_width - pane_width).max(0.0);
-    let has_overflow = max_h_scroll > 1.0;
-    let header_h = header_height_with_track(has_release_track);
-    let header_scroll_left = f32::from(view.table_h_scroll.offset().x).clamp(-max_h_scroll, 0.0);
-
-    div()
-        .relative()
-        .w(px(pane_width))
-        .h_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .bg(theme.surface)
-        .border_r_1()
-        .border_color(theme.border)
         .child(
+            // Bottom horizontal scrollbar row aligned with table and timeline panes.
             div()
-                .relative()
-                .h(px(header_h))
+                .h(px(14.0))
                 .w_full()
                 .flex_shrink_0()
-                .overflow_hidden()
-                .border_b_1()
-                .border_color(theme.border)
+                .flex()
+                .when(!view.calendar_only, |el| {
+                    el.child(
+                        div()
+                            .w(px(pane_width))
+                            .h_full()
+                            .flex_shrink_0()
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .child(if has_table_h_overflow {
+                                render_table_horizontal_scrollbar(
+                                    view,
+                                    pane_width,
+                                    total_cols_width,
+                                    theme,
+                                    cx,
+                                )
+                            } else {
+                                div()
+                                    .h(px(14.0))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .bg(theme.sidebar)
+                                    .border_t_1()
+                                    .border_color(theme.grid_line)
+                            }),
+                    )
+                })
                 .child(
                     div()
-                        .absolute()
-                        .top_0()
-                        .left(px(header_scroll_left))
-                        .w(px(total_cols_width))
-                        .h(px(header_h))
-                        .child(render_table_header_row(
-                            widths,
-                            visible,
-                            view.col_order,
-                            header_h,
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(render_timeline_horizontal_scrollbar(
+                            view,
+                            total_timeline_width,
                             theme,
                             cx,
                         )),
                 ),
         )
-        .child(
-            div()
-                .id("gantt-table-h-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_x_scroll()
-                .track_scroll(&view.table_h_scroll)
-                .on_scroll(cx.listener(|this, _event, _window, cx| {
-                    this.on_task_table_scroll(cx);
-                }))
-                .child(
-                    div()
-                        .w(px(total_cols_width))
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .id("gantt-task-table-rows")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .track_scroll(&view.task_v_scroll)
-                                .on_scroll(cx.listener(|this, _event, _window, cx| {
-                                    this.on_task_table_scroll(cx);
-                                }))
-                                .flex()
-                                .flex_col()
-                                .children(blocks.iter().map(|block| {
-                                    match block {
-                                        VisualBlock::Solo(task) => render_task_table_row(
-                                            view, task, widths, visible, false, theme, cx,
-                                        )
-                                        .into_any_element(),
-                                        VisualBlock::Group { group, tasks } => {
-                                            render_table_group_box(
-                                                view, group, tasks, widths, visible, theme, cx,
-                                            )
-                                            .into_any_element()
-                                        }
-                                    }
-                                }))
-                                .children((0..blank_rows).map(|blank_idx| {
-                                    render_blank_table_row(
-                                        view, blank_idx, widths, visible, theme, cx,
-                                    )
-                                })),
-                        ),
-                ),
-        )
-        .when(has_overflow, |el| {
-            el.child(render_table_horizontal_scrollbar(
-                view,
-                pane_width,
-                total_cols_width,
-                theme,
-                cx,
-            ))
-        })
-        .when(!has_overflow, |el| {
+        .when(!view.calendar_only, |el| {
             el.child(
+                // Soft left-edge shadow cast from the data table onto the calendar pane.
                 div()
-                    .h(px(14.0))
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(theme.sidebar)
-                    .border_t_1()
-                    .border_color(theme.grid_line),
+                    .absolute()
+                    .top_0()
+                    .left(px(pane_width - 1.0))
+                    .w(px(1.0))
+                    .h_full()
+                    .shadow(vec![
+                        BoxShadow {
+                            color: gpui::black().opacity(0.10),
+                            offset: point(px(3.0), px(0.0)),
+                            blur_radius: px(10.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        },
+                        BoxShadow {
+                            color: gpui::black().opacity(0.05),
+                            offset: point(px(1.0), px(0.0)),
+                            blur_radius: px(3.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        },
+                    ]),
+            )
+            .child(
+                // Invisible draggable split resize handle along the seam.
+                div()
+                    .id("gantt-split-divider")
+                    .absolute()
+                    .top_0()
+                    .left(px(pane_width - 3.0))
+                    .w(px(6.0))
+                    .h_full()
+                    .cursor_col_resize()
+                    .hover(move |s| s.bg(theme.accent.opacity(0.45)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            let start_x: f32 = event.position.x.into();
+                            this.start_split_resize(start_x, cx);
+                        }),
+                    ),
             )
         })
 }
@@ -1451,6 +1501,7 @@ fn render_table_group_box(
         .my(px(GROUP_MARGIN_Y))
         .h(px(box_height))
         .w_full()
+        .flex_shrink_0()
         .relative()
         .rounded_l(px(4.0))
         .overflow_hidden()
@@ -1486,7 +1537,6 @@ fn render_timeline_group_box(
     total_days: usize,
     day_width: f32,
     today: SimpleDate,
-    project_release_date: Option<SimpleDate>,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
@@ -1530,6 +1580,7 @@ fn render_timeline_group_box(
         .my(px(GROUP_MARGIN_Y))
         .h(px(box_height))
         .w(px(total_width))
+        .flex_shrink_0()
         .border_t_1()
         .border_b_1()
         .border_color(frame_border)
@@ -1544,7 +1595,6 @@ fn render_timeline_group_box(
                 total_days,
                 day_width,
                 today,
-                project_release_date,
                 theme,
                 cx,
             )
@@ -1594,6 +1644,7 @@ fn render_task_table_row(
         .id(("task-row-container", raw_id))
         .relative()
         .h(px(ROW_HEIGHT))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .when(!hide_bottom_border, |el| {
@@ -3234,6 +3285,7 @@ fn render_blank_table_row(
     div()
         .id(("blank-row", blank_idx))
         .h(px(ROW_HEIGHT))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .border_b_1()
@@ -4390,13 +4442,8 @@ fn render_empty_timeline_row(
     today: SimpleDate,
     release_date: Option<SimpleDate>,
     theme: Theme,
-    fixed_height: Option<f32>,
 ) -> Div {
     let release_color: Hsla = theme.release.fill;
-    let apply_height = |el: Div| match fixed_height {
-        Some(h) => el.h(px(h)).flex_shrink_0(),
-        None => el.size_full(),
-    };
 
     if day_width < 12.0 {
         let month_spans = compute_month_spans(timeline_start, total_days);
@@ -4412,7 +4459,10 @@ fn render_empty_timeline_row(
                 (f32_from_i64(offset) + 0.5) * day_width + shift
             })
         });
-        return apply_height(div().relative().flex())
+        return div()
+            .relative()
+            .size_full()
+            .flex()
             .children(month_spans.into_iter().map(|(_, _, count)| {
                 div()
                     .w(px(f32_from_usize(count) * day_width))
@@ -4445,56 +4495,59 @@ fn render_empty_timeline_row(
             });
     }
 
-    apply_height(div().flex()).children((0..total_days).map(|offset| {
-        let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
-        let is_today = date == today;
-        let is_release = release_date == Some(date);
-        let is_weekend = date.is_weekend();
-        let is_week_start = date.weekday_monday_zero() == 0;
+    div()
+        .size_full()
+        .flex()
+        .children((0..total_days).map(|offset| {
+            let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
+            let is_today = date == today;
+            let is_release = release_date == Some(date);
+            let is_weekend = date.is_weekend();
+            let is_week_start = date.weekday_monday_zero() == 0;
 
-        div()
-            .relative()
-            .w(px(day_width))
-            .h_full()
-            .flex_shrink_0()
-            .when(is_weekend && !is_today && !is_release, |el| {
-                el.bg(theme.weekend_bg)
-            })
-            .when(is_release && !is_today, |el| {
-                el.bg(release_color.opacity(0.045))
-            })
-            .when(is_week_start && day_width >= 12.0, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(px(1.0))
-                        .h_full()
-                        .bg(theme.border.opacity(0.55)),
-                )
-            })
-            .when(is_today, |el| {
-                el.bg(theme.accent.opacity(0.06)).child(
-                    div()
-                        .mx_auto()
-                        .w(px(1.5))
-                        .h_full()
-                        .bg(theme.accent.opacity(0.55)),
-                )
-            })
-            .when(is_release, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(day_width * 0.5 + if is_today { 2.5 } else { -0.75 }))
-                        .w(px(1.5))
-                        .h_full()
-                        .bg(release_color.opacity(0.55)),
-                )
-            })
-    }))
+            div()
+                .relative()
+                .w(px(day_width))
+                .h_full()
+                .flex_shrink_0()
+                .when(is_weekend && !is_today && !is_release, |el| {
+                    el.bg(theme.weekend_bg)
+                })
+                .when(is_release && !is_today, |el| {
+                    el.bg(release_color.opacity(0.045))
+                })
+                .when(is_week_start && day_width >= 12.0, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(1.0))
+                            .h_full()
+                            .bg(theme.border.opacity(0.55)),
+                    )
+                })
+                .when(is_today, |el| {
+                    el.bg(theme.accent.opacity(0.06)).child(
+                        div()
+                            .mx_auto()
+                            .w(px(1.5))
+                            .h_full()
+                            .bg(theme.accent.opacity(0.55)),
+                    )
+                })
+                .when(is_release, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(day_width * 0.5 + if is_today { 2.5 } else { -0.75 }))
+                            .w(px(1.5))
+                            .h_full()
+                            .bg(release_color.opacity(0.55)),
+                    )
+                })
+        }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4855,7 +4908,6 @@ fn render_timeline_row(
     total_days: usize,
     day_width: f32,
     today: SimpleDate,
-    release_date: Option<SimpleDate>,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
@@ -4875,7 +4927,6 @@ fn render_timeline_row(
         let offset = timeline_start.days_between(date);
         (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then_some(offset)
     });
-    let release_color: Hsla = theme.release.fill;
     let color_idx = usize::try_from(task_id.as_i64().rem_euclid(6)).unwrap_or(0);
     let bar_color: Hsla = theme.gantt_bar_color(color_idx);
     let can_drag_bar = task.status != flux_core::TaskStatus::Done;
@@ -4995,116 +5046,12 @@ fn render_timeline_row(
 
     let inline_bar_label = !has_pipeline_segments && bar_width >= 88.0;
     let show_outside_title = has_pipeline_segments || !inline_bar_label;
-    let row_bg_layer = if day_width < 12.0 {
-        let month_spans = compute_month_spans(timeline_start, total_days);
-        let today_x = {
-            let offset = timeline_start.days_between(today);
-            (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days))
-                .then(|| (f32_from_i64(offset) + 0.5) * day_width - 0.75)
-        };
-        let release_x = release_date.and_then(|date| {
-            let offset = timeline_start.days_between(date);
-            (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then(|| {
-                let shift = if date == today { 2.5 } else { -0.75 };
-                (f32_from_i64(offset) + 0.5) * day_width + shift
-            })
-        });
-        div()
-            .relative()
-            .flex()
-            .h_full()
-            .children(month_spans.into_iter().map(|(_, _, count)| {
-                div()
-                    .w(px(f32_from_usize(count) * day_width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .border_r_1()
-                    .border_color(theme.border.opacity(0.45))
-            }))
-            .when_some(today_x, |el, x| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(x))
-                        .w(px(1.5))
-                        .h_full()
-                        .bg(theme.accent.opacity(0.6)),
-                )
-            })
-            .when_some(release_x, |el, x| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(x))
-                        .w(px(1.5))
-                        .h_full()
-                        .bg(release_color.opacity(0.55)),
-                )
-            })
-    } else {
-        div()
-            .flex()
-            .h_full()
-            .children((0..total_days).map(|offset| {
-                let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
-                let is_today = date == today;
-                let is_release = release_date == Some(date);
-                let is_weekend = date.is_weekend();
-                let is_week_start = date.weekday_monday_zero() == 0;
-
-                div()
-                    .relative()
-                    .w(px(day_width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .when(
-                        is_weekend && !is_selected && !is_today && !is_release,
-                        |el| el.bg(theme.weekend_bg),
-                    )
-                    .when(is_release && !is_selected && !is_today, |el| {
-                        el.bg(release_color.opacity(0.045))
-                    })
-                    .when(is_week_start && day_width >= 12.0, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .w(px(1.0))
-                                .h_full()
-                                .bg(theme.border.opacity(0.55)),
-                        )
-                    })
-                    .when(is_today, |el| {
-                        el.when(!is_selected, |t| t.bg(theme.accent.opacity(0.06)))
-                            .child(
-                                div()
-                                    .mx_auto()
-                                    .w(px(1.5))
-                                    .h_full()
-                                    .bg(theme.accent.opacity(0.6)),
-                            )
-                    })
-                    .when(is_release, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(day_width * 0.5 + if is_today { 2.5 } else { -0.75 }))
-                                .w(px(1.5))
-                                .h_full()
-                                .bg(release_color.opacity(0.55)),
-                        )
-                    })
-            }))
-    };
-
     div()
         .id(("timeline-row", raw_id))
         .relative()
+        .w_full()
         .h(px(ROW_HEIGHT))
+        .flex_shrink_0()
         .flex()
         .border_b_1()
         .border_color(theme.grid_line)
@@ -5137,7 +5084,6 @@ fn render_timeline_row(
                 this.open_task_context_menu(task_id, date, event.position, cx);
             }),
         )
-        .child(row_bg_layer)
         .child(
             div()
                 .id(("gantt-bar", raw_id))

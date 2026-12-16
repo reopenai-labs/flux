@@ -1336,7 +1336,7 @@ impl WorkspaceView {
         let max_scroll = (total_w - 240.0).max(0.0);
         let next_scroll = ((viewed_days as f32) * new_width).clamp(0.0, max_scroll);
         self.timeline_h_scroll
-            .set_offset(point(px(-next_scroll), offset.y));
+            .set_offset(point(px(-next_scroll), px(0.0)));
         self.persist_ui_state(cx);
         register_app_menus(cx, Some(self.col_visible));
         cx.notify();
@@ -2227,9 +2227,6 @@ impl WorkspaceView {
         {
             let row_y = (idx as f32) * 40.0;
             self.task_v_scroll.set_offset(point(px(0.0), px(-row_y)));
-            let timeline_offset = self.timeline_h_scroll.offset();
-            self.timeline_h_scroll
-                .set_offset(point(timeline_offset.x, px(-row_y)));
 
             let (timeline_start, _) = self.compute_timeline_window();
             let focus_date = task.start_date.add_days(-1);
@@ -4559,12 +4556,12 @@ impl WorkspaceView {
     }
 
     fn set_timeline_horizontal_scroll(&self, next_scroll: f32) {
-        let offset = self.timeline_h_scroll.offset();
         self.timeline_h_scroll
-            .set_offset(point(px(-next_scroll), offset.y));
+            .set_offset(point(px(-next_scroll), px(0.0)));
     }
 
-    /// Handles vertical scrolling in the left task table and mirrors it to the timeline.
+    /// Handles horizontal scrolling in the left task table so the sticky header
+    /// and custom horizontal scrollbar stay in sync.
     pub(crate) fn on_task_table_scroll(&mut self, cx: &mut Context<'_, Self>) {
         let total_w = self.total_table_columns_width();
         let pane_w = self.table_pane_width.min(total_w);
@@ -4575,20 +4572,18 @@ impl WorkspaceView {
             self.table_h_scroll
                 .set_offset(point(px(clamped_x), px(0.0)));
         }
-        let y = self.task_v_scroll.offset().y;
-        let current = self.timeline_h_scroll.offset();
-        if current.y != y {
-            self.timeline_h_scroll.set_offset(point(current.x, y));
-        }
         cx.notify();
     }
 
-    /// Handles scrolling in the timeline pane and mirrors the vertical offset to the table.
+    /// Handles horizontal scrolling in the timeline pane so the sticky header
+    /// and custom horizontal scrollbar stay in sync.
     pub(crate) fn on_timeline_scroll(&mut self, cx: &mut Context<'_, Self>) {
+        let max_h = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
         let offset = self.timeline_h_scroll.offset();
-        let current = self.task_v_scroll.offset();
-        if current.y != offset.y {
-            self.task_v_scroll.set_offset(point(current.x, offset.y));
+        let clamped_x = f32::from(offset.x).clamp(-max_h, 0.0);
+        if (f32::from(offset.x) - clamped_x).abs() > 0.5 || f32::from(offset.y).abs() > 0.5 {
+            self.timeline_h_scroll
+                .set_offset(point(px(clamped_x), px(0.0)));
         }
         cx.notify();
     }
