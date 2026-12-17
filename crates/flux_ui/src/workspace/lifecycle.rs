@@ -154,6 +154,7 @@ impl WorkspaceView {
             calendar_sync_states: HashMap::new(),
             calendar_name_input,
             calendar_url_input,
+            calendar_editing_id: None,
             calendar_form_error: None,
             calendar_syncing: false,
             calendar_resync_pending: false,
@@ -165,7 +166,6 @@ impl WorkspaceView {
             hover_anchor: Point::default(),
             hover_pending_task: None,
             hover_task_timer: None,
-            stage_menu_flyout_timer: None,
             focus_handle: cx.focus_handle(),
             _search_subscriptions: search_subscriptions,
             appearance_subscription: None,
@@ -176,10 +176,17 @@ impl WorkspaceView {
             active_overlay: None,
             active_drag: None,
             confirm_dialog: None,
+            confirm_focus: super::ConfirmButton::Confirm,
             project_form: None,
             active_cell_edit: None,
             group_name_edit: None,
             tasks_epoch: 0,
+            tasks_version: 0,
+            sidebar_version: 0,
+            stage_popover_state: super::StagePopoverState::default(),
+            pending_stage_tasks: std::collections::HashSet::new(),
+            stage_write_queue: std::collections::VecDeque::new(),
+            stage_write_in_flight: false,
             last_synced_dark: None,
             sidebar_view,
             settings_view,
@@ -407,9 +414,11 @@ impl WorkspaceView {
                     )) => {
                         this.projects = projects;
                         this.project_summaries = summaries;
+                        this.bump_sidebar_version();
                         this.selected_project_id = selected_id;
                         this.tasks = tasks;
                         this.task_groups = groups;
+                        this.bump_tasks_version();
                         this.calendar = Arc::new(calendar);
                         this.calendar_overrides = overrides;
                         this.calendar_sync_states = sync_states;
@@ -436,6 +445,7 @@ impl WorkspaceView {
 
     pub(super) fn reset_project_view_state(&mut self) {
         self.tasks.clear();
+        self.bump_tasks_version();
         self.task_groups.clear();
         self.selected_task_id = None;
         self.selected_task_ids.clear();
@@ -447,13 +457,13 @@ impl WorkspaceView {
         self.active_overlay = None;
         self.active_drag = None;
         self.confirm_dialog = None;
+        self.confirm_focus = super::ConfirmButton::Confirm;
         self.project_form = None;
         self.active_cell_edit = None;
         self.group_name_edit = None;
         self.status_message = None;
         self.hover_pending_task = None;
         self.hover_task_timer = None;
-        self.stage_menu_flyout_timer = None;
     }
 
     pub(crate) fn select_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
@@ -475,8 +485,17 @@ impl WorkspaceView {
         self.selected_task_ids.clear();
     }
 
+    pub(super) fn bump_tasks_version(&mut self) {
+        self.tasks_version = self.tasks_version.wrapping_add(1);
+    }
+
+    pub(super) fn bump_sidebar_version(&mut self) {
+        self.sidebar_version = self.sidebar_version.wrapping_add(1);
+    }
+
     pub(super) fn next_tasks_epoch(&mut self) -> u64 {
         self.tasks_epoch = self.tasks_epoch.wrapping_add(1);
+        self.bump_tasks_version();
         self.tasks_epoch
     }
 
@@ -501,6 +520,7 @@ impl WorkspaceView {
                     Ok((tasks, groups)) => {
                         this.tasks = tasks;
                         this.task_groups = groups;
+                        this.bump_tasks_version();
                         this.selected_task_ids.clear();
                         this.scroll_timeline_to_default();
                     }
@@ -648,12 +668,14 @@ impl WorkspaceView {
         let viewed_date = old_start.add_days(viewed_days);
 
         self.tasks = new_tasks;
+        self.bump_tasks_version();
         self.hovered_stage = None;
         self.hovered_wait_stage = None;
         self.hovered_expected_stage = None;
         if let Some(project_id) = self.selected_project_id {
             self.project_summaries
                 .insert(project_id, summarize_tasks(&self.tasks));
+            self.bump_sidebar_version();
         }
 
         let (new_start, new_total_days) = self.compute_timeline_window();

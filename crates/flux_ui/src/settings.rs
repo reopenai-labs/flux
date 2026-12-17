@@ -34,6 +34,7 @@ struct SettingsKey {
     config: AppConfig,
     sync_states: HashMap<String, CalendarSyncState>,
     syncing: bool,
+    editing_id: Option<String>,
     form_error: Option<String>,
     settings_error: Option<String>,
     recording_shortcut_id: Option<&'static str>,
@@ -48,6 +49,7 @@ impl SettingsKey {
             config: view.config.clone(),
             sync_states: view.calendar_sync_states.clone(),
             syncing: view.calendar_syncing,
+            editing_id: view.calendar_editing_id.clone(),
             form_error: view.calendar_form_error.clone(),
             settings_error: view.settings_error.clone(),
             recording_shortcut_id: view.recording_shortcut_id,
@@ -878,6 +880,7 @@ fn render_settings_field(
 fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) -> Div {
     let syncing = view.calendar_syncing;
     let has_subscriptions = !view.config.calendar_subscriptions.is_empty();
+    let editing_calendar = view.calendar_editing_id.is_some();
 
     let mut content = div().flex().flex_col().gap_4().child(
         div()
@@ -983,13 +986,21 @@ fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) ->
                             .text_size(theme.font_px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
-                            .child("添加日历"),
+                            .child(if editing_calendar {
+                                "编辑日历"
+                            } else {
+                                "添加日历"
+                            }),
                     )
                     .child(
                         div()
                             .text_size(theme.font_px(12.0))
                             .text_color(theme.text_muted)
-                            .child("填写名称与地址，添加后将同步到工作区。"),
+                            .child(if editing_calendar {
+                                "修改名称或地址，保存后将立即更新该日历。"
+                            } else {
+                                "填写名称与地址，添加后将同步到工作区。"
+                            }),
                     ),
             )
             .child(render_settings_field(
@@ -1003,30 +1014,65 @@ fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) ->
                 theme,
             ))
             .child(
-                div().flex().items_center().justify_end().child(
-                    div()
-                        .id("settings-calendar-add-btn")
-                        .h(px(30.0))
-                        .px_3p5()
-                        .rounded(px(7.0))
-                        .bg(theme.accent_fill)
-                        .flex()
-                        .items_center()
-                        .text_size(theme.font_px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.on_accent)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.accent_fill_hover))
-                        .active(move |s| s.bg(theme.accent_fill_active))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.add_calendar_subscription(cx);
-                            }),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .when(editing_calendar, |el| {
+                        el.child(
+                            div()
+                                .id("settings-calendar-cancel-edit-btn")
+                                .h(px(30.0))
+                                .px_3()
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .text_size(theme.font_px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_calendar_subscription_edit(cx);
+                                    }),
+                                )
+                                .child("取消"),
                         )
-                        .child("添加日历"),
-                ),
+                    })
+                    .child(
+                        div()
+                            .id("settings-calendar-add-btn")
+                            .h(px(30.0))
+                            .px_3p5()
+                            .rounded(px(7.0))
+                            .bg(theme.accent_fill)
+                            .flex()
+                            .items_center()
+                            .text_size(theme.font_px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.on_accent)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.accent_fill_hover))
+                            .active(move |s| s.bg(theme.accent_fill_active))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.add_calendar_subscription(cx);
+                                }),
+                            )
+                            .child(if editing_calendar {
+                                "保存修改"
+                            } else {
+                                "添加日历"
+                            }),
+                    ),
             ),
     );
 
@@ -1062,26 +1108,33 @@ fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) ->
                 let role_label = format!("类型：{}", subscription.role.label());
                 let enabled = subscription.enabled;
                 let sync_state = view.calendar_sync_states.get(&subscription.id);
-                let status_text = match sync_state {
-                    Some(state) if !state.last_error.is_empty() => {
-                        (format!("同步失败：{}", state.last_error), theme.danger)
-                    }
-                    Some(state) if state.last_synced_at > 0 => (
-                        format!(
-                            "上次同步 {}",
-                            date_from_unix(state.last_synced_at).format_iso()
+                let status_text = if enabled {
+                    match sync_state {
+                        Some(state) if !state.last_error.is_empty() => {
+                            (format!("同步失败：{}", state.last_error), theme.danger)
+                        }
+                        Some(state) if state.last_synced_at > 0 => (
+                            format!(
+                                "上次同步 {}",
+                                date_from_unix(state.last_synced_at).format_iso()
+                            ),
+                            theme.text_muted,
                         ),
-                        theme.text_muted,
-                    ),
-                    _ => ("尚未同步".to_string(), theme.text_muted),
+                        _ => ("尚未同步".to_string(), theme.text_muted),
+                    }
+                } else {
+                    ("已停用 · 不参与工作日计算".to_string(), theme.text_muted)
                 };
                 let delete_id = id.clone();
                 let toggle_id = id.clone();
                 let role_id = id.clone();
+                let edit_id = id.clone();
+                let is_builtin = subscription.is_builtin();
                 div()
                     .px_3p5()
                     .py_3()
                     .when(idx > 0, |el| el.border_t_1().border_color(theme.grid_line))
+                    .when(!enabled, |el| el.bg(theme.surface_hover.opacity(0.35)))
                     .flex()
                     .flex_col()
                     .gap_1p5()
@@ -1110,9 +1163,26 @@ fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) ->
                                             .truncate()
                                             .text_size(theme.font_px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
+                                            .text_color(if enabled {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
                                             .child(subscription.name.clone()),
-                                    ),
+                                    )
+                                    .when(is_builtin, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.0))
+                                                .bg(theme.surface_selected)
+                                                .text_size(theme.font_px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent_text)
+                                                .child("内置"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1141,18 +1211,31 @@ fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) ->
                             .child(
                                 div()
                                     .id(("settings-calendar-toggle", idx))
-                                    .h(px(24.0))
-                                    .px_2()
-                                    .rounded(px(5.0))
+                                    .h(px(26.0))
+                                    .px_1p5()
+                                    .rounded(px(13.0))
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(if enabled {
+                                        theme.accent.opacity(0.45)
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if enabled {
+                                        theme.surface_selected
+                                    } else {
+                                        theme.surface_hover.opacity(0.55)
+                                    })
                                     .flex()
                                     .items_center()
-                                    .whitespace_nowrap()
-                                    .text_size(theme.font_px(11.0))
-                                    .text_color(theme.text_secondary)
+                                    .gap_1p5()
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .hover(move |s| {
+                                        s.bg(if enabled {
+                                            theme.surface_selected
+                                        } else {
+                                            theme.surface_hover
+                                        })
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _event, _window, cx| {
@@ -1160,35 +1243,97 @@ fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) ->
                                             this.toggle_calendar_subscription(&toggle_id, cx);
                                         }),
                                     )
-                                    .child(if enabled { "已启用" } else { "已停用" }),
+                                    .child(
+                                        div()
+                                            .w(px(30.0))
+                                            .h(px(16.0))
+                                            .px(px(2.0))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_start()
+                                            .when(enabled, gpui::Styled::justify_end)
+                                            .bg(if enabled {
+                                                theme.accent_fill
+                                            } else {
+                                                theme.text_muted.opacity(0.35)
+                                            })
+                                            .child(
+                                                div()
+                                                    .size(px(12.0))
+                                                    .rounded_full()
+                                                    .bg(gpui::white()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(theme.font_px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if enabled {
+                                                theme.accent_text
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(if enabled { "已启用" } else { "已停用" }),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .id(("settings-calendar-delete", idx))
+                                    .id(("settings-calendar-edit", idx))
                                     .h(px(24.0))
                                     .px_2()
                                     .rounded(px(5.0))
                                     .flex()
                                     .items_center()
                                     .text_size(theme.font_px(11.5))
-                                    .text_color(theme.danger)
+                                    .text_color(theme.text_secondary)
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.danger.opacity(0.10)))
+                                    .hover(move |s| s.bg(theme.surface_hover))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, _event, _window, cx| {
+                                        cx.listener(move |this, _event, window, cx| {
                                             cx.stop_propagation();
-                                            this.remove_calendar_subscription(&delete_id, cx);
+                                            this.begin_edit_calendar_subscription(
+                                                &edit_id, window, cx,
+                                            );
                                         }),
                                     )
-                                    .child("删除"),
-                            ),
+                                    .child("编辑"),
+                            )
+                            .when(!is_builtin, |el| {
+                                el.child(
+                                    div()
+                                        .id(("settings-calendar-delete", idx))
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .rounded(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(theme.font_px(11.5))
+                                        .text_color(theme.danger)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(theme.danger.opacity(0.10)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _event, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.remove_calendar_subscription(&delete_id, cx);
+                                            }),
+                                        )
+                                        .child("删除"),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .pl(px(16.0))
                             .text_size(theme.font_px(11.5))
-                            .text_color(theme.text_muted)
+                            .text_color(if enabled {
+                                theme.text_muted
+                            } else {
+                                theme.text_muted.opacity(0.65)
+                            })
                             .truncate()
                             .child(subscription.url.clone()),
                     )

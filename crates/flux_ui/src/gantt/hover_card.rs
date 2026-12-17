@@ -1,6 +1,6 @@
 use super::layout::{EXPECTED_NEAR_DAYS, timeline_date_at_x};
 use crate::Theme;
-use crate::workspace::{TimelineScale, WorkspaceView};
+use crate::workspace::{CalendarIdentity, TimelineScale, WorkspaceView};
 use flux_config::{FontSizePreset, ThemeMode};
 use flux_core::{
     CivilDate, DayKind, ExpectedDeliveryStatus, ProjectId, StageId, StageState, Task, TaskId,
@@ -1301,7 +1301,8 @@ enum HoverCardKey {
 
 #[derive(PartialEq)]
 struct HoverCardVisibleKey {
-    task: Task,
+    task_id: TaskId,
+    tasks_version: u64,
     hovered_stage: Option<(TaskId, StageId)>,
     hovered_wait_stage: Option<(TaskId, StageId)>,
     hovered_expected_stage: Option<(TaskId, StageId)>,
@@ -1311,7 +1312,7 @@ struct HoverCardVisibleKey {
     timeline_start: CivilDate,
     total_days: usize,
     timeline_scale: TimelineScale,
-    calendar: *const WorkCalendar,
+    calendar: CalendarIdentity,
     is_dark: bool,
     theme_mode: ThemeMode,
     font_size: FontSizePreset,
@@ -1331,12 +1332,13 @@ impl HoverCardKey {
         let Some(hovered_id) = view.hovered_timeline_task else {
             return Self::Hidden;
         };
-        let Some(task) = view.tasks.iter().find(|task| task.id == hovered_id) else {
+        if !view.tasks.iter().any(|task| task.id == hovered_id) {
             return Self::Hidden;
-        };
+        }
         let (timeline_start, total_days) = view.compute_timeline_window();
         Self::Visible(Box::new(HoverCardVisibleKey {
-            task: task.clone(),
+            task_id: hovered_id,
+            tasks_version: view.tasks_version,
             hovered_stage: view.hovered_stage,
             hovered_wait_stage: view.hovered_wait_stage,
             hovered_expected_stage: view.hovered_expected_stage,
@@ -1346,7 +1348,7 @@ impl HoverCardKey {
             timeline_start,
             total_days,
             timeline_scale: view.timeline_scale,
-            calendar: std::sync::Arc::as_ptr(&view.calendar),
+            calendar: CalendarIdentity::new(&view.calendar),
             is_dark: theme.is_dark,
             theme_mode: view.config.theme,
             font_size: view.config.font_size,

@@ -10,7 +10,8 @@ use gpui::{
 
 use crate::Theme;
 use crate::workspace::{
-    DraggedProject, ProjectFormMode, SIDEBAR_RESIZABLE, ViewActions, WorkspaceView,
+    CalendarIdentity, DraggedProject, ProjectFormMode, SIDEBAR_RESIZABLE, ViewActions,
+    WorkspaceView,
 };
 
 const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
@@ -27,10 +28,9 @@ struct SidebarKey {
     visible: bool,
     width_bits: u32,
     selected_project_id: Option<ProjectId>,
-    projects: Vec<Project>,
-    summaries: std::collections::HashMap<ProjectId, ProjectTaskSummary>,
+    sidebar_version: u64,
     project_form: Option<SidebarFormKey>,
-    calendar: *const WorkCalendar,
+    calendar: CalendarIdentity,
     is_dark: bool,
     theme_mode: ThemeMode,
     font_size: FontSizePreset,
@@ -52,8 +52,7 @@ impl SidebarKey {
             visible,
             width_bits: view.sidebar_width.to_bits(),
             selected_project_id: view.selected_project_id,
-            projects: view.projects.clone(),
-            summaries: view.project_summaries.clone(),
+            sidebar_version: view.sidebar_version,
             project_form: view.project_form().map(|form| SidebarFormKey {
                 mode: form.mode,
                 next_release_date: form.next_release_date,
@@ -61,7 +60,7 @@ impl SidebarKey {
                 color_hex: form.color_hex,
                 error: form.error.clone(),
             }),
-            calendar: std::sync::Arc::as_ptr(&view.calendar),
+            calendar: CalendarIdentity::new(&view.calendar),
             is_dark: theme.is_dark,
             theme_mode: view.config.theme,
             font_size: view.config.font_size,

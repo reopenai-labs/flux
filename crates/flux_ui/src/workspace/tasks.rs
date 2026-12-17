@@ -234,6 +234,7 @@ impl WorkspaceView {
         task_id: TaskId,
         kind: DropdownKind,
         position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.active_cell_edit().is_some() {
@@ -251,14 +252,19 @@ impl WorkspaceView {
 
         if was_same {
             self.set_active_dropdown(None);
+            if kind == DropdownKind::Stage {
+                window.focus(&self.focus_handle, cx);
+            }
         } else {
             self.set_active_dropdown(Some(ActiveDropdown {
                 task_id,
                 kind,
                 position,
-                stage_target: None,
-                stage_position: Point::default(),
             }));
+            if kind == DropdownKind::Stage {
+                self.stage_popover_state.reset();
+                window.focus(&self.focus_handle, cx);
+            }
         }
         cx.notify();
     }
@@ -557,53 +563,62 @@ impl WorkspaceView {
     }
 
     pub(crate) fn delete_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
+        self.delete_tasks(vec![task_id], cx);
+    }
+
+    pub(crate) fn delete_tasks(&mut self, task_ids: Vec<TaskId>, cx: &mut Context<'_, Self>) {
+        if task_ids.is_empty() {
+            return;
+        }
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        let is_deleting = |id: TaskId| task_ids.contains(&id);
         self.clear_all_popovers();
         self.set_active_cell_edit(None);
-        if self.selected_task_id == Some(task_id) {
+        if self.selected_task_id.is_some_and(&is_deleting) {
             self.selected_task_id = None;
         }
         if self
             .stage_editor()
-            .is_some_and(|editor| editor.task_id == task_id)
+            .is_some_and(|editor| is_deleting(editor.task_id))
         {
             self.set_stage_editor(None);
         }
         if self
             .stage_wait_editor()
-            .is_some_and(|editor| editor.task_id == task_id)
+            .is_some_and(|editor| is_deleting(editor.task_id))
         {
             self.set_stage_wait_editor(None);
         }
         if self
             .expected_marker_drag()
-            .is_some_and(|drag| drag.task_id == task_id)
+            .is_some_and(|drag| is_deleting(drag.task_id))
         {
             self.set_expected_marker_drag(None);
         }
         if self.duplicate_prompt().is_some_and(|prompt| {
-            prompt.existing_task_id == task_id && prompt.project_id == project_id
+            is_deleting(prompt.existing_task_id) && prompt.project_id == project_id
         }) {
             self.set_duplicate_prompt(None);
         }
-        if self.selected_task_ids.contains(&task_id) {
-            self.selected_task_ids.retain(|id| *id != task_id);
-        }
-        self.hovered_timeline_task = self.hovered_timeline_task.filter(|id| *id != task_id);
-        self.bar_hovered_task = self.bar_hovered_task.filter(|id| *id != task_id);
-        self.hovered_stage = self.hovered_stage.filter(|(id, _)| *id != task_id);
-        self.hovered_wait_stage = self.hovered_wait_stage.filter(|(id, _)| *id != task_id);
-        self.hovered_expected_stage = self.hovered_expected_stage.filter(|(id, _)| *id != task_id);
+        self.selected_task_ids.retain(|id| !is_deleting(*id));
+        self.hovered_timeline_task = self.hovered_timeline_task.filter(|id| !is_deleting(*id));
+        self.bar_hovered_task = self.bar_hovered_task.filter(|id| !is_deleting(*id));
+        self.hovered_stage = self.hovered_stage.filter(|(id, _)| !is_deleting(*id));
+        self.hovered_wait_stage = self.hovered_wait_stage.filter(|(id, _)| !is_deleting(*id));
+        self.hovered_expected_stage = self
+            .hovered_expected_stage
+            .filter(|(id, _)| !is_deleting(*id));
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
+        let cleanup_ids = task_ids.clone();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    task_repo.delete(task_id)?;
+                    task_repo.delete_many(&task_ids)?;
                     let tasks = task_repo.list_by_project(project_id)?;
                     let groups = task_repo.list_groups_by_project(project_id)?;
                     Ok::<_, flux_storage::StorageError>((tasks, groups))
@@ -625,7 +640,8 @@ impl WorkspaceView {
                         }) {
                             this.set_group_name_edit(None);
                         }
-                        this.selected_task_ids.retain(|id| *id != task_id);
+                        this.selected_task_ids
+                            .retain(|id| !cleanup_ids.contains(id));
                         this.apply_tasks_and_adapt_timeline(tasks);
                         this.status_message = None;
                         this.reload_calendar(cx);

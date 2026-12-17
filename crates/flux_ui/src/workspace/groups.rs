@@ -116,6 +116,7 @@ impl WorkspaceView {
                 match result {
                     Ok((created, tasks, groups)) => {
                         this.tasks = tasks;
+                        this.bump_tasks_version();
                         this.task_groups = groups;
                         this.status_message = None;
                         this.begin_rename_group(created.id, window, cx);

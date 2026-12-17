@@ -20,8 +20,7 @@ impl Database {
     /// and runs any pending schema migrations.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let mut conn = Connection::open(path)?;
-        configure_connection(&conn)?;
-        migrations::migrations().to_latest(&mut conn)?;
+        initialize_connection(&mut conn)?;
         debug!(path = %path.display(), "opened sqlite database");
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -31,8 +30,7 @@ impl Database {
     /// Opens an ephemeral in-memory database with the full migration chain applied.
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let mut conn = Connection::open_in_memory()?;
-        configure_connection(&conn)?;
-        migrations::migrations().to_latest(&mut conn)?;
+        initialize_connection(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -78,6 +76,15 @@ impl Database {
             Ok(())
         })
     }
+}
+
+fn initialize_connection(conn: &mut Connection) -> Result<(), StorageError> {
+    configure_connection(conn)?;
+    migrations::migrations().to_latest(conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::task_repo::backfill_stage_invariants(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), StorageError> {

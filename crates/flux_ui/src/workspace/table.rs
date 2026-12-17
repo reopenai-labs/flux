@@ -49,9 +49,8 @@ impl WorkspaceView {
         if was_visible {
             self.table_pane_width = self.table_pane_width.min(total).max(MIN_TABLE_PANE_WIDTH);
         } else {
-            self.table_pane_width = (self.table_pane_width + col_w)
-                .min(total)
-                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            self.table_pane_width =
+                (self.table_pane_width + col_w).clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         }
         let max_scroll = (total - self.table_pane_width).max(0.0);
         let cur_scroll = (-f32::from(self.table_h_scroll.offset().x)).clamp(0.0, max_scroll);

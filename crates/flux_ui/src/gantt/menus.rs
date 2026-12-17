@@ -641,6 +641,19 @@ pub(super) fn render_task_context_menu(
             );
         }
 
+        panel = panel
+            .child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
+            .child(context_menu_action(
+                "ctx-multi-delete-tasks",
+                format!("删除选中的任务 ({multi_count})").into(),
+                theme.danger,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.request_delete_selected_tasks(window, cx);
+                },
+            ));
+
         return deferred(
             anchored()
                 .position(position)

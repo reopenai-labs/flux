@@ -3,12 +3,13 @@ use super::layout::{
     COLUMN_HEADERS, DragColumnPreview, DragGroupPreview, DragTaskPreview, GROUP_HEADER_HEIGHT,
     GROUP_MARGIN_Y, ROW_HEIGHT, group_box_height,
 };
+use super::stage_popover::render_stage_menu;
 use crate::Theme;
 use crate::workspace::{
-    ActiveDropdown, CellEditTarget, DateField, DraggedColumn, DraggedGroup, DraggedTask,
-    DropdownKind, EditableField, WorkspaceView,
+    CellEditTarget, DateField, DraggedColumn, DraggedGroup, DraggedTask, DropdownKind,
+    EditableField, WorkspaceView,
 };
-use flux_core::{StageState, Task, TaskGroup, TaskId, TaskPriority, format_assignees};
+use flux_core::{Task, TaskGroup, TaskId, TaskPriority, format_assignees};
 use gpui::{
     Context, Div, FontWeight, Hsla, IntoElement, MouseButton, SharedString, Stateful, anchored,
     deferred, div, point, prelude::*, px, rgb,
@@ -78,6 +79,7 @@ pub(super) fn render_table_header_row(
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
+    let last_visible_col = order.into_iter().rev().find(|&col_idx| visible[col_idx]);
     div()
         .h(px(header_height))
         .flex()
@@ -144,7 +146,11 @@ pub(super) fn render_table_header_row(
                                 .id(("col-resize", col_idx))
                                 .absolute()
                                 .top_0()
-                                .right(px(-3.0))
+                                .right(if last_visible_col == Some(col_idx) {
+                                    px(0.0)
+                                } else {
+                                    px(-3.0)
+                                })
                                 .w(px(6.0))
                                 .h_full()
                                 .cursor_col_resize()
@@ -940,7 +946,7 @@ pub(super) fn render_priority_dropdown_cell(
         .hover(move |s| s.bg(theme.surface_hover))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 if event.modifiers.platform || event.modifiers.shift {
                     this.click_task_row(
@@ -951,7 +957,7 @@ pub(super) fn render_priority_dropdown_cell(
                     );
                 } else {
                     let pos = point(event.position.x - px(24.0), event.position.y + px(14.0));
-                    this.toggle_dropdown(task_id, DropdownKind::Priority, pos, cx);
+                    this.toggle_dropdown(task_id, DropdownKind::Priority, pos, window, cx);
                 }
             }),
         )
@@ -1092,7 +1098,7 @@ pub(super) fn render_stage_dropdown_cell(
         .hover(move |s| s.bg(theme.surface_hover))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 if event.modifiers.platform || event.modifiers.shift {
                     this.click_task_row(
@@ -1103,7 +1109,7 @@ pub(super) fn render_stage_dropdown_cell(
                     );
                 } else {
                     let pos = point(event.position.x - px(36.0), event.position.y + px(14.0));
-                    this.toggle_dropdown(task_id, DropdownKind::Stage, pos, cx);
+                    this.toggle_dropdown(task_id, DropdownKind::Stage, pos, window, cx);
                 }
             }),
         )
@@ -1120,459 +1126,8 @@ pub(super) fn render_stage_dropdown_cell(
                 .child(format!("{label} ▾")),
         )
         .when_some(open_dropdown, |el, dropdown| {
-            el.child(render_stage_menu(task, dropdown, theme, cx))
+            el.child(render_stage_menu(view, task, dropdown, theme, cx))
         })
-}
-
-#[allow(clippy::too_many_lines)]
-pub(super) fn render_stage_menu(
-    task: &Task,
-    dropdown: ActiveDropdown,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
-    let mut layers = div();
-    let panel = render_stage_overview_panel(task, dropdown, theme, cx);
-    layers = layers.child(
-        deferred(
-            anchored()
-                .position(dropdown.position)
-                .snap_to_window_with_margin(px(8.0))
-                .child(
-                    div()
-                        .w(px(252.0))
-                        .p_1()
-                        .rounded(px(10.0))
-                        .bg(theme.surface_elevated)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_this, _event, _window, cx| {
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(panel),
-                ),
-        )
-        .with_priority(1),
-    );
-    if let Some(target_id) = dropdown.stage_target {
-        layers = layers.child(render_stage_state_flyout(
-            task,
-            target_id,
-            dropdown.stage_position,
-            theme,
-            cx,
-        ));
-    }
-    layers
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_stage_overview_panel(
-    task: &Task,
-    dropdown: ActiveDropdown,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    let task_id = task.id;
-    let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
-    let menu_position = dropdown.position;
-    let mut panel = div().flex().flex_col().gap_0p5().child(
-        div()
-            .px_2()
-            .py_1()
-            .text_size(theme.font_px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_muted)
-            .child("阶段进度"),
-    );
-
-    if task.stages.is_empty() {
-        return panel.child(
-            stage_menu_item(
-                "stage-menu-init",
-                raw_id,
-                "初始化交付阶段".into(),
-                theme.task_stage_pair(task).text,
-                theme,
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.initialize_task_pipeline(task_id, cx);
-                }),
-            ),
-        );
-    }
-
-    let current = task.current_stage();
-    let mut stages: Vec<&flux_core::TaskStage> = task
-        .stages
-        .iter()
-        .filter(|stage| !matches!(stage.state(), StageState::Done | StageState::Skipped))
-        .collect();
-    stages.sort_by_key(|stage| (stage.sort_order, stage.id.as_i64()));
-
-    for (idx, stage) in stages.into_iter().enumerate() {
-        let stage_id = stage.id;
-        let state = stage.state();
-        let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
-        let is_current = current.is_some_and(|active| active.id == stage.id);
-        let status_color: Hsla = match state {
-            StageState::InProgress => stage_color,
-            StageState::Done => theme.success,
-            StageState::Waiting | StageState::NotStarted | StageState::Skipped => theme.text_muted,
-        };
-        let row_key = raw_id
-            .saturating_mul(100)
-            .saturating_add(u64::try_from(idx).unwrap_or(0));
-        let row = div()
-            .id(("stage-menu-row", row_key))
-            .h(px(30.0))
-            .px_2()
-            .rounded(px(5.0))
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .when(is_current, |el| el.bg(theme.surface_hover))
-            .cursor_pointer()
-            .hover(move |s| s.bg(theme.surface_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.set_task_stage_state(task_id, stage_id, StageState::InProgress, cx);
-                }),
-            )
-            .child(
-                div()
-                    .size(px(7.0))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(stage_color),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(theme.font_px(13.0))
-                    .font_weight(if is_current {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(theme.text_primary)
-                    .child(stage.stage_key.label()),
-            )
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .text_size(theme.font_px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(status_color)
-                    .child(match state {
-                        StageState::Waiting => StageState::NotStarted.label(),
-                        other => other.label(),
-                    }),
-            )
-            .child(
-                div()
-                    .id(("stage-menu-arrow", row_key))
-                    .w(px(24.0))
-                    .h(px(26.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.surface_active))
-                    .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                        if *hovered {
-                            let flyout_pos = point(
-                                menu_position.x + px(258.0),
-                                window.mouse_position().y - px(14.0),
-                            );
-                            this.open_stage_state_menu(task_id, stage_id, flyout_pos, cx);
-                        } else {
-                            this.schedule_close_stage_state_menu(task_id, stage_id, cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            let flyout_pos =
-                                point(menu_position.x + px(258.0), event.position.y - px(14.0));
-                            this.open_stage_state_menu(task_id, stage_id, flyout_pos, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.font_px(12.0))
-                            .text_color(theme.text_muted)
-                            .child("›"),
-                    ),
-            );
-        panel = panel.child(row);
-    }
-
-    if let Some(current) = current
-        && current.ready_date().is_some()
-    {
-        let stage_id = current.id;
-        panel = panel.child(
-            stage_menu_item(
-                "stage-menu-edit-wait",
-                raw_id,
-                "编辑等待信息…".into(),
-                theme.accent_text,
-                theme,
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, window, cx| {
-                    cx.stop_propagation();
-                    this.open_stage_wait_editor(task_id, stage_id, window, cx);
-                }),
-            ),
-        );
-    }
-    let adjust_pos = point(dropdown.position.x + px(160.0), dropdown.position.y);
-    panel.child(stage_menu_section("更多", theme)).child(
-        stage_menu_item(
-            "stage-menu-adjust",
-            raw_id,
-            "回退 / 重置…".into(),
-            theme.accent_text,
-            theme,
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _event, _window, cx| {
-                cx.stop_propagation();
-                this.open_stage_adjust_prompt(task_id, adjust_pos, cx);
-            }),
-        ),
-    )
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_stage_state_flyout(
-    task: &Task,
-    target_id: flux_core::StageId,
-    position: gpui::Point<gpui::Pixels>,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
-    let task_id = task.id;
-    let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
-    let target_raw_id = u64::try_from(target_id.as_i64()).unwrap_or(0);
-    let mut panel = div()
-        .id(("stage-state-flyout", target_raw_id))
-        .w(px(178.0))
-        .p_1()
-        .rounded(px(10.0))
-        .bg(theme.surface_elevated)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-            if *hovered {
-                this.keep_stage_state_menu_open(task_id, target_id);
-            } else {
-                this.schedule_close_stage_state_menu(task_id, target_id, cx);
-            }
-        }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_this, _event, _window, cx| {
-                cx.stop_propagation();
-            }),
-        );
-
-    if let Some(stage) = task
-        .stages
-        .iter()
-        .find(|stage| stage.id == target_id)
-        .cloned()
-    {
-        let stage_id = stage.id;
-        let current = task.current_stage();
-        let is_current = current.is_some_and(|active| active.id == stage.id);
-        let current_state = stage.state();
-
-        panel = panel.child(
-            div()
-                .px_2()
-                .py_1()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme.font_px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_muted)
-                        .child(stage.stage_key.label()),
-                )
-                .when(!is_current, |el| {
-                    el.child(
-                        div()
-                            .text_size(theme.font_px(10.0))
-                            .text_color(theme.text_muted)
-                            .child("自动处理前置阶段"),
-                    )
-                }),
-        );
-
-        for (idx, state) in [
-            StageState::NotStarted,
-            StageState::InProgress,
-            StageState::Done,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let is_same = is_current
-                && match (current_state, state) {
-                    (StageState::Waiting, StageState::NotStarted) => true,
-                    (current, option) => current == option,
-                };
-            let option_key = raw_id
-                .saturating_mul(100)
-                .saturating_add(u64::try_from(idx).unwrap_or(0));
-            let status_color: Hsla = match state {
-                StageState::InProgress => theme.accent_text,
-                StageState::Waiting => theme.warning.text,
-                StageState::Done => theme.success,
-                StageState::NotStarted | StageState::Skipped => theme.text_muted,
-            };
-            let row = div()
-                .id(("stage-state-option", option_key))
-                .h(px(30.0))
-                .px_2()
-                .rounded(px(5.0))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .when(is_same, |el| el.bg(theme.surface_hover))
-                .when(!is_same, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.set_task_stage_state(task_id, stage_id, state, cx);
-                            }),
-                        )
-                })
-                .child(
-                    div()
-                        .size(px(7.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(status_color),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(theme.font_px(12.5))
-                        .text_color(if is_same {
-                            theme.text_muted
-                        } else {
-                            theme.text_primary
-                        })
-                        .child(state.label()),
-                )
-                .when(is_same, |el| {
-                    el.child(
-                        div()
-                            .text_size(theme.font_px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("当前"),
-                    )
-                });
-            panel = panel.child(row);
-        }
-    } else {
-        panel = panel.child(
-            div()
-                .px_2()
-                .py_2()
-                .text_size(theme.font_px(12.0))
-                .text_color(theme.text_muted)
-                .child("阶段不存在"),
-        );
-    }
-
-    deferred(
-        anchored()
-            .position(position)
-            .snap_to_window_with_margin(px(8.0))
-            .child(panel),
-    )
-    .with_priority(2)
-}
-
-pub(super) fn stage_menu_section(title: &'static str, theme: Theme) -> Div {
-    div()
-        .mt_1()
-        .pt_1p5()
-        .px_2()
-        .pb_0p5()
-        .border_t_1()
-        .border_color(theme.grid_line)
-        .text_size(theme.font_px(11.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.text_muted)
-        .child(title)
-}
-
-pub(super) fn stage_menu_item(
-    id_prefix: &'static str,
-    raw_id: u64,
-    label: SharedString,
-    dot_color: Hsla,
-    theme: Theme,
-) -> Stateful<Div> {
-    div()
-        .id((id_prefix, raw_id))
-        .h(px(30.0))
-        .px_2()
-        .rounded(px(5.0))
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .cursor_pointer()
-        .hover(move |s| s.bg(theme.surface_hover))
-        .child(
-            div()
-                .size(px(7.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(dot_color),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .text_size(theme.font_px(13.0))
-                .text_color(theme.text_primary)
-                .truncate()
-                .child(label),
-        )
 }
 
 pub(super) fn render_blank_table_row(

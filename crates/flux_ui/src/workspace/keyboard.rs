@@ -1,3 +1,4 @@
+use super::DropdownKind;
 use super::WorkspaceView;
 use crate::actions::SHORTCUT_SPECS;
 use crate::actions::effective_key_for;
@@ -12,7 +13,7 @@ impl WorkspaceView {
     pub(super) fn on_root_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if let Some(spec_id) = self.recording_shortcut_id {
@@ -59,13 +60,26 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        if self.confirm_dialog().is_some() && self.handle_confirm_dialog_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.modifiers.modified() {
             return;
         }
-        if event.keystroke.key == "enter" && self.confirm_dialog().is_some() {
-            self.cancel_confirm_dialog(cx);
-            cx.stop_propagation();
-            return;
+        if self
+            .active_dropdown()
+            .is_some_and(|dropdown| dropdown.kind == DropdownKind::Stage)
+        {
+            let key = event.keystroke.key.as_str();
+            if matches!(
+                key,
+                "up" | "down" | "left" | "right" | "enter" | "space" | "escape"
+            ) && self.handle_stage_popover_key(key, window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
         }
         if event.keystroke.key != "escape" {
             return;
@@ -75,18 +89,12 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        if self.take_confirm_dialog().is_some() {
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
         if self.take_bar_drag().is_some() || self.take_stage_drag().is_some() {
             cx.notify();
             cx.stop_propagation();
             return;
         }
         if self.active_dropdown().is_some()
-            || self.stage_adjust_prompt().is_some()
             || self.active_date_picker().is_some()
             || self.context_menu().is_some()
             || self.group_context_menu().is_some()

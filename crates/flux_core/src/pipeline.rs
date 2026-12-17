@@ -491,43 +491,38 @@ pub struct UpdateStagePlan {
 /// User-initiated pipeline transition applied atomically by the storage layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageAction {
-    /// Starts a stage that was not started yet (closes any preceding wait).
+    /// Starts the current stage from `NotStarted` or `Waiting`, preserving its
+    /// wait anchor so elapsed waiting days are locked.
     Start { stage_id: StageId },
-    /// Completes the current stage and immediately starts the next one.
+    /// Completes the current in-progress stage. The next unstarted unskipped
+    /// stage becomes `Waiting` on this completion day; an optional reason is
+    /// stored on that next stage.
+    Complete {
+        stage_id: StageId,
+        next_wait_reason: Option<String>,
+    },
+    /// Completes the current in-progress stage and immediately starts the
+    /// adjacent next unskipped stage (zero waiting days).
     CompleteAndStart {
         stage_id: StageId,
         next_stage_id: StageId,
     },
-    /// Completes the current stage and leaves the next stage ready-but-waiting.
-    CompleteAndWait {
-        stage_id: StageId,
-        next_stage_id: StageId,
-        /// Optional free-form text describing the wait reason.
-        reason: Option<String>,
-    },
-    /// Completes the final stage (`release`).
-    CompleteFinal { stage_id: StageId },
-    /// Marks the current stage as skipped (not applicable / abandoned) without completing it.
-    Skip { stage_id: StageId },
-    /// Advances to any later stage: completes the current stage when in progress
-    /// (otherwise skips it), skips all intervening stages, and starts `target_stage_id`.
+    /// Skips every stage through the target. The current in-progress stage is
+    /// completed instead of skipped. When `start_immediately` is true the target
+    /// starts right away; otherwise it is left to the wait-anchor pipeline,
+    /// becoming `Waiting` when a previous stage is done or `NotStarted` otherwise.
     JumpTo {
-        stage_id: StageId,
         target_stage_id: StageId,
+        start_immediately: bool,
     },
-    /// Directly sets a stage at or after the current stage to the requested
-    /// lifecycle state. When targeting a later stage, the current stage is
-    /// completed (if in progress) or skipped, and intervening stages are skipped.
-    SetStageState {
-        stage_id: StageId,
-        state: StageState,
-    },
+    /// Resets the current in-progress stage (clearing `started_at` only); the
+    /// stage returns to `Waiting` when a preceding stage is done, otherwise
+    /// `NotStarted`.
+    ResetStage { stage_id: StageId },
     /// Rolls the task back to an earlier stage: reopens the target stage (completed
     /// stages reopen as in-progress, skipped stages are restored) and clears every
     /// later stage plus milestone actuals that are no longer valid.
     RollbackTo { target_stage_id: StageId },
-    /// Resets the current stage (started/waiting) back to not-started.
-    ResetStage { stage_id: StageId },
     /// Deletes (skips) a stage regardless of its current state.
     Delete { stage_id: StageId },
 }
@@ -597,8 +592,8 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExpectedDeliveryStatus, StageAction, StageId, StageKey, StageState, TaskMilestone,
-        TaskStage, date_from_unix, unix_day_start,
+        ExpectedDeliveryStatus, StageId, StageKey, StageState, TaskMilestone, TaskStage,
+        date_from_unix, unix_day_start,
     };
     use crate::{CivilDate, ProjectId, Task, TaskId, TaskPriority, TaskStatus, WorkCalendar};
 
@@ -852,13 +847,6 @@ mod tests {
         stages[2].ready_at = Some(unix_day_start(CivilDate::from_epoch_days(3)));
         task.stages = stages;
         assert_eq!(task.stage_display_label(), "等待联调");
-
-        let action = StageAction::CompleteAndWait {
-            stage_id: StageId(2),
-            next_stage_id: StageId(3),
-            reason: Some("等待支付网关组".into()),
-        };
-        assert!(matches!(action, StageAction::CompleteAndWait { .. }));
     }
 
     #[test]

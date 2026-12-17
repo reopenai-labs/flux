@@ -14,6 +14,8 @@ use flux_core::unix_day_start;
 use flux_ics::sync_subscription;
 use flux_storage::CalendarSyncState;
 use gpui::Context;
+use gpui::Focusable;
+use gpui::Window;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -201,7 +203,50 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Adds a calendar subscription from the Settings form.
+    fn reset_calendar_form(&mut self, cx: &mut Context<'_, Self>) {
+        self.calendar_name_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.calendar_url_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.calendar_form_error = None;
+    }
+
+    /// Enters edit mode for an existing calendar subscription, prefilling the form.
+    pub(crate) fn begin_edit_calendar_subscription(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(subscription) = self
+            .config
+            .calendar_subscriptions
+            .iter()
+            .find(|subscription| subscription.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.calendar_name_input
+            .update(cx, |input, cx| input.set_value(subscription.name, cx));
+        self.calendar_url_input
+            .update(cx, |input, cx| input.set_value(subscription.url, cx));
+        self.calendar_editing_id = Some(id.to_string());
+        self.calendar_form_error = None;
+        let focus_handle = self.calendar_name_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Cancels the current calendar subscription edit without changing config.
+    pub(crate) fn cancel_calendar_subscription_edit(&mut self, cx: &mut Context<'_, Self>) {
+        if self.calendar_editing_id.take().is_some() {
+            self.reset_calendar_form(cx);
+            cx.notify();
+        }
+    }
+
+    /// Adds a calendar subscription, or saves the currently edited one.
     pub(crate) fn add_calendar_subscription(&mut self, cx: &mut Context<'_, Self>) {
         let name = self.calendar_name_input.read(cx).value().trim().to_string();
         let url = self.calendar_url_input.read(cx).value().trim().to_string();
@@ -215,6 +260,38 @@ impl WorkspaceView {
         } else {
             name
         };
+        if let Some(editing_id) = self.calendar_editing_id.clone() {
+            let Some(index) = self
+                .config
+                .calendar_subscriptions
+                .iter()
+                .position(|subscription| subscription.id == editing_id)
+            else {
+                self.calendar_editing_id = None;
+                self.reset_calendar_form(cx);
+                self.calendar_form_error = Some("要编辑的日历不存在".into());
+                cx.notify();
+                return;
+            };
+            let old_url = self.config.calendar_subscriptions[index]
+                .url
+                .trim()
+                .to_string();
+            let url_changed = old_url != url;
+            self.config.calendar_subscriptions[index].name = name;
+            self.config.calendar_subscriptions[index]
+                .url
+                .clone_from(&url);
+            self.calendar_editing_id = None;
+            self.reset_calendar_form(cx);
+            self.persist_config(cx);
+            if url_changed {
+                self.refresh_edited_calendar_subscription(editing_id, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
         let mut suffix = 0_u32;
         let mut id = format!("sub-{}", now_unix_seconds());
         while self
@@ -229,22 +306,76 @@ impl WorkspaceView {
         self.config
             .calendar_subscriptions
             .push(CalendarSubscription::new(id, name, url));
-        self.calendar_name_input
-            .update(cx, |input, cx| input.set_value("", cx));
-        self.calendar_url_input
-            .update(cx, |input, cx| input.set_value("", cx));
-        self.calendar_form_error = None;
+        self.reset_calendar_form(cx);
         self.persist_config(cx);
         self.sync_calendars(true, cx);
         cx.notify();
     }
 
+    /// Clears cached data for an edited subscription and re-syncs it when enabled.
+    fn refresh_edited_calendar_subscription(&mut self, id: String, cx: &mut Context<'_, Self>) {
+        self.calendar_sync_states.remove(&id);
+        let repo = self.calendar_repo.clone();
+        let enabled = self
+            .config
+            .calendar_subscriptions
+            .iter()
+            .any(|subscription| subscription.id == id && subscription.enabled);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    repo.remove_subscription_events(&id)?;
+                    let events = repo.load_events()?;
+                    let overrides = repo.load_overrides()?;
+                    let sync_states = repo.load_sync_states()?;
+                    Ok::<_, flux_storage::StorageError>((events, overrides, sync_states))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((events, overrides, sync_states)) => {
+                        let filtered = filter_calendar_events(events, &this.config);
+                        let filtered_states =
+                            filter_calendar_sync_states(sync_states, &this.config);
+                        this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
+                        this.calendar_overrides = overrides;
+                        this.calendar_sync_states = filtered_states;
+                        if enabled {
+                            this.sync_calendars(false, cx);
+                        }
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to refresh edited calendar subscription");
+                        this.status_message = Some("更新日历订阅失败，请重试".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Removes a calendar subscription and its cached events.
     pub(crate) fn remove_calendar_subscription(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        if self
+            .config
+            .calendar_subscriptions
+            .iter()
+            .any(|subscription| subscription.id == id && subscription.is_builtin())
+        {
+            return;
+        }
         let id = id.to_string();
         self.config
             .calendar_subscriptions
             .retain(|subscription| subscription.id != id);
+        if self.calendar_editing_id.as_deref() == Some(id.as_str()) {
+            self.calendar_editing_id = None;
+            self.reset_calendar_form(cx);
+        }
         self.calendar_sync_states.remove(&id);
         self.persist_config(cx);
         let repo = self.calendar_repo.clone();

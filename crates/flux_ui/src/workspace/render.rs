@@ -1,3 +1,4 @@
+use super::DropdownKind;
 use super::TimelineScale;
 use super::WorkspaceView;
 use crate::Theme;
@@ -54,8 +55,15 @@ impl Render for WorkspaceView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
+                cx.listener(|this, _event, window, cx| {
+                    let had_stage_popover = this
+                        .active_dropdown()
+                        .is_some_and(|dropdown| dropdown.kind == DropdownKind::Stage)
+                        || this.stage_popover_state.inline_reason.is_some();
                     this.dismiss_overlays(cx);
+                    if had_stage_popover {
+                        window.focus(&this.focus_handle, cx);
+                    }
                 }),
             )
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
@@ -187,7 +195,7 @@ impl Render for WorkspaceView {
                 .child(render_gantt(self, window, cx))
                 .child(self.hover_card_view.clone())
                 .when_some(self.confirm_dialog(), |el, dialog| {
-                    el.child(render_confirm_dialog(dialog, theme, cx))
+                    el.child(render_confirm_dialog(dialog, self.confirm_focus, theme, cx))
                 })
             })
     }
@@ -204,11 +212,18 @@ impl Focusable for WorkspaceView {
 mod tests {
     use super::WorkspaceView;
     use crate::Theme;
-    use flux_config::{AppConfig, AppState};
-    use flux_core::AppPaths;
+    use crate::workspace::{ConfirmButton, DropdownKind};
+    use flux_config::{AppConfig, AppState, CalendarSubscription};
+    use flux_core::{AppPaths, NewProject, NewTask, StageAction, TaskPriority, TaskStatus};
     use flux_storage::Database;
     use gpui::{TestAppContext, VisualTestContext, point, px};
     use std::path::PathBuf;
+
+    fn test_config_without_subscriptions() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.calendar_subscriptions.clear();
+        config
+    }
 
     #[gpui::test]
     #[allow(clippy::too_many_lines)]
@@ -242,7 +257,13 @@ mod tests {
             .expect("task created");
         let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-workspace-view"));
         let handle = cx.add_window(|_window, cx| {
-            WorkspaceView::new(db, paths, AppConfig::default(), AppState::default(), cx)
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
         });
         let root = handle.entity(cx).expect("workspace root entity");
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -292,15 +313,9 @@ mod tests {
                     task.id,
                     crate::workspace::DropdownKind::Stage,
                     point(px(240.0), px(120.0)),
+                    window,
                     cx,
                 );
-            });
-        });
-        draw_root(&mut visual);
-        visual.update(|_window, cx| {
-            root.update(cx, |view, cx| {
-                let future_stage = task.stages.last().expect("future stage").id;
-                view.open_stage_state_menu(task.id, future_stage, point(px(260.0), px(120.0)), cx);
             });
         });
         draw_root(&mut visual);
@@ -326,6 +341,866 @@ mod tests {
             });
         });
         draw_root(&mut visual);
+        visual.run_until_parked();
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn stage_popover_renders_all_states_and_keyboard_navigation(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "阶段弹层测试".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let make_task = |title: &str| {
+            task_repo
+                .create(&NewTask {
+                    project_id: project.id,
+                    title: title.into(),
+                    priority: TaskPriority::P1,
+                    assignees: Vec::new(),
+                    remarks: Vec::new(),
+                    expected_launch_date: None,
+                    start_date: flux_core::CivilDate::today(),
+                    end_date: flux_core::CivilDate::today().add_days(3),
+                    status: TaskStatus::Pending,
+                })
+                .expect("task created")
+        };
+
+        let in_progress = make_task("进行中");
+        let in_progress_design = in_progress.stages[0].id;
+        task_repo
+            .apply_stage_action(
+                in_progress.id,
+                &StageAction::Start {
+                    stage_id: in_progress_design,
+                },
+                100,
+            )
+            .expect("start design");
+
+        let waiting = make_task("等待中");
+        let waiting_design = waiting.stages[0].id;
+        task_repo
+            .apply_stage_action(
+                waiting.id,
+                &StageAction::Start {
+                    stage_id: waiting_design,
+                },
+                100,
+            )
+            .expect("start design");
+        task_repo
+            .apply_stage_action(
+                waiting.id,
+                &StageAction::Complete {
+                    stage_id: waiting_design,
+                    next_wait_reason: Some("等待环境".into()),
+                },
+                200,
+            )
+            .expect("complete design");
+
+        let done_task = make_task("已完成");
+        let done_release = done_task.stages[5].id;
+        task_repo
+            .apply_stage_action(
+                done_task.id,
+                &StageAction::JumpTo {
+                    target_stage_id: done_release,
+                    start_immediately: true,
+                },
+                100,
+            )
+            .expect("jump to release");
+        task_repo
+            .apply_stage_action(
+                done_task.id,
+                &StageAction::Complete {
+                    stage_id: done_release,
+                    next_wait_reason: None,
+                },
+                200,
+            )
+            .expect("complete release");
+
+        let skipped_task = make_task("全跳过");
+        for stage in &skipped_task.stages {
+            task_repo
+                .apply_stage_action(
+                    skipped_task.id,
+                    &StageAction::Delete { stage_id: stage.id },
+                    100,
+                )
+                .expect("delete stage");
+        }
+        let empty_task = make_task("未初始化");
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-stage-popover"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        let draw_root = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw_root(&mut visual);
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                if let Some(task) = view.tasks.iter_mut().find(|task| task.id == empty_task.id) {
+                    task.stages.clear();
+                }
+                cx.notify();
+            });
+        });
+
+        for task_id in [
+            in_progress.id,
+            waiting.id,
+            done_task.id,
+            skipped_task.id,
+            empty_task.id,
+        ] {
+            visual.update(|window, cx| {
+                root.update(cx, |view, cx| {
+                    view.toggle_dropdown(
+                        task_id,
+                        DropdownKind::Stage,
+                        point(px(240.0), px(120.0)),
+                        window,
+                        cx,
+                    );
+                });
+            });
+            draw_root(&mut visual);
+            visual.run_until_parked();
+            visual.update(|_window, cx| {
+                root.update(cx, |view, _cx| {
+                    let task = view
+                        .tasks
+                        .iter()
+                        .find(|task| task.id == task_id)
+                        .expect("task loaded");
+                    let actions = WorkspaceView::stage_popover_actions(task);
+                    if task_id == empty_task.id {
+                        assert_eq!(
+                            actions,
+                            vec![crate::workspace::StagePopoverAction::Initialize]
+                        );
+                    } else if task_id == done_task.id || task_id == skipped_task.id {
+                        assert!(actions.iter().all(|action| matches!(
+                            action,
+                            crate::workspace::StagePopoverAction::RollbackTo { .. }
+                        )));
+                        assert_eq!(actions.len(), task.stages.len());
+                    } else {
+                        assert!(matches!(
+                            actions.first(),
+                            Some(
+                                crate::workspace::StagePopoverAction::Start { .. }
+                                    | crate::workspace::StagePopoverAction::Complete { .. }
+                            )
+                        ));
+                    }
+                });
+            });
+            visual.simulate_keystrokes("escape");
+            visual.update(|_window, cx| {
+                root.update(cx, |view, _cx| {
+                    assert!(view.active_dropdown().is_none());
+                });
+            });
+        }
+
+        // Keyboard focus traversal, inline reason mode and Escape fallback.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.toggle_dropdown(
+                    in_progress.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_root(&mut visual);
+        visual.run_until_parked();
+        visual.simulate_keystrokes("right");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.stage_popover_state.focus_index, 1);
+            });
+        });
+        visual.simulate_keystrokes("right");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.stage_popover_state.focus_index, 2);
+            });
+        });
+        visual.simulate_keystrokes("enter");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.stage_popover_state.inline_reason.is_some());
+                assert!(view.active_dropdown().is_some());
+            });
+        });
+        draw_root(&mut visual);
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.stage_popover_state.inline_reason.is_none());
+                assert!(view.active_dropdown().is_some());
+                assert_eq!(view.stage_popover_state.focus_index, 0);
+            });
+        });
+        visual.simulate_keystrokes("escape");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.active_dropdown().is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn stage_popover_confirmation_copy_matches_state(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "确认文案".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let make_task = |title: &str| {
+            task_repo
+                .create(&NewTask {
+                    project_id: project.id,
+                    title: title.into(),
+                    priority: TaskPriority::P1,
+                    assignees: Vec::new(),
+                    remarks: Vec::new(),
+                    expected_launch_date: None,
+                    start_date: flux_core::CivilDate::today(),
+                    end_date: flux_core::CivilDate::today().add_days(3),
+                    status: TaskStatus::Pending,
+                })
+                .expect("task created")
+        };
+        let in_progress = make_task("进行中");
+        let in_progress_design = in_progress.stages[0].id;
+        let in_progress_test = in_progress.stages[3].id;
+        task_repo
+            .apply_stage_action(
+                in_progress.id,
+                &StageAction::Start {
+                    stage_id: in_progress_design,
+                },
+                100,
+            )
+            .expect("start design");
+
+        let waiting = make_task("等待中");
+        let waiting_design = waiting.stages[0].id;
+        let waiting_test = waiting.stages[3].id;
+        task_repo
+            .apply_stage_action(
+                waiting.id,
+                &StageAction::Start {
+                    stage_id: waiting_design,
+                },
+                100,
+            )
+            .expect("start design");
+        task_repo
+            .apply_stage_action(
+                waiting.id,
+                &StageAction::Complete {
+                    stage_id: waiting_design,
+                    next_wait_reason: None,
+                },
+                200,
+            )
+            .expect("complete design");
+        let not_started = make_task("未开始");
+        let not_started_dev = not_started.stages[1].id;
+
+        let dev_progress = make_task("开发中");
+        let dev_progress_design = dev_progress.stages[0].id;
+        let dev_progress_dev = dev_progress.stages[1].id;
+        task_repo
+            .apply_stage_action(
+                dev_progress.id,
+                &StageAction::Start {
+                    stage_id: dev_progress_design,
+                },
+                100,
+            )
+            .expect("start design");
+        task_repo
+            .apply_stage_action(
+                dev_progress.id,
+                &StageAction::Complete {
+                    stage_id: dev_progress_design,
+                    next_wait_reason: None,
+                },
+                200,
+            )
+            .expect("complete design");
+        task_repo
+            .apply_stage_action(
+                dev_progress.id,
+                &StageAction::Start {
+                    stage_id: dev_progress_dev,
+                },
+                300,
+            )
+            .expect("start dev");
+
+        let done_task = make_task("已完成");
+        let done_design = done_task.stages[0].id;
+        let done_release = done_task.stages[5].id;
+        task_repo
+            .apply_stage_action(
+                done_task.id,
+                &StageAction::JumpTo {
+                    target_stage_id: done_release,
+                    start_immediately: true,
+                },
+                100,
+            )
+            .expect("jump to release");
+        task_repo
+            .apply_stage_action(
+                done_task.id,
+                &StageAction::Complete {
+                    stage_id: done_release,
+                    next_wait_reason: None,
+                },
+                200,
+            )
+            .expect("complete release");
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-stage-confirm"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.toggle_dropdown(
+                    in_progress.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+                view.request_jump_to_task_stage(in_progress.id, in_progress_test, window, cx);
+                assert!(view.active_dropdown().is_none());
+                let dialog = view.confirm_dialog().expect("jump confirm");
+                assert_eq!(dialog.title, "跳至「测试」阶段？");
+                assert_eq!(
+                    dialog.message,
+                    "将完成「方案设计」、跳过「开发、联调」，并推进到「测试」。"
+                );
+                assert_eq!(dialog.confirm_label, "开始「测试」");
+                assert_eq!(dialog.secondary_label.as_deref(), Some("等待「测试」"));
+                assert!(!dialog.destructive);
+                assert!(matches!(
+                    dialog.action,
+                    crate::workspace::ConfirmAction::JumpToStage {
+                        start_immediately: true,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    dialog.secondary_action,
+                    Some(crate::workspace::ConfirmAction::JumpToStage {
+                        start_immediately: false,
+                        ..
+                    })
+                ));
+                view.cancel_confirm_dialog(cx);
+
+                view.request_jump_to_task_stage(waiting.id, waiting_test, window, cx);
+                let dialog = view.confirm_dialog().expect("waiting jump confirm");
+                assert_eq!(
+                    dialog.message,
+                    "将跳过「开发」、「联调」，并推进到「测试」。"
+                );
+                assert_eq!(dialog.confirm_label, "开始「测试」");
+                assert_eq!(dialog.secondary_label.as_deref(), Some("等待「测试」"));
+                assert!(!dialog.destructive);
+                view.cancel_confirm_dialog(cx);
+
+                view.request_jump_to_task_stage(not_started.id, not_started_dev, window, cx);
+                let dialog = view.confirm_dialog().expect("not started jump confirm");
+                assert_eq!(dialog.message, "将跳过「方案设计」，并推进到「开发」。");
+                assert_eq!(dialog.confirm_label, "开始「开发」");
+                assert_eq!(dialog.secondary_label.as_deref(), Some("暂不开始"));
+                assert!(!dialog.destructive);
+                view.cancel_confirm_dialog(cx);
+
+                view.request_reset_task_stage(in_progress.id, in_progress_design, window, cx);
+                let dialog = view.confirm_dialog().expect("reset confirm");
+                assert_eq!(dialog.title, "重置「方案设计」为未开始？");
+                assert_eq!(dialog.message, "当前进度将丢失，此操作无法撤销。");
+                assert!(dialog.destructive);
+                view.cancel_confirm_dialog(cx);
+
+                view.request_reset_task_stage(dev_progress.id, dev_progress_dev, window, cx);
+                let dialog = view.confirm_dialog().expect("withdraw confirm");
+                assert_eq!(dialog.title, "撤回「开发」开始？");
+                assert_eq!(
+                    dialog.message,
+                    "将清空开始日期并恢复为等待中，此操作无法撤销。"
+                );
+                view.cancel_confirm_dialog(cx);
+
+                view.request_rollback_to_task_stage(waiting.id, waiting_design, window, cx);
+                let dialog = view.confirm_dialog().expect("rollback confirm");
+                assert_eq!(dialog.title, "回退到「方案设计」？");
+                assert_eq!(
+                    dialog.message,
+                    "将清空后续阶段「开发」的进度，此操作无法撤销。"
+                );
+                view.cancel_confirm_dialog(cx);
+
+                view.request_rollback_to_task_stage(done_task.id, done_design, window, cx);
+                let dialog = view.confirm_dialog().expect("restore confirm");
+                assert_eq!(dialog.title, "恢复「方案设计」？");
+                assert!(dialog.message.contains("上线"));
+                view.cancel_confirm_dialog(cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn confirm_dialog_keyboard_navigation_and_jump_wait(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "键盘确认".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let task = task_repo
+            .create(&NewTask {
+                project_id: project.id,
+                title: "键盘跳转".into(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                remarks: Vec::new(),
+                expected_launch_date: None,
+                start_date: flux_core::CivilDate::today(),
+                end_date: flux_core::CivilDate::today().add_days(3),
+                status: TaskStatus::Pending,
+            })
+            .expect("task created");
+        let design = task.stages[0].id;
+        let test = task.stages[3].id;
+        task_repo
+            .apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 100)
+            .expect("start design");
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-confirm-keyboard"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        let open_jump = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                root.update(cx, |view, cx| {
+                    view.request_jump_to_task_stage(task.id, test, window, cx);
+                    assert_eq!(view.confirm_focus, ConfirmButton::Confirm);
+                });
+            });
+        };
+
+        open_jump(&mut visual);
+        visual.simulate_keystrokes("left");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.confirm_focus, ConfirmButton::Secondary);
+            });
+        });
+        visual.simulate_keystrokes("left");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.confirm_focus, ConfirmButton::Cancel);
+            });
+        });
+        visual.simulate_keystrokes("tab");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.confirm_focus, ConfirmButton::Secondary);
+            });
+        });
+        visual.simulate_keystrokes("tab");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.confirm_focus, ConfirmButton::Confirm);
+            });
+        });
+        visual.simulate_keystrokes("escape");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.confirm_dialog().is_none());
+            });
+        });
+
+        // Tab from the default primary focus wraps to cancel; Enter cancels.
+        open_jump(&mut visual);
+        visual.simulate_keystrokes("tab");
+        visual.simulate_keystrokes("enter");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.confirm_dialog().is_none());
+            });
+        });
+
+        // Left moves from primary to the secondary "等待「测试」" action.
+        open_jump(&mut visual);
+        visual.simulate_keystrokes("left");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.confirm_dialog().is_none());
+                assert_eq!(view.confirm_focus, ConfirmButton::Confirm);
+                let updated = view
+                    .tasks
+                    .iter()
+                    .find(|candidate| candidate.id == task.id)
+                    .expect("task reloaded");
+                let stage_state = |key: flux_core::StageKey| {
+                    updated
+                        .stages
+                        .iter()
+                        .find(|stage| stage.stage_key == key)
+                        .map(flux_core::TaskStage::state)
+                };
+                assert_eq!(
+                    stage_state(flux_core::StageKey::Design),
+                    Some(flux_core::StageState::Done)
+                );
+                assert_eq!(
+                    stage_state(flux_core::StageKey::Dev),
+                    Some(flux_core::StageState::Skipped)
+                );
+                assert_eq!(
+                    stage_state(flux_core::StageKey::Integration),
+                    Some(flux_core::StageState::Skipped)
+                );
+                assert_eq!(
+                    stage_state(flux_core::StageKey::Test),
+                    Some(flux_core::StageState::Waiting)
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn stage_popover_offers_skip_for_non_terminal_current_stage(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "跳过阶段".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let task = task_repo
+            .create(&NewTask {
+                project_id: project.id,
+                title: "跳过测试".into(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                remarks: Vec::new(),
+                expected_launch_date: None,
+                start_date: flux_core::CivilDate::today(),
+                end_date: flux_core::CivilDate::today().add_days(3),
+                status: TaskStatus::Pending,
+            })
+            .expect("task created");
+        for stage in task.stages.iter().skip(1) {
+            task_repo
+                .apply_stage_action(task.id, &StageAction::Delete { stage_id: stage.id }, 100)
+                .expect("skip later stage");
+        }
+        let last_stage_task = task_repo
+            .list_by_project(project.id)
+            .expect("tasks loaded")
+            .remove(0);
+        let last_actions = WorkspaceView::stage_popover_actions(&last_stage_task);
+        assert!(matches!(
+            last_actions.as_slice(),
+            [crate::workspace::StagePopoverAction::Start { .. }]
+        ));
+
+        let full_task = task_repo
+            .create(&NewTask {
+                project_id: project.id,
+                title: "完整流水线".into(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                remarks: Vec::new(),
+                expected_launch_date: None,
+                start_date: flux_core::CivilDate::today(),
+                end_date: flux_core::CivilDate::today().add_days(3),
+                status: TaskStatus::Pending,
+            })
+            .expect("task created");
+        let actions = WorkspaceView::stage_popover_actions(&full_task);
+        assert!(matches!(
+            actions.first(),
+            Some(crate::workspace::StagePopoverAction::Start { .. })
+        ));
+        assert!(matches!(
+            actions.get(1),
+            Some(crate::workspace::StagePopoverAction::Skip { .. })
+        ));
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-stage-skip"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            root.update(cx, |view, cx| {
+                view.toggle_dropdown(
+                    full_task.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("right");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.confirm_dialog().is_none());
+                let updated = view
+                    .tasks
+                    .iter()
+                    .find(|candidate| candidate.id == full_task.id)
+                    .expect("task reloaded");
+                assert_eq!(updated.stages[0].state(), flux_core::StageState::Skipped);
+                assert_eq!(
+                    updated.current_stage().map(|stage| stage.stage_key),
+                    Some(flux_core::StageKey::Dev)
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn multi_select_delete_confirmation_lists_selected_count(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "批量删除".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let make_task = |title: &str| {
+            task_repo
+                .create(&NewTask {
+                    project_id: project.id,
+                    title: title.into(),
+                    priority: TaskPriority::P1,
+                    assignees: Vec::new(),
+                    remarks: Vec::new(),
+                    expected_launch_date: None,
+                    start_date: flux_core::CivilDate::today(),
+                    end_date: flux_core::CivilDate::today().add_days(3),
+                    status: TaskStatus::Pending,
+                })
+                .expect("task created")
+        };
+        let first = make_task("First");
+        let second = make_task("Second");
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-multi-delete"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            root.update(cx, |view, cx| {
+                view.selected_task_ids = vec![first.id, second.id];
+                view.request_delete_selected_tasks(window, cx);
+                let dialog = view.confirm_dialog().expect("delete confirm");
+                assert_eq!(dialog.title, "删除任务");
+                assert!(dialog.message.contains("选中的 2 个任务"));
+                assert_eq!(dialog.confirm_label, "删除 2 个任务");
+                match &dialog.action {
+                    crate::workspace::ConfirmAction::DeleteTasks(ids) => {
+                        assert_eq!(ids, &vec![first.id, second.id]);
+                    }
+                    _ => panic!("expected DeleteTasks confirmation"),
+                }
+                view.cancel_confirm_dialog(cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn calendar_subscription_can_be_edited_and_cancelled(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let config = AppConfig {
+            calendar_subscriptions: vec![CalendarSubscription::new(
+                "test-sub",
+                "原标题",
+                "/tmp/flux-test-missing-calendar.ics",
+            )],
+            ..AppConfig::default()
+        };
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-calendar-edit"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(db, paths, config, AppState::default(), cx)
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            root.update(cx, |view, cx| {
+                view.begin_edit_calendar_subscription("test-sub", window, cx);
+                assert_eq!(view.calendar_editing_id.as_deref(), Some("test-sub"));
+                assert_eq!(view.calendar_name_input.read(cx).value(), "原标题");
+                assert_eq!(
+                    view.calendar_url_input.read(cx).value(),
+                    "/tmp/flux-test-missing-calendar.ics"
+                );
+                view.calendar_name_input
+                    .update(cx, |input, cx| input.set_value("新标题", cx));
+                view.calendar_url_input.update(cx, |input, cx| {
+                    input.set_value("/tmp/flux-test-missing-calendar-new.ics", cx);
+                });
+                view.add_calendar_subscription(cx);
+                assert!(view.calendar_editing_id.is_none());
+                assert_eq!(view.config.calendar_subscriptions.len(), 1);
+                let edited = &view.config.calendar_subscriptions[0];
+                assert_eq!(edited.id, "test-sub");
+                assert_eq!(edited.name, "新标题");
+                assert_eq!(edited.url, "/tmp/flux-test-missing-calendar-new.ics");
+                assert!(edited.enabled);
+                assert_eq!(view.calendar_name_input.read(cx).value(), "");
+
+                view.begin_edit_calendar_subscription("test-sub", window, cx);
+                assert_eq!(view.calendar_name_input.read(cx).value(), "新标题");
+                view.cancel_calendar_subscription_edit(cx);
+                assert!(view.calendar_editing_id.is_none());
+                assert_eq!(view.calendar_name_input.read(cx).value(), "");
+
+                view.settings_open = true;
+                view.settings_tab = crate::settings::SettingsTab::Calendar;
+                cx.notify();
+            });
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
         visual.run_until_parked();
     }
 }

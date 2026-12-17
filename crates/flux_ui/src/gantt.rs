@@ -16,12 +16,13 @@ pub(crate) use hover_card::HoverCardView;
 mod layout;
 mod menus;
 mod pipeline;
+mod stage_popover;
 mod table;
 mod timeline;
 pub(crate) use dialogs::render_confirm_dialog;
 use dialogs::{
-    render_duplicate_task_dialog, render_stage_adjust_prompt, render_stage_editor,
-    render_stage_wait_editor, render_status_banner,
+    render_duplicate_task_dialog, render_stage_editor, render_stage_wait_editor,
+    render_status_banner,
 };
 use layout::{
     CALENDAR_TRACK_HEIGHT, GanttBodyProps, ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx,
@@ -232,9 +233,6 @@ pub(crate) fn render_gantt(
         })
         .when_some(view.stage_wait_editor(), |el, editor| {
             el.child(render_stage_wait_editor(editor, theme, cx))
-        })
-        .when_some(view.stage_adjust_prompt(), |el, prompt| {
-            el.child(render_stage_adjust_prompt(view, prompt, theme, cx))
         })
         .when_some(view.date_cell_menu().copied(), |el, menu| {
             el.child(render_date_cell_menu(view, menu, theme, cx))
@@ -587,10 +585,18 @@ fn render_gantt_body(
     };
     let rows_height = blocks_total_height(&visual_blocks, blank_rows);
 
-    let widths = view.col_widths;
+    let mut widths = view.col_widths;
     let visible = view.col_visible;
-    let total_cols_width = view.total_table_columns_width();
-    let pane_width = view.table_pane_width.min(total_cols_width);
+    let base_total_cols_width = view.total_table_columns_width();
+    let pane_width = view.table_pane_width;
+    let total_cols_width = if pane_width > base_total_cols_width {
+        if let Some(last_col) = view.col_order.into_iter().rev().find(|&idx| visible[idx]) {
+            widths[last_col] += pane_width - base_total_cols_width;
+        }
+        pane_width
+    } else {
+        base_total_cols_width
+    };
     let max_table_h_scroll = (total_cols_width - pane_width).max(0.0);
     let has_table_h_overflow = max_table_h_scroll > 1.0;
     let table_header_scroll_left =
@@ -1062,10 +1068,10 @@ fn render_gantt_body(
                 div()
                     .id("gantt-split-divider")
                     .absolute()
-                    .top_0()
+                    .top(px(header_h))
+                    .bottom_0()
                     .left(px(pane_width - 3.0))
                     .w(px(6.0))
-                    .h_full()
                     .cursor_col_resize()
                     .hover(move |s| s.bg(theme.accent.opacity(0.45)))
                     .on_mouse_down(

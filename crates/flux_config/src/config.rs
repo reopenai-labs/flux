@@ -116,6 +116,12 @@ pub struct CalendarSubscription {
 }
 
 impl CalendarSubscription {
+    /// Stable identifier for the built-in Chinese statutory holidays calendar.
+    pub const BUILTIN_CHINA_HOLIDAYS_ID: &'static str = "cn-holidays";
+    /// iCalendar address used by the built-in Chinese statutory holidays calendar.
+    pub const BUILTIN_CHINA_HOLIDAYS_URL: &'static str =
+        "https://calendars.icloud.com/holidays/cn_zh.ics";
+
     /// Creates a subscription with default role/keyword settings.
     pub fn new(id: impl Into<String>, name: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
@@ -126,6 +132,20 @@ impl CalendarSubscription {
             role: CalendarSubscriptionRole::Rest,
             work_keywords: default_work_keywords(),
         }
+    }
+
+    /// Creates the built-in, enabled Chinese statutory holidays calendar.
+    pub fn builtin_china_holidays() -> Self {
+        Self::new(
+            Self::BUILTIN_CHINA_HOLIDAYS_ID,
+            "中国法定节假日",
+            Self::BUILTIN_CHINA_HOLIDAYS_URL,
+        )
+    }
+
+    /// Returns whether this is the built-in Chinese statutory holidays calendar.
+    pub fn is_builtin(&self) -> bool {
+        self.id == Self::BUILTIN_CHINA_HOLIDAYS_ID
     }
 }
 
@@ -152,7 +172,7 @@ impl Default for AppConfig {
             font_size: FontSizePreset::Medium,
             sidebar_transparency: DEFAULT_SIDEBAR_TRANSPARENCY,
             keybindings: BTreeMap::new(),
-            calendar_subscriptions: Vec::new(),
+            calendar_subscriptions: vec![CalendarSubscription::builtin_china_holidays()],
         }
     }
 }
@@ -179,7 +199,30 @@ impl AppConfig {
                 source,
             })?;
         config.sidebar_transparency = config.sidebar_transparency.min(100);
+        config.normalize_builtin_calendar();
         Ok(config)
+    }
+
+    /// Ensures the built-in Chinese statutory holidays calendar exists.
+    ///
+    /// An older config that already subscribes to the same feed is adopted as the
+    /// built-in entry (keeping its user-edited name, role, and enabled state).
+    fn normalize_builtin_calendar(&mut self) {
+        if self
+            .calendar_subscriptions
+            .iter()
+            .any(CalendarSubscription::is_builtin)
+        {
+            return;
+        }
+        if let Some(existing) = self.calendar_subscriptions.iter_mut().find(|subscription| {
+            subscription.url.trim() == CalendarSubscription::BUILTIN_CHINA_HOLIDAYS_URL
+        }) {
+            existing.id = CalendarSubscription::BUILTIN_CHINA_HOLIDAYS_ID.to_string();
+            return;
+        }
+        self.calendar_subscriptions
+            .insert(0, CalendarSubscription::builtin_china_holidays());
     }
 
     /// Atomically persists the configuration as pretty-printed TOML.
@@ -249,6 +292,74 @@ mod tests {
         std::fs::write(&path, "sidebar_transparency = 200\n")?;
         let clamped = AppConfig::load_or_default(&path)?;
         assert_eq!(clamped.sidebar_transparency, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn default_config_includes_enabled_builtin_china_holidays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = AppConfig::default();
+        let builtin = config
+            .calendar_subscriptions
+            .iter()
+            .find(|subscription| subscription.is_builtin())
+            .ok_or("built-in holiday calendar")?;
+        assert_eq!(builtin.name, "中国法定节假日");
+        assert_eq!(
+            builtin.url,
+            CalendarSubscription::BUILTIN_CHINA_HOLIDAYS_URL
+        );
+        assert!(builtin.enabled);
+        assert_eq!(builtin.role, CalendarSubscriptionRole::Rest);
+        assert!(builtin.work_keywords.iter().any(|keyword| keyword == "班"));
+        Ok(())
+    }
+
+    #[test]
+    fn load_adopts_existing_china_holidays_subscription_as_builtin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "theme = \"dark\"\n[[calendar_subscriptions]]\nid = \"sub-1\"\n\
+name = \"我的节假日\"\nurl = \"{}\"\nenabled = false\nwork_keywords = [\"班\"]\n",
+                CalendarSubscription::BUILTIN_CHINA_HOLIDAYS_URL
+            ),
+        )?;
+        let loaded = AppConfig::load_or_default(&path)?;
+        assert_eq!(loaded.calendar_subscriptions.len(), 1);
+        let subscription = &loaded.calendar_subscriptions[0];
+        assert!(subscription.is_builtin());
+        assert_eq!(
+            subscription.id,
+            CalendarSubscription::BUILTIN_CHINA_HOLIDAYS_ID
+        );
+        assert_eq!(subscription.name, "我的节假日");
+        assert!(!subscription.enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn load_seeds_enabled_builtin_when_only_custom_subscriptions_exist()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+        let config = AppConfig {
+            calendar_subscriptions: vec![CalendarSubscription::new(
+                "custom",
+                "自定义日历",
+                "https://example.com/custom.ics",
+            )],
+            ..AppConfig::default()
+        };
+        config.save(&path)?;
+        let loaded = AppConfig::load_or_default(&path)?;
+        assert_eq!(loaded.calendar_subscriptions.len(), 2);
+        assert!(loaded.calendar_subscriptions[0].is_builtin());
+        assert!(loaded.calendar_subscriptions[0].enabled);
+        assert_eq!(loaded.calendar_subscriptions[1].id, "custom");
         Ok(())
     }
 }

@@ -1,14 +1,13 @@
 use super::date_picker::render_stage_editor_date_field;
-use super::table::stage_menu_item;
 use crate::Theme;
 use crate::workspace::{
-    ConfirmDialog, DuplicateTaskPrompt, StageAdjustPrompt, StageEditState, StageEditorDateField,
+    ConfirmButton, ConfirmDialog, DuplicateTaskPrompt, StageEditState, StageEditorDateField,
     StageWaitEditState, WorkspaceView,
 };
-use flux_core::{CivilDate, ProjectId, StageState, Task, WorkCalendar, WorkScope};
+use flux_core::{CivilDate, ProjectId, WorkCalendar, WorkScope};
 use gpui::{
-    Context, Div, FontWeight, Hsla, IntoElement, MouseButton, SharedString, Stateful, anchored,
-    deferred, div, prelude::*, px,
+    BoxShadow, Context, Div, FontWeight, IntoElement, MouseButton, deferred, div, point,
+    prelude::*, px,
 };
 
 pub(super) fn render_status_banner(
@@ -59,151 +58,46 @@ pub(super) fn render_status_banner(
         )
 }
 
-#[allow(clippy::too_many_lines)]
-pub(super) fn render_stage_adjust_prompt(
-    view: &WorkspaceView,
-    prompt: &StageAdjustPrompt,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
-    let task = view.tasks.iter().find(|task| task.id == prompt.task_id);
-    let task_id = prompt.task_id;
-    let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
-    let current = task.and_then(Task::current_stage);
-    let current_summary: SharedString = task.map_or_else(
-        || "未找到任务".into(),
-        |task| format!("当前：{}", task.stage_display_label()).into(),
-    );
-
-    let mut rows: Vec<Stateful<Div>> = Vec::new();
-    let mut row_index: usize = 0;
-
-    if let Some(task) = task {
-        let current_order = current.map(|stage| stage.sort_order);
-        let mut rollback_targets: Vec<&flux_core::TaskStage> = task
-            .stages
-            .iter()
-            .filter(|stage| {
-                let is_rollbackable = matches!(
-                    stage.state(),
-                    StageState::Done | StageState::Skipped | StageState::InProgress
-                );
-                if !is_rollbackable {
-                    return false;
-                }
-                match current_order {
-                    Some(order) => stage.sort_order < order,
-                    None => true,
-                }
-            })
-            .collect();
-        rollback_targets.sort_by_key(|stage| std::cmp::Reverse(stage.sort_order));
-        for target in rollback_targets {
-            let target_id = target.id;
-            let target_color: Hsla = theme.stage_pair(target.stage_key).text;
-            let item_id = raw_id
-                .saturating_mul(100)
-                .saturating_add(u64::try_from(row_index).unwrap_or(0));
-            row_index = row_index.saturating_add(1);
-            rows.push(
-                stage_menu_item(
-                    "stage-adjust-rollback",
-                    item_id,
-                    format!("回退到{}", target.stage_key.label()).into(),
-                    target_color,
-                    theme,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.request_rollback_to_task_stage(task_id, target_id, window, cx);
-                    }),
-                ),
-            );
-        }
-
-        if let Some(current) = current
-            && matches!(
-                current.state(),
-                StageState::InProgress | StageState::Waiting
-            )
-        {
-            let stage_id = current.id;
-            let stage_color: Hsla = theme.stage_pair(current.stage_key).text;
-            rows.push(
-                stage_menu_item(
-                    "stage-adjust-reset",
-                    raw_id,
-                    format!("重置{}为未开始", current.stage_key.label()).into(),
-                    stage_color,
-                    theme,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.request_reset_task_stage(task_id, stage_id, window, cx);
-                    }),
-                ),
-            );
-        }
-    }
-
-    let mut content = div()
-        .px_1()
-        .text_size(theme.font_px(11.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.text_muted)
-        .child(current_summary);
-    if rows.is_empty() {
-        content = content.child(
-            div()
-                .pt_2()
-                .text_size(theme.font_px(12.0))
-                .text_color(theme.text_muted)
-                .child("暂无可回退或重置的状态"),
-        );
-    }
-
-    deferred(
-        anchored()
-            .position(prompt.position)
-            .snap_to_window_with_margin(px(8.0))
-            .child(
-                div()
-                    .w(px(204.0))
-                    .p_2()
-                    .rounded(px(10.0))
-                    .bg(theme.surface_elevated)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _event, _window, cx| {
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(content)
-                    .children(rows),
-            ),
-    )
-    .with_priority(2)
+fn focus_ring(theme: Theme) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: theme.accent.opacity(0.38),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(1.5),
+        inset: false,
+    }]
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn render_confirm_dialog(
     dialog: &ConfirmDialog,
+    focus: ConfirmButton,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
     let title = dialog.title.clone();
     let message = dialog.message.clone();
     let confirm_label = dialog.confirm_label.clone();
+    let destructive = dialog.destructive;
+    let secondary = dialog
+        .secondary_label
+        .clone()
+        .filter(|_| dialog.secondary_action.is_some());
+    let primary_bg = if destructive {
+        theme.danger
+    } else {
+        theme.accent_fill
+    };
+    let primary_hover = if destructive {
+        theme.danger.opacity(0.86)
+    } else {
+        theme.accent_fill_hover
+    };
+    let primary_active = if destructive {
+        theme.danger.opacity(0.78)
+    } else {
+        theme.accent_fill_active
+    };
     deferred(
         div()
             .absolute()
@@ -266,13 +160,20 @@ pub(crate) fn render_confirm_dialog(
                                     .items_center()
                                     .rounded(px(7.0))
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(if focus == ConfirmButton::Cancel {
+                                        theme.accent
+                                    } else {
+                                        theme.border
+                                    })
                                     .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.surface_hover))
                                     .active(move |s| s.bg(theme.surface_active))
+                                    .when(focus == ConfirmButton::Cancel, |el| {
+                                        el.shadow(focus_ring(theme))
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, _window, cx| {
@@ -282,6 +183,41 @@ pub(crate) fn render_confirm_dialog(
                                     )
                                     .child("取消"),
                             )
+                            .when_some(secondary, |el, secondary_label| {
+                                el.child(
+                                    div()
+                                        .id("confirm-secondary-btn")
+                                        .h(px(28.0))
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(7.0))
+                                        .border_1()
+                                        .border_color(if focus == ConfirmButton::Secondary {
+                                            theme.accent
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(theme.surface)
+                                        .text_size(theme.font_px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(theme.surface_hover))
+                                        .active(move |s| s.bg(theme.surface_active))
+                                        .when(focus == ConfirmButton::Secondary, |el| {
+                                            el.shadow(focus_ring(theme))
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _event, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.accept_secondary_confirm_dialog(cx);
+                                            }),
+                                        )
+                                        .child(secondary_label),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("confirm-accept-btn")
@@ -290,12 +226,16 @@ pub(crate) fn render_confirm_dialog(
                                     .flex()
                                     .items_center()
                                     .rounded(px(7.0))
-                                    .bg(theme.danger)
+                                    .bg(primary_bg)
                                     .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.on_accent)
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.danger.opacity(0.86)))
+                                    .hover(move |s| s.bg(primary_hover))
+                                    .active(move |s| s.bg(primary_active))
+                                    .when(focus == ConfirmButton::Confirm, |el| {
+                                        el.shadow(focus_ring(theme))
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, _window, cx| {
