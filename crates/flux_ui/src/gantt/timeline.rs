@@ -10,12 +10,24 @@ use crate::Theme;
 use crate::workspace::{BarDragMode, DraggedGroup, DraggedTask, EditableField, WorkspaceView};
 use flux_core::{
     CalendarSpan, CalendarSpanKind, CivilDate, DayKind, ExpectedDeliveryStatus, OverrideEffect,
-    Task, TaskGroup, WorkdayOverride, format_assignees,
+    Task, TaskGroup, format_assignees,
 };
 use gpui::{
     Context, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, div, prelude::*, px, rgb,
 };
 use std::rc::Rc;
+use std::sync::LazyLock;
+
+/// Precomputed day header labels for all 31 days x 7 weekdays (`"01 一"` etc.).
+static DAY_HEADER_LABELS: LazyLock<Vec<SharedString>> = LazyLock::new(|| {
+    let mut labels = Vec::with_capacity(31 * 7);
+    for day in 1..=31 {
+        for weekday in WEEKDAY_LABELS {
+            labels.push(format!("{day:02} {weekday}").into());
+        }
+    }
+    labels
+});
 
 pub(super) fn render_timeline_group_box(
     ctx: &TimelineRenderCtx<'_>,
@@ -321,11 +333,15 @@ pub(super) fn render_timeline_header(
                 let day_tint = (!is_today && !is_release)
                     .then(|| theme.day_kind_bg(day_kind))
                     .flatten();
-                let wd = WEEKDAY_LABELS
-                    .get(usize::from(date.weekday_monday_zero()))
-                    .copied()
-                    .unwrap_or("");
-                let label = format!("{:02} {wd}", date.day());
+                let weekday_idx = usize::from(date.weekday_monday_zero());
+                let label_index = usize::from(date.day().saturating_sub(1)) * 7 + weekday_idx;
+                let label = DAY_HEADER_LABELS
+                    .get(label_index)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let wd = WEEKDAY_LABELS.get(weekday_idx).copied().unwrap_or("");
+                        format!("{:02} {wd}", date.day()).into()
+                    });
 
                 div()
                     .w(px(day_width))
@@ -600,6 +616,7 @@ pub(super) fn render_timeline_row(
         today,
         theme,
         task_overrides,
+        calendar_overrides,
     } = *ctx;
     let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
@@ -738,12 +755,11 @@ pub(super) fn render_timeline_row(
     let show_outside_title = has_pipeline_segments || !inline_bar_label;
     let timeline_end =
         timeline_start.add_days(i64::try_from(total_days.saturating_sub(1)).unwrap_or(0));
-    let task_override_items: &[&WorkdayOverride] =
-        task_overrides.get(&task_id).map_or(&[][..], Vec::as_slice);
+    let task_override_items: &[usize] = task_overrides.get(&task_id).map_or(&[][..], Vec::as_slice);
     let task_override_overlays: Vec<Div> = task_override_items
         .iter()
-        .copied()
-        .filter_map(|item| {
+        .filter_map(|&index| {
+            let item = calendar_overrides.get(index)?;
             let start = item.start.max(timeline_start);
             let end = item.end.min(timeline_end);
             if end < start {

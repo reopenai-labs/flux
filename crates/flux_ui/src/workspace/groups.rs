@@ -116,6 +116,7 @@ impl WorkspaceView {
                 match result {
                     Ok((created, tasks, groups)) => {
                         this.tasks = tasks;
+                        this.bump_tasks_version();
                         this.task_groups = groups;
                         this.status_message = None;
                         this.begin_rename_group(created.id, window, cx);
@@ -150,7 +151,7 @@ impl WorkspaceView {
             .find(|g| g.id == group_id)
             .map_or_default(|g| g.name.clone());
         let input = cx.new(|cx| {
-            let mut ti = TextInput::new("输入需求名称…", cx);
+            let mut ti = TextInput::new("输入分组名称…", cx);
             ti.set_value(&current_name, cx);
             ti
         });
@@ -185,6 +186,7 @@ impl WorkspaceView {
             }
             group.name.clone_from(&new_name);
         }
+        self.bump_filter_version();
         let project_id = self.selected_project_id;
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();

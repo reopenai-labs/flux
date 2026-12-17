@@ -90,7 +90,7 @@ impl Render for DragGroupPreview {
         let theme = *cx.global::<Theme>();
         let accent: Hsla = rgb(self.color_hex).into();
         let label: SharedString = if self.name.trim().is_empty() {
-            "未命名需求组".into()
+            "未命名分组".into()
         } else {
             self.name.clone()
         };
@@ -338,7 +338,8 @@ pub(super) struct TimelineRenderCtx<'a> {
     pub(super) day_width: f32,
     pub(super) today: CivilDate,
     pub(super) theme: Theme,
-    pub(super) task_overrides: &'a HashMap<TaskId, Vec<&'a WorkdayOverride>>,
+    pub(super) task_overrides: &'a HashMap<TaskId, Vec<usize>>,
+    pub(super) calendar_overrides: &'a [WorkdayOverride],
 }
 
 /// Extra inputs needed by the Gantt body renderer beyond the shared timeline context.

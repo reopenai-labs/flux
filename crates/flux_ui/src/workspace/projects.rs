@@ -72,7 +72,7 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let name_input = cx.new(|cx| {
-            let mut input = TextInput::new("输入项目名称...", cx);
+            let mut input = TextInput::new("输入项目名称…", cx);
             input.set_value(name, cx);
             input
         });
@@ -276,6 +276,7 @@ impl WorkspaceView {
                     match result {
                         Ok(list) => {
                             this.projects = list;
+                            this.bump_sidebar_version();
                             this.set_project_form(None);
                             this.status_message = None;
                         }
@@ -318,6 +319,7 @@ impl WorkspaceView {
                         Ok((created, list, summaries)) => {
                             this.projects = list;
                             this.project_summaries = summaries;
+                            this.bump_sidebar_version();
                             this.selected_project_id = Some(created.id);
                             this.set_project_form(None);
                             this.reset_project_view_state();
@@ -375,12 +377,14 @@ impl WorkspaceView {
                     Ok((list, summaries, next_id, tasks, groups)) => {
                         this.projects = list;
                         this.project_summaries = summaries;
+                        this.bump_sidebar_version();
                         this.set_project_form(None);
                         if was_selected {
                             this.selected_project_id = next_id;
                             this.reset_project_view_state();
                             this.tasks = tasks;
                             this.task_groups = groups;
+                            this.bump_tasks_version();
                             this.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
                             if let Some(id) = next_id {
                                 this.persist_selected_project(id, cx);
@@ -420,6 +424,7 @@ impl WorkspaceView {
                 if let Ok((list, summaries)) = result {
                     this.projects = list;
                     this.project_summaries = summaries;
+                    this.bump_sidebar_version();
                 }
                 cx.notify();
             });
@@ -445,6 +450,7 @@ impl WorkspaceView {
 
         let moved = self.projects.remove(from_idx);
         self.projects.insert(to_idx, moved);
+        self.bump_sidebar_version();
 
         let ordered_ids: Vec<ProjectId> = self.projects.iter().map(|p| p.id).collect();
         let project_repo = self.project_repo.clone();

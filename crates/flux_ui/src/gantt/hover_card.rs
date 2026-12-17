@@ -1,6 +1,6 @@
 use super::layout::{EXPECTED_NEAR_DAYS, timeline_date_at_x};
 use crate::Theme;
-use crate::workspace::{TimelineScale, WorkspaceView};
+use crate::workspace::{CalendarIdentity, TimelineScale, WorkspaceView};
 use flux_config::{FontSizePreset, ThemeMode};
 use flux_core::{
     CivilDate, DayKind, ExpectedDeliveryStatus, ProjectId, StageId, StageState, Task, TaskId,
@@ -124,6 +124,7 @@ pub(super) fn expected_status_text(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_timeline_hover_card(
     task: &Task,
     calendar: &WorkCalendar,
@@ -132,9 +133,9 @@ pub(super) fn render_timeline_hover_card(
     hovered_stage: Option<flux_core::StageId>,
     hovered_wait_stage: Option<flux_core::StageId>,
     hovered_expected_stage: Option<flux_core::StageId>,
+    today: CivilDate,
     theme: Theme,
 ) -> impl IntoElement {
-    let today = CivilDate::today();
     let pos = point(cursor.x + px(14.0), cursor.y + px(16.0));
 
     let format_stage_owner = |stage: &flux_core::TaskStage| -> (SharedString, Hsla) {
@@ -721,7 +722,7 @@ pub(super) fn render_timeline_hover_card(
                 .pt_2()
                 .border_t_1()
                 .border_color(theme.grid_line)
-                .child(render_stage_summary_section(task, calendar, theme)),
+                .child(render_stage_summary_section(task, calendar, today, theme)),
         );
     }
     if let Some(section) = render_expected_delivery_section(task, today, calendar, theme) {
@@ -847,9 +848,9 @@ pub(super) fn render_expected_delivery_section(
 pub(super) fn render_stage_summary_section(
     task: &Task,
     calendar: &WorkCalendar,
+    today: CivilDate,
     theme: Theme,
 ) -> Div {
-    let today = CivilDate::today();
     let current_id = task.current_stage().map(|stage| stage.id);
     let total_days = task_recorded_total_days(task, today, calendar);
     let total_wait_days: i64 = task
@@ -1301,7 +1302,8 @@ enum HoverCardKey {
 
 #[derive(PartialEq)]
 struct HoverCardVisibleKey {
-    task: Task,
+    task_id: TaskId,
+    tasks_version: u64,
     hovered_stage: Option<(TaskId, StageId)>,
     hovered_wait_stage: Option<(TaskId, StageId)>,
     hovered_expected_stage: Option<(TaskId, StageId)>,
@@ -1311,7 +1313,7 @@ struct HoverCardVisibleKey {
     timeline_start: CivilDate,
     total_days: usize,
     timeline_scale: TimelineScale,
-    calendar: *const WorkCalendar,
+    calendar: CalendarIdentity,
     is_dark: bool,
     theme_mode: ThemeMode,
     font_size: FontSizePreset,
@@ -1331,12 +1333,14 @@ impl HoverCardKey {
         let Some(hovered_id) = view.hovered_timeline_task else {
             return Self::Hidden;
         };
-        let Some(task) = view.tasks.iter().find(|task| task.id == hovered_id) else {
+        if !view.tasks.iter().any(|task| task.id == hovered_id) {
             return Self::Hidden;
-        };
-        let (timeline_start, total_days) = view.compute_timeline_window();
+        }
+        let today = CivilDate::today();
+        let (timeline_start, total_days) = view.compute_timeline_window_at(today);
         Self::Visible(Box::new(HoverCardVisibleKey {
-            task: task.clone(),
+            task_id: hovered_id,
+            tasks_version: view.tasks_version,
             hovered_stage: view.hovered_stage,
             hovered_wait_stage: view.hovered_wait_stage,
             hovered_expected_stage: view.hovered_expected_stage,
@@ -1346,7 +1350,7 @@ impl HoverCardKey {
             timeline_start,
             total_days,
             timeline_scale: view.timeline_scale,
-            calendar: std::sync::Arc::as_ptr(&view.calendar),
+            calendar: CalendarIdentity::new(&view.calendar),
             is_dark: theme.is_dark,
             theme_mode: view.config.theme,
             font_size: view.config.font_size,
@@ -1403,7 +1407,8 @@ impl Render for HoverCardView {
             let hovered_expected = view
                 .hovered_expected_stage
                 .and_then(|(task_id, stage_id)| (task_id == task.id).then_some(stage_id));
-            let (timeline_start, _) = view.compute_timeline_window();
+            let today = CivilDate::today();
+            let (timeline_start, _) = view.compute_timeline_window_at(today);
             let hovered_date = timeline_date_at_x(
                 view.timeline_origin_x.get(),
                 f32::from(view.hover_anchor.x),
@@ -1418,6 +1423,7 @@ impl Render for HoverCardView {
                 hovered_stage,
                 hovered_wait,
                 hovered_expected,
+                today,
                 theme,
             )
             .into_any_element()

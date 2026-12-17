@@ -20,6 +20,7 @@ use mapping::map_task_row;
 use mapping::query_milestones_for_project;
 use mapping::query_stages_for_project;
 use mapping::serialize_string_list;
+pub(crate) use stages::backfill_stage_invariants;
 use stages::seed_default_milestones;
 use stages::seed_default_stages;
 use stages::sync_task_status;
@@ -132,6 +133,45 @@ impl TaskRepository {
             sync_task_status(tx, id, flux_core::now_unix_seconds())?;
 
             fetch_task_with_pipeline(tx, id)
+        })
+    }
+
+    pub fn delete_many(&self, ids: &[TaskId]) -> Result<(), StorageError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.db.with_transaction(|tx| {
+            let mut project_ids: Vec<ProjectId> = Vec::new();
+            let mut deleted = 0_usize;
+            for id in ids {
+                let project_id: Option<i64> = tx
+                    .query_row(
+                        "SELECT project_id FROM gantt_tasks WHERE id = ?1",
+                        params![id.as_i64()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let affected = tx.execute(
+                    "DELETE FROM gantt_tasks WHERE id = ?1",
+                    params![id.as_i64()],
+                )?;
+                deleted += affected;
+                if affected > 0
+                    && let Some(pid) = project_id
+                {
+                    let pid = ProjectId(pid);
+                    if !project_ids.contains(&pid) {
+                        project_ids.push(pid);
+                    }
+                }
+            }
+            if deleted == 0 {
+                return Err(StorageError::NotFound("tasks".into()));
+            }
+            for pid in project_ids {
+                prune_undersized_groups(tx, pid)?;
+            }
+            Ok(())
         })
     }
 

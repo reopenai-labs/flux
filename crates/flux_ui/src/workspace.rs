@@ -1,13 +1,13 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use flux_config::{AppConfig, AppState};
 use flux_core::{
-    AppPaths, CivilDate, NewTask, Project, ProjectId, ProjectTaskSummary, StageId, StageKey, Task,
-    TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStatus, UpdateTask, WorkCalendar,
-    WorkdayOverride,
+    AppPaths, CivilDate, NewTask, Project, ProjectId, ProjectTaskSummary, StageAction, StageId,
+    StageKey, Task, TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStatus, UpdateStage,
+    UpdateStagePlan, UpdateStageWait, UpdateTask, WorkCalendar, WorkdayOverride,
 };
 use flux_storage::{CalendarRepository, CalendarSyncState, ProjectRepository, TaskRepository};
 use gpui::{
@@ -53,14 +53,14 @@ fn sanitize_col_order(raw: Option<[usize; 8]>) -> [usize; 8] {
 pub(crate) const SIDEBAR_RESIZABLE: bool = true;
 
 /// Maximum allowed width (in logical px) for any column.
-const MAX_COL_WIDTH: f32 = 420.0;
+const MAX_COL_WIDTH: f32 = 800.0;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 256.0;
 const MIN_SIDEBAR_WIDTH: f32 = DEFAULT_SIDEBAR_WIDTH;
 const MAX_SIDEBAR_WIDTH: f32 = 440.0;
 
 const MIN_TABLE_PANE_WIDTH: f32 = 220.0;
-const MAX_TABLE_PANE_WIDTH: f32 = 1200.0;
+const MAX_TABLE_PANE_WIDTH: f32 = 2400.0;
 
 pub(crate) const DAY_COLUMN_WIDTH: f32 = 52.0;
 
@@ -165,10 +165,6 @@ pub(crate) struct ActiveDropdown {
     pub task_id: TaskId,
     pub kind: DropdownKind,
     pub position: Point<Pixels>,
-    /// Stage whose state flyout is currently shown next to the stage menu.
-    pub stage_target: Option<StageId>,
-    /// Screen position of that state flyout.
-    pub stage_position: Point<Pixels>,
 }
 
 /// Which date picker inside the stage editor modal is currently open.
@@ -218,13 +214,6 @@ pub(crate) struct StageWaitEditState {
     pub wait_days: i64,
     pub input: Entity<TextInput>,
     _subscription: Subscription,
-}
-
-/// Popover for manually adjusting/rolling back a task's current pipeline stage.
-#[derive(Debug, Clone)]
-pub(crate) struct StageAdjustPrompt {
-    pub task_id: TaskId,
-    pub position: Point<Pixels>,
 }
 
 /// Date columns edited via the visual calendar picker.
@@ -341,7 +330,6 @@ pub(crate) enum ActiveOverlay {
     GroupContextMenu(GroupContextMenu),
     HeaderContextMenu(ColumnHeaderContextMenu),
     Dropdown(ActiveDropdown),
-    StageAdjustPrompt(StageAdjustPrompt),
     StageEditor(StageEditState),
     StageWaitEditor(StageWaitEditState),
     DatePicker(ActiveDatePicker),
@@ -349,6 +337,25 @@ pub(crate) enum ActiveOverlay {
     DateCellMenu(DateCellMenu),
     DuplicatePrompt(DuplicateTaskPrompt),
     FilterMenu(Point<Pixels>),
+}
+
+/// Cheap identity wrapper for the shared calendar used in child-view refresh keys.
+///
+/// Holding the `Arc` keeps the previous calendar allocation alive until the key is
+/// replaced, preventing pointer-reuse (ABA) false matches while comparing with
+/// `Arc::ptr_eq` stays O(1).
+pub(crate) struct CalendarIdentity(Arc<WorkCalendar>);
+
+impl CalendarIdentity {
+    pub(super) fn new(calendar: &Arc<WorkCalendar>) -> Self {
+        Self(Arc::clone(calendar))
+    }
+}
+
+impl PartialEq for CalendarIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Mutually exclusive pointer drag/resize gesture currently in progress.
@@ -364,6 +371,21 @@ pub(crate) enum ActiveDrag {
     TaskBar(BarDragState),
     StageSegment(StageDragState),
     ExpectedMarker(ExpectedMarkerDrag),
+}
+
+/// Cached derived Gantt data keyed by the inputs that can change it.
+pub(crate) struct DerivedGanttCache {
+    pub(crate) tasks_version: u64,
+    pub(crate) filter_version: u64,
+    pub(crate) timeline_scale: TimelineScale,
+    pub(crate) selected_project_id: Option<ProjectId>,
+    pub(crate) release_date: Option<CivilDate>,
+    pub(crate) today: CivilDate,
+    pub(crate) calendar: Arc<WorkCalendar>,
+    pub(crate) timeline_start: CivilDate,
+    pub(crate) total_days: usize,
+    pub(crate) visible_task_indices: Vec<usize>,
+    pub(crate) task_override_indices: HashMap<TaskId, Vec<usize>>,
 }
 
 /// Cached per-timeline-window calendar classifications and spans.
@@ -396,6 +418,7 @@ pub(crate) struct BarDragState {
     pub original_calendar_days: i64,
     pub current_start: CivilDate,
     pub current_end: CivilDate,
+    pub last_delta_days: i64,
 }
 
 /// Horizontal drag state for adjusting an in-progress stage's start date.
@@ -411,10 +434,11 @@ pub(crate) struct StageDragState {
 }
 
 /// Destructive action awaiting confirmation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum ConfirmAction {
     DeleteProject(ProjectId),
     DeleteTask(TaskId),
+    DeleteTasks(Vec<TaskId>),
     DeleteStage {
         task_id: TaskId,
         stage_id: StageId,
@@ -427,15 +451,31 @@ pub(crate) enum ConfirmAction {
         task_id: TaskId,
         stage_id: StageId,
     },
+    JumpToStage {
+        task_id: TaskId,
+        target_stage_id: StageId,
+        start_immediately: bool,
+    },
 }
 
-/// Modal confirmation dialog shown before irreversible operations.
+/// Modal confirmation dialog shown before irreversible or branching operations.
 #[derive(Debug, Clone)]
 pub(crate) struct ConfirmDialog {
     pub title: String,
     pub message: String,
     pub confirm_label: String,
+    pub secondary_label: Option<String>,
+    pub secondary_action: Option<ConfirmAction>,
+    pub destructive: bool,
     pub action: ConfirmAction,
+}
+
+/// Focusable button inside a confirmation dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmButton {
+    Cancel,
+    Secondary,
+    Confirm,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -443,6 +483,116 @@ pub(crate) struct ColumnResizeState {
     pub col_index: usize,
     pub start_x: f32,
     pub start_width: f32,
+}
+
+/// Focusable action inside the single-layer stage popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagePopoverAction {
+    Initialize,
+    Start {
+        stage_id: StageId,
+    },
+    Skip {
+        stage_id: StageId,
+    },
+    Complete {
+        stage_id: StageId,
+    },
+    CompleteAndStart {
+        stage_id: StageId,
+        next_stage_id: StageId,
+    },
+    CompleteWithReason {
+        stage_id: StageId,
+    },
+    JumpTo {
+        target_stage_id: StageId,
+    },
+    RollbackTo {
+        target_stage_id: StageId,
+    },
+    ResetStage {
+        stage_id: StageId,
+    },
+    EditWaitInfo {
+        stage_id: StageId,
+    },
+    ClearWaitReason {
+        stage_id: StageId,
+    },
+}
+
+impl StagePopoverAction {
+    pub(crate) const fn is_top_action(self) -> bool {
+        matches!(
+            self,
+            Self::Initialize
+                | Self::Start { .. }
+                | Self::Skip { .. }
+                | Self::Complete { .. }
+                | Self::CompleteAndStart { .. }
+                | Self::CompleteWithReason { .. }
+        )
+    }
+}
+
+/// Inline "complete with wait reason" input state owned by the stage popover.
+pub(crate) struct StageReasonInput {
+    pub task_id: TaskId,
+    pub stage_id: StageId,
+    pub input: Entity<TextInput>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Transient state of the single-layer stage popover.
+#[derive(Default)]
+pub(crate) struct StagePopoverState {
+    pub focus_index: usize,
+    pub inline_reason: Option<StageReasonInput>,
+}
+
+impl StagePopoverState {
+    pub(crate) fn reset(&mut self) {
+        self.focus_index = 0;
+        self.inline_reason = None;
+    }
+}
+
+/// One serialized stage write job executed by the workspace write queue.
+pub(crate) struct StageWriteJob {
+    pub project_id: ProjectId,
+    pub task_id: TaskId,
+    pub kind: StageWriteKind,
+    pub now: i64,
+}
+
+pub(crate) enum StageWriteKind {
+    Initialize,
+    Action(StageAction),
+    Update {
+        stage_id: StageId,
+        payload: UpdateStage,
+        wait_update: Option<UpdateStageWait>,
+    },
+    UpdateWait {
+        stage_id: StageId,
+        payload: UpdateStageWait,
+    },
+    UpdatePlan {
+        stage_id: StageId,
+        payload: UpdateStagePlan,
+    },
+}
+
+impl StageWriteJob {
+    pub(crate) const fn error_message(&self) -> &'static str {
+        match self.kind {
+            StageWriteKind::Initialize => "初始化交付阶段失败，请重试",
+            StageWriteKind::UpdateWait { .. } => "更新等待信息失败，请重试",
+            StageWriteKind::UpdatePlan { .. } => "更新期望交付失败，请重试",
+            StageWriteKind::Action(_) | StageWriteKind::Update { .. } => "更新阶段失败，请重试",
+        }
+    }
 }
 
 /// Root workspace view combining the left project sidebar and right spreadsheet-Gantt chart.
@@ -480,6 +630,7 @@ pub struct WorkspaceView {
     pub(crate) calendar_only: bool,
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) search_query: String,
+    pub(crate) filter_version: u64,
     pub(crate) filter_priority: Option<TaskPriority>,
     pub(crate) filter_stage: Option<StageKey>,
     pub(crate) filter_assignee: Option<String>,
@@ -490,6 +641,7 @@ pub struct WorkspaceView {
     pub(crate) calendar_sync_states: HashMap<String, CalendarSyncState>,
     pub(crate) calendar_name_input: Entity<TextInput>,
     pub(crate) calendar_url_input: Entity<TextInput>,
+    pub(crate) calendar_editing_id: Option<String>,
     pub(crate) calendar_form_error: Option<String>,
     pub(crate) calendar_syncing: bool,
     pub(crate) calendar_resync_pending: bool,
@@ -501,7 +653,6 @@ pub struct WorkspaceView {
     pub(crate) hover_anchor: Point<Pixels>,
     pub(crate) hover_pending_task: Option<TaskId>,
     pub(crate) hover_task_timer: Option<gpui::Task<()>>,
-    stage_menu_flyout_timer: Option<gpui::Task<()>>,
     pub(crate) focus_handle: FocusHandle,
     _search_subscriptions: Vec<Subscription>,
     appearance_subscription: Option<Subscription>,
@@ -509,13 +660,21 @@ pub struct WorkspaceView {
     persist_task: Option<gpui::Task<()>>,
     persist_config_task: Option<gpui::Task<()>>,
     pub(crate) calendar_render_cache: Option<CalendarRenderCache>,
+    pub(crate) derived_gantt_cache: Option<DerivedGanttCache>,
     pub(crate) active_overlay: Option<ActiveOverlay>,
     pub(crate) active_drag: Option<ActiveDrag>,
     confirm_dialog: Option<ConfirmDialog>,
+    pub(crate) confirm_focus: ConfirmButton,
     project_form: Option<ProjectFormState>,
     active_cell_edit: Option<ActiveCellEdit>,
     group_name_edit: Option<GroupNameEditState>,
     tasks_epoch: u64,
+    pub(crate) tasks_version: u64,
+    pub(crate) sidebar_version: u64,
+    pub(crate) stage_popover_state: StagePopoverState,
+    pub(crate) pending_stage_tasks: HashSet<TaskId>,
+    stage_write_queue: VecDeque<StageWriteJob>,
+    stage_write_in_flight: bool,
     last_synced_dark: Option<bool>,
     pub(crate) sidebar_view: Entity<SidebarView>,
     pub(crate) settings_view: Entity<SettingsView>,

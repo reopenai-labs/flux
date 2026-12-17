@@ -5,6 +5,7 @@ use flux_core::{
 };
 
 use crate::{Database, ProjectRepository, TaskRepository};
+use rusqlite::params;
 
 trait TaskTestExt {
     fn milestone(&self, key: MilestoneKey) -> Option<&flux_core::TaskMilestone>;
@@ -33,6 +34,144 @@ fn day(n: i64) -> CivilDate {
 
 fn day_ts(n: i64) -> i64 {
     unix_day_start(day(n))
+}
+
+fn start_stage(
+    repo: &TaskRepository,
+    task_id: flux_core::TaskId,
+    stage_id: StageId,
+    now: i64,
+) -> Result<flux_core::Task, crate::StorageError> {
+    repo.apply_stage_action(task_id, &StageAction::Start { stage_id }, now)
+}
+
+fn complete_stage(
+    repo: &TaskRepository,
+    task_id: flux_core::TaskId,
+    stage_id: StageId,
+    now: i64,
+) -> Result<flux_core::Task, crate::StorageError> {
+    repo.apply_stage_action(
+        task_id,
+        &StageAction::Complete {
+            stage_id,
+            next_wait_reason: None,
+        },
+        now,
+    )
+}
+
+fn complete_stage_with_reason(
+    repo: &TaskRepository,
+    task_id: flux_core::TaskId,
+    stage_id: StageId,
+    reason: &str,
+    now: i64,
+) -> Result<flux_core::Task, crate::StorageError> {
+    repo.apply_stage_action(
+        task_id,
+        &StageAction::Complete {
+            stage_id,
+            next_wait_reason: Some(reason.to_string()),
+        },
+        now,
+    )
+}
+
+fn complete_and_start_stage(
+    repo: &TaskRepository,
+    task_id: flux_core::TaskId,
+    stage_id: StageId,
+    next_stage_id: StageId,
+    now: i64,
+) -> Result<flux_core::Task, crate::StorageError> {
+    repo.apply_stage_action(
+        task_id,
+        &StageAction::CompleteAndStart {
+            stage_id,
+            next_stage_id,
+        },
+        now,
+    )
+}
+
+fn jump_to_stage(
+    repo: &TaskRepository,
+    task_id: flux_core::TaskId,
+    target_stage_id: StageId,
+    now: i64,
+) -> Result<flux_core::Task, crate::StorageError> {
+    repo.apply_stage_action(
+        task_id,
+        &StageAction::JumpTo {
+            target_stage_id,
+            start_immediately: true,
+        },
+        now,
+    )
+}
+
+fn jump_to_wait_stage(
+    repo: &TaskRepository,
+    task_id: flux_core::TaskId,
+    target_stage_id: StageId,
+    now: i64,
+) -> Result<flux_core::Task, crate::StorageError> {
+    repo.apply_stage_action(
+        task_id,
+        &StageAction::JumpTo {
+            target_stage_id,
+            start_immediately: false,
+        },
+        now,
+    )
+}
+
+fn setup_single_task(
+    title: &str,
+) -> Result<(TaskRepository, flux_core::Task), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "Jump pipeline".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: title.into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        remarks: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(0),
+        end_date: day(5),
+        status: TaskStatus::Pending,
+    })?;
+    Ok((task_repo, task))
+}
+
+fn stage_by_key(
+    task: &flux_core::Task,
+    key: StageKey,
+) -> Result<&flux_core::TaskStage, Box<dyn std::error::Error>> {
+    task.stages
+        .iter()
+        .find(|stage| stage.stage_key == key)
+        .ok_or_else(|| "missing stage".into())
+}
+
+fn delete_stage_action(
+    repo: &TaskRepository,
+    task_id: flux_core::TaskId,
+    stage_id: StageId,
+    now: i64,
+) -> Result<flux_core::Task, crate::StorageError> {
+    repo.apply_stage_action(task_id, &StageAction::Delete { stage_id }, now)
 }
 
 #[test]
@@ -163,18 +302,10 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
     assert_eq!(task.stage_display_label(), "待方案设计");
 
     // Start design, complete and immediately start dev.
-    let started =
-        task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 100)?;
+    let started = start_stage(&task_repo, task.id, design, 100)?;
     assert_eq!(started.stage_display_label(), "方案设计中");
 
-    let moved = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: design,
-            next_stage_id: dev,
-        },
-        day_ts(1),
-    )?;
+    let moved = complete_and_start_stage(&task_repo, task.id, design, dev, day_ts(1))?;
     assert_eq!(moved.stage_display_label(), "开发中");
     let dev_stage = moved
         .stages
@@ -184,15 +315,8 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
     assert_eq!(dev_stage.started_date(), Some(day(1)));
 
     // Complete dev and leave integration waiting for the partner.
-    let waiting = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndWait {
-            stage_id: dev,
-            next_stage_id: integration,
-            reason: Some("等待支付网关组".into()),
-        },
-        day_ts(3),
-    )?;
+    let waiting =
+        complete_stage_with_reason(&task_repo, task.id, dev, "等待支付网关组", day_ts(3))?;
     assert_eq!(waiting.stage_display_label(), "等待联调");
     let integration_stage = waiting
         .stages
@@ -217,13 +341,7 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
     );
 
     // Start integration on day 6: wait closes.
-    let resumed = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::Start {
-            stage_id: integration,
-        },
-        day_ts(6),
-    )?;
+    let resumed = start_stage(&task_repo, task.id, integration, day_ts(6))?;
     let integration_stage = resumed
         .stages
         .iter()
@@ -241,35 +359,10 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
     let test = stage_id(StageKey::Test)?;
     let uat = stage_id(StageKey::Uat)?;
     let release = stage_id(StageKey::Release)?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: integration,
-            next_stage_id: test,
-        },
-        day_ts(8),
-    )?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: test,
-            next_stage_id: uat,
-        },
-        day_ts(10),
-    )?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: uat,
-            next_stage_id: release,
-        },
-        day_ts(11),
-    )?;
-    let done = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteFinal { stage_id: release },
-        day_ts(12),
-    )?;
+    complete_and_start_stage(&task_repo, task.id, integration, test, day_ts(8))?;
+    complete_and_start_stage(&task_repo, task.id, test, uat, day_ts(10))?;
+    complete_and_start_stage(&task_repo, task.id, uat, release, day_ts(11))?;
+    let done = complete_stage(&task_repo, task.id, release, day_ts(12))?;
     assert!(done.is_pipeline_done());
     assert_eq!(done.stage_display_label(), "已上线");
     assert_eq!(done.status, TaskStatus::Done);
@@ -324,20 +417,12 @@ fn skip_and_jump_to_later_stages() -> Result<(), Box<dyn std::error::Error>> {
             .map(|stage| stage.id)
             .ok_or_else(|| "missing stage".into())
     };
-    let design = id_of(StageKey::Design)?;
     let test = id_of(StageKey::Test)?;
     let uat = id_of(StageKey::Uat)?;
     let release = id_of(StageKey::Release)?;
 
     // Jump from pending design straight to test: design/dev/integration are skipped.
-    let jumped = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::JumpTo {
-            stage_id: design,
-            target_stage_id: test,
-        },
-        day_ts(1),
-    )?;
+    let jumped = jump_to_stage(&task_repo, task.id, test, day_ts(1))?;
     assert_eq!(jumped.stage_display_label(), "测试中");
     let by_key = |task: &flux_core::Task, key: StageKey| {
         task.stages
@@ -363,8 +448,7 @@ fn skip_and_jump_to_later_stages() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Skip an in-progress stage without completing it.
-    let skipped =
-        task_repo.apply_stage_action(task.id, &StageAction::Skip { stage_id: test }, day_ts(2))?;
+    let skipped = delete_stage_action(&task_repo, task.id, test, day_ts(2))?;
     assert_eq!(skipped.stage_display_label(), "待UAT");
     assert_eq!(
         by_key(&skipped, StageKey::Test).map(|s| s.state()),
@@ -372,15 +456,8 @@ fn skip_and_jump_to_later_stages() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Jump from a later stage completes current in-progress stages when needed and starts target.
-    task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: uat }, day_ts(2))?;
-    let jumped_release = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::JumpTo {
-            stage_id: uat,
-            target_stage_id: release,
-        },
-        day_ts(3),
-    )?;
+    start_stage(&task_repo, task.id, uat, day_ts(2))?;
+    let jumped_release = jump_to_stage(&task_repo, task.id, release, day_ts(3))?;
     assert_eq!(jumped_release.stage_display_label(), "上线中");
     assert_eq!(
         by_key(&jumped_release, StageKey::Uat).map(|s| s.state()),
@@ -392,14 +469,96 @@ fn skip_and_jump_to_later_stages() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Skipping the final release stage finishes the pipeline as 已完成 (not 已上线).
-    let finished = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::Skip { stage_id: release },
-        day_ts(4),
-    )?;
+    let finished = delete_stage_action(&task_repo, task.id, release, day_ts(4))?;
     assert_eq!(finished.stage_display_label(), "已完成");
     assert!(finished.is_pipeline_done());
     assert_eq!(finished.status, TaskStatus::Done);
+    Ok(())
+}
+
+#[test]
+fn jump_to_wait_from_in_progress_marks_current_done_and_target_waiting()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (task_repo, task) = setup_single_task("Jump wait from in progress")?;
+    let design = stage_by_key(&task, StageKey::Design)?.id;
+    let test = stage_by_key(&task, StageKey::Test)?.id;
+    let start = day_ts(1);
+    let now = day_ts(2);
+
+    start_stage(&task_repo, task.id, design, start)?;
+    let jumped = jump_to_wait_stage(&task_repo, task.id, test, now)?;
+
+    let design_stage = stage_by_key(&jumped, StageKey::Design)?;
+    assert_eq!(design_stage.state(), StageState::Done);
+    assert_eq!(design_stage.completed_at, Some(now));
+    assert_eq!(
+        stage_by_key(&jumped, StageKey::Dev)?.state(),
+        StageState::Skipped
+    );
+    assert_eq!(
+        stage_by_key(&jumped, StageKey::Integration)?.state(),
+        StageState::Skipped
+    );
+    let test_stage = stage_by_key(&jumped, StageKey::Test)?;
+    assert_eq!(test_stage.state(), StageState::Waiting);
+    assert_eq!(test_stage.ready_at, Some(now));
+    assert_eq!(test_stage.started_at, None);
+    Ok(())
+}
+
+#[test]
+fn jump_to_wait_from_waiting_inherits_previous_done_ready_at()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (task_repo, task) = setup_single_task("Jump wait from waiting")?;
+    let design = stage_by_key(&task, StageKey::Design)?.id;
+    let test = stage_by_key(&task, StageKey::Test)?.id;
+    let design_done = day_ts(1);
+
+    start_stage(&task_repo, task.id, design, day_ts(0))?;
+    complete_stage(&task_repo, task.id, design, design_done)?;
+    let jumped = jump_to_wait_stage(&task_repo, task.id, test, day_ts(3))?;
+
+    assert_eq!(
+        stage_by_key(&jumped, StageKey::Dev)?.state(),
+        StageState::Skipped
+    );
+    assert_eq!(
+        stage_by_key(&jumped, StageKey::Integration)?.state(),
+        StageState::Skipped
+    );
+    let test_stage = stage_by_key(&jumped, StageKey::Test)?;
+    assert_eq!(test_stage.state(), StageState::Waiting);
+    assert_eq!(test_stage.ready_at, Some(design_done));
+    assert_eq!(test_stage.started_at, None);
+    Ok(())
+}
+
+#[test]
+fn jump_to_wait_from_first_not_started_keeps_target_not_started()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (task_repo, task) = setup_single_task("Jump wait from not started")?;
+    let design = stage_by_key(&task, StageKey::Design)?.id;
+    let test = stage_by_key(&task, StageKey::Test)?.id;
+
+    assert_eq!(task.stages[0].id, design);
+    let jumped = jump_to_wait_stage(&task_repo, task.id, test, day_ts(1))?;
+
+    assert_eq!(
+        stage_by_key(&jumped, StageKey::Design)?.state(),
+        StageState::Skipped
+    );
+    assert_eq!(
+        stage_by_key(&jumped, StageKey::Dev)?.state(),
+        StageState::Skipped
+    );
+    assert_eq!(
+        stage_by_key(&jumped, StageKey::Integration)?.state(),
+        StageState::Skipped
+    );
+    let test_stage = stage_by_key(&jumped, StageKey::Test)?;
+    assert_eq!(test_stage.state(), StageState::NotStarted);
+    assert_eq!(test_stage.ready_at, None);
+    assert_eq!(test_stage.started_at, None);
     Ok(())
 }
 
@@ -449,31 +608,10 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
             .cloned()
     };
 
-    task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, day_ts(1))?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: design,
-            next_stage_id: dev,
-        },
-        day_ts(2),
-    )?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: dev,
-            next_stage_id: integration,
-        },
-        day_ts(3),
-    )?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: integration,
-            next_stage_id: test,
-        },
-        day_ts(4),
-    )?;
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    complete_and_start_stage(&task_repo, task.id, design, dev, day_ts(2))?;
+    complete_and_start_stage(&task_repo, task.id, dev, integration, day_ts(3))?;
+    complete_and_start_stage(&task_repo, task.id, integration, test, day_ts(4))?;
     let testing = task_repo.list_by_project(project.id)?.remove(0);
     assert_eq!(testing.stage_display_label(), "测试中");
     assert!(
@@ -512,7 +650,7 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
             .is_some()
     );
 
-    // Reset the current integration stage back to not-started.
+    // Reset the current integration stage: a previous stage is done, so it returns to Waiting.
     let reset = task_repo.apply_stage_action(
         task.id,
         &StageAction::ResetStage {
@@ -520,36 +658,20 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
         },
         day_ts(5),
     )?;
-    assert_eq!(reset.stage_display_label(), "待联调");
+    assert_eq!(reset.stage_display_label(), "等待联调");
     assert_eq!(
         by_key(&reset, StageKey::Integration).map(|s| s.state()),
-        Some(StageState::NotStarted)
+        Some(StageState::Waiting)
+    );
+    assert_eq!(
+        by_key(&reset, StageKey::Integration).and_then(|s| s.ready_date()),
+        Some(day(3))
     );
 
     // Advance again to UAT, then roll back to test: UAT delivery milestone must be cleared.
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::Start {
-            stage_id: integration,
-        },
-        day_ts(6),
-    )?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: integration,
-            next_stage_id: test,
-        },
-        day_ts(7),
-    )?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: test,
-            next_stage_id: uat,
-        },
-        day_ts(8),
-    )?;
+    start_stage(&task_repo, task.id, integration, day_ts(6))?;
+    complete_and_start_stage(&task_repo, task.id, integration, test, day_ts(7))?;
+    complete_and_start_stage(&task_repo, task.id, test, uat, day_ts(8))?;
     let rolled_test = task_repo.apply_stage_action(
         task.id,
         &StageAction::RollbackTo {
@@ -570,27 +692,9 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
     );
 
     // Complete everything, then roll back from 已上线 to test.
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: test,
-            next_stage_id: uat,
-        },
-        day_ts(10),
-    )?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: uat,
-            next_stage_id: release,
-        },
-        day_ts(11),
-    )?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteFinal { stage_id: release },
-        day_ts(12),
-    )?;
+    complete_and_start_stage(&task_repo, task.id, test, uat, day_ts(10))?;
+    complete_and_start_stage(&task_repo, task.id, uat, release, day_ts(11))?;
+    complete_stage(&task_repo, task.id, release, day_ts(12))?;
     let rolled_from_done = task_repo.apply_stage_action(
         task.id,
         &StageAction::RollbackTo {
@@ -659,15 +763,8 @@ fn update_stage_dates_and_delete_stage() -> Result<(), Box<dyn std::error::Error
     };
     let design = id_of(StageKey::Design)?;
     let dev = id_of(StageKey::Dev)?;
-    task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, day_ts(1))?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: design,
-            next_stage_id: dev,
-        },
-        day_ts(2),
-    )?;
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    complete_and_start_stage(&task_repo, task.id, design, dev, day_ts(2))?;
 
     let noon = |n: i64| unix_day_start(day(n)).saturating_add(43_200);
     let edited = task_repo.update_stage(
@@ -741,7 +838,14 @@ fn update_stage_dates_and_delete_stage() -> Result<(), Box<dyn std::error::Error
         .find(|stage| stage.stage_key == StageKey::Dev)
         .ok_or("dev stage")?;
     assert_eq!(dev_stage.state(), StageState::Skipped);
-    assert_eq!(deleted.stage_display_label(), "待联调");
+    let integration_stage = deleted
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Integration)
+        .ok_or("integration stage")?;
+    assert_eq!(integration_stage.state(), StageState::Waiting);
+    assert_eq!(integration_stage.ready_date(), Some(day(2)));
+    assert_eq!(deleted.stage_display_label(), "等待联调");
     Ok(())
 }
 
@@ -775,16 +879,8 @@ fn editing_stage_completion_resyncs_next_stage_wait_anchor()
     let design = task.stages[0].id;
     let dev = task.stages[1].id;
 
-    task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, day_ts(1))?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndWait {
-            stage_id: design,
-            next_stage_id: dev,
-            reason: Some("等待环境就绪".into()),
-        },
-        day_ts(2),
-    )?;
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    complete_stage_with_reason(&task_repo, task.id, design, "等待环境就绪", day_ts(2))?;
 
     let noon = |n: i64| unix_day_start(day(n)).saturating_add(43_200);
     let edited = task_repo.update_stage(
@@ -839,7 +935,7 @@ fn editing_stage_completion_resyncs_next_stage_wait_anchor()
         },
         day_ts(4),
     )?;
-    task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: dev }, day_ts(5))?;
+    start_stage(&task_repo, task.id, dev, day_ts(5))?;
     let resynced = task_repo.update_stage(
         task.id,
         design,
@@ -974,16 +1070,8 @@ fn wait_info_can_be_updated_before_and_after_wait_ends() -> Result<(), Box<dyn s
     let dev = task.stages[1].id;
     let integration = task.stages[2].id;
 
-    task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, day_ts(1))?;
-    task_repo.apply_stage_action(
-        task.id,
-        &StageAction::CompleteAndWait {
-            stage_id: design,
-            next_stage_id: dev,
-            reason: Some("等待环境就绪".into()),
-        },
-        day_ts(2),
-    )?;
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    complete_stage_with_reason(&task_repo, task.id, design, "等待环境就绪", day_ts(2))?;
 
     // Edit while still waiting.
     let waiting = task_repo.update_stage_wait(
@@ -1007,7 +1095,7 @@ fn wait_info_can_be_updated_before_and_after_wait_ends() -> Result<(), Box<dyn s
     assert_eq!(dev_stage.state(), StageState::Waiting);
 
     // Wait has ended; the historical wait info stays editable.
-    task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: dev }, day_ts(4))?;
+    start_stage(&task_repo, task.id, dev, day_ts(4))?;
     let edited = task_repo.update_stage_wait(
         task.id,
         dev,
@@ -1070,22 +1158,23 @@ fn invalid_transitions_are_rejected() -> Result<(), Box<dyn std::error::Error>> 
     let dev = task.stages[1].id;
 
     // Completing backwards is invalid.
-    let result = task_repo.apply_stage_action(
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    complete_stage(&task_repo, task.id, design, day_ts(1))?;
+    let backwards = start_stage(&task_repo, task.id, design, day_ts(2));
+    assert!(backwards.is_err());
+
+    // Rolling back to the current stage is rejected.
+    let rollback = task_repo.apply_stage_action(
         task.id,
-        &StageAction::CompleteAndStart {
-            stage_id: dev,
-            next_stage_id: design,
+        &StageAction::RollbackTo {
+            target_stage_id: dev,
         },
-        day_ts(1),
+        day_ts(2),
     );
-    assert!(result.is_err());
+    assert!(rollback.is_err());
 
     // Unknown task is rejected.
-    let missing = task_repo.apply_stage_action(
-        flux_core::TaskId(9999),
-        &StageAction::CompleteFinal { stage_id: design },
-        day_ts(1),
-    );
+    let missing = complete_stage(&task_repo, flux_core::TaskId(9999), design, day_ts(1));
     assert!(missing.is_err());
     Ok(())
 }
@@ -1226,10 +1315,8 @@ fn group_requires_two_project_tasks_and_skipped_stages_are_locked()
         .find(|stage| stage.stage_key == StageKey::Design)
         .map(|stage| stage.id)
         .ok_or("design stage")?;
-    let started =
-        task_repo.apply_stage_action(first.id, &StageAction::Start { stage_id: design }, 100)?;
-    let skipped =
-        task_repo.apply_stage_action(first.id, &StageAction::Skip { stage_id: design }, 200)?;
+    start_stage(&task_repo, first.id, design, 100)?;
+    let skipped = delete_stage_action(&task_repo, first.id, design, 200)?;
     let design_stage = skipped
         .stages
         .iter()
@@ -1238,28 +1325,14 @@ fn group_requires_two_project_tasks_and_skipped_stages_are_locked()
     assert!(design_stage.skipped);
     assert!(design_stage.started_at.is_none());
     assert_eq!(design_stage.active_calendar_days(day(5)), 0);
-    assert!(
-        task_repo
-            .apply_stage_action(first.id, &StageAction::Start { stage_id: design }, 300)
-            .is_err()
-    );
-    assert!(
-        task_repo
-            .apply_stage_action(
-                first.id,
-                &StageAction::CompleteFinal { stage_id: design },
-                300,
-            )
-            .is_err()
-    );
-    let _ = started;
+    assert!(start_stage(&task_repo, first.id, design, 300).is_err());
+    assert!(complete_stage(&task_repo, first.id, design, 300).is_err());
     Ok(())
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn set_stage_state_transitions_any_current_or_future_stage()
--> Result<(), Box<dyn std::error::Error>> {
+fn explicit_stage_actions_transition_stages() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open_in_memory()?;
     let project_repo = ProjectRepository::new(db.clone());
     let task_repo = TaskRepository::new(db.clone());
@@ -1284,32 +1357,33 @@ fn set_stage_state_transitions_any_current_or_future_stage()
             status: TaskStatus::Pending,
         })?)
     };
-    let find_stage = |task: &flux_core::Task, key: StageKey| -> Option<StageId> {
-        task.stages
+    let find_stage =
+        |task: &flux_core::Task, key: StageKey| -> Result<StageId, Box<dyn std::error::Error>> {
+            task.stages
+                .iter()
+                .find(|stage| stage.stage_key == key)
+                .map(|stage| stage.id)
+                .ok_or_else(|| "missing stage".into())
+        };
+    let stage_by_key = |task: &flux_core::Task,
+                        key: StageKey|
+     -> Result<flux_core::StageState, Box<dyn std::error::Error>> {
+        Ok(task
+            .stages
             .iter()
             .find(|stage| stage.stage_key == key)
-            .map(|stage| stage.id)
+            .ok_or("missing stage")?
+            .state())
     };
 
     // Jump straight from a fresh pipeline to a later stage in progress.
     let task = make_task("Jump")?;
-    let test = find_stage(&task, StageKey::Test).ok_or("test stage")?;
-    let release = find_stage(&task, StageKey::Release).ok_or("release stage")?;
-    let task = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::SetStageState {
-            stage_id: test,
-            state: StageState::InProgress,
-        },
-        100,
-    )?;
+    let test = find_stage(&task, StageKey::Test)?;
+    let uat = find_stage(&task, StageKey::Uat)?;
+    let release = find_stage(&task, StageKey::Release)?;
+    let task = jump_to_stage(&task_repo, task.id, test, 100)?;
     for key in [StageKey::Design, StageKey::Dev, StageKey::Integration] {
-        let stage = task
-            .stages
-            .iter()
-            .find(|stage| stage.stage_key == key)
-            .ok_or("stage")?;
-        assert_eq!(stage.state(), StageState::Skipped);
+        assert_eq!(stage_by_key(&task, key)?, StageState::Skipped);
     }
     let test_stage = task
         .stages
@@ -1318,20 +1392,14 @@ fn set_stage_state_transitions_any_current_or_future_stage()
         .ok_or("test stage")?;
     assert_eq!(test_stage.state(), StageState::InProgress);
     assert_eq!(test_stage.started_at, Some(100));
+    assert_eq!(test_stage.ready_at, None);
     assert_eq!(
         task.current_stage().map(|stage| stage.stage_key),
         Some(StageKey::Test)
     );
 
-    // Complete the in-progress stage and park the next stage in Waiting.
-    let task = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::SetStageState {
-            stage_id: release,
-            state: StageState::Waiting,
-        },
-        200,
-    )?;
+    // Completing the in-progress stage makes the next unskipped stage Waiting.
+    let task = complete_stage(&task_repo, task.id, test, 200)?;
     let test_stage = task
         .stages
         .iter()
@@ -1339,53 +1407,67 @@ fn set_stage_state_transitions_any_current_or_future_stage()
         .ok_or("test stage")?;
     assert_eq!(test_stage.state(), StageState::Done);
     assert_eq!(test_stage.completed_at, Some(200));
+    assert_eq!(
+        task.milestone(MilestoneKey::UatDelivery)
+            .and_then(|milestone| milestone.actual_at),
+        Some(200)
+    );
+    let uat_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Uat)
+        .ok_or("uat stage")?;
+    assert_eq!(uat_stage.state(), StageState::Waiting);
+    assert_eq!(uat_stage.ready_at, Some(200));
+    assert_eq!(uat_stage.started_at, None);
+    let release_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Release)
+        .ok_or("release stage")?;
+    assert_eq!(release_stage.state(), StageState::NotStarted);
+    assert_eq!(release_stage.ready_at, None);
+
+    // Starting a waiting stage keeps its wait anchor.
+    let task = start_stage(&task_repo, task.id, uat, 300)?;
+    let uat_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Uat)
+        .ok_or("uat stage")?;
+    assert_eq!(uat_stage.state(), StageState::InProgress);
+    assert_eq!(uat_stage.started_at, Some(300));
+    assert_eq!(uat_stage.ready_at, Some(200));
+
+    let task = complete_stage(&task_repo, task.id, uat, 400)?;
     let release_stage = task
         .stages
         .iter()
         .find(|stage| stage.stage_key == StageKey::Release)
         .ok_or("release stage")?;
     assert_eq!(release_stage.state(), StageState::Waiting);
-    assert_eq!(release_stage.ready_at, Some(200));
-    assert_eq!(release_stage.started_at, None);
+    assert_eq!(release_stage.ready_at, Some(400));
 
-    // Finish the waiting release stage directly.
-    let task = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::SetStageState {
-            stage_id: release,
-            state: StageState::Done,
-        },
-        300,
-    )?;
+    let task = start_stage(&task_repo, task.id, release, 500)?;
+    let task = complete_stage(&task_repo, task.id, release, 600)?;
     assert!(task.is_pipeline_done());
-    assert!(task.current_stage().is_none());
-    assert!(
-        task_repo
-            .apply_stage_action(
-                task.id,
-                &StageAction::SetStageState {
-                    stage_id: test,
-                    state: StageState::NotStarted,
-                },
-                400,
-            )
-            .is_err()
+    assert_eq!(task.status, TaskStatus::Done);
+    assert_eq!(task.stage_display_label(), "已上线");
+    assert_eq!(
+        task.milestone(MilestoneKey::Release)
+            .and_then(|milestone| milestone.actual_at),
+        Some(600)
     );
+    assert!(start_stage(&task_repo, task.id, release, 700).is_err());
+    assert!(complete_stage(&task_repo, task.id, release, 700).is_err());
+    assert!(jump_to_stage(&task_repo, task.id, release, 700).is_err());
 
-    // Complete the current stage and mark a later stage Done in one action.
-    let task = make_task("Skip to done")?;
-    let design = find_stage(&task, StageKey::Design).ok_or("design stage")?;
-    let test = find_stage(&task, StageKey::Test).ok_or("test stage")?;
-    let task =
-        task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 10)?;
-    let task = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::SetStageState {
-            stage_id: test,
-            state: StageState::Done,
-        },
-        20,
-    )?;
+    // CompleteAndStart hands off immediately with an anchored zero-day wait.
+    let task = make_task("Flow")?;
+    let design = find_stage(&task, StageKey::Design)?;
+    let dev = find_stage(&task, StageKey::Dev)?;
+    start_stage(&task_repo, task.id, design, 10)?;
+    let task = complete_and_start_stage(&task_repo, task.id, design, dev, 20)?;
     let design_stage = task
         .stages
         .iter()
@@ -1393,40 +1475,51 @@ fn set_stage_state_transitions_any_current_or_future_stage()
         .ok_or("design stage")?;
     assert_eq!(design_stage.state(), StageState::Done);
     assert_eq!(design_stage.completed_at, Some(20));
-    for key in [StageKey::Dev, StageKey::Integration] {
-        let stage = task
-            .stages
-            .iter()
-            .find(|stage| stage.stage_key == key)
-            .ok_or("stage")?;
-        assert_eq!(stage.state(), StageState::Skipped);
-    }
-    let test_stage = task
+    let dev_stage = task
         .stages
         .iter()
-        .find(|stage| stage.stage_key == StageKey::Test)
-        .ok_or("test stage")?;
-    assert_eq!(test_stage.state(), StageState::Done);
-    assert_eq!(test_stage.completed_at, Some(20));
+        .find(|stage| stage.stage_key == StageKey::Dev)
+        .ok_or("dev stage")?;
+    assert_eq!(dev_stage.state(), StageState::InProgress);
+    assert_eq!(dev_stage.started_at, Some(20));
+    assert_eq!(dev_stage.ready_at, Some(20));
+
+    // Completing with a reason stores it on the next unstarted unskipped stage.
+    let task = complete_stage_with_reason(&task_repo, task.id, dev, "等待联调资源", 30)?;
+    let integration_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Integration)
+        .ok_or("integration stage")?;
+    assert_eq!(integration_stage.state(), StageState::Waiting);
+    assert_eq!(integration_stage.ready_at, Some(30));
     assert_eq!(
-        task.milestone(MilestoneKey::UatDelivery)
+        integration_stage.wait_reason.as_deref(),
+        Some("等待联调资源")
+    );
+    assert_eq!(
+        task.milestone(MilestoneKey::TestSubmit)
             .and_then(|milestone| milestone.actual_at),
-        Some(20)
+        Some(30)
     );
-    assert_eq!(
-        task.current_stage().map(|stage| stage.stage_key),
-        Some(StageKey::Uat)
-    );
+
+    // CompleteAndStart rejects a non-adjacent target stage.
+    let task = make_task("Adjacent")?;
+    let design = find_stage(&task, StageKey::Design)?;
+    let test = find_stage(&task, StageKey::Test)?;
+    start_stage(&task_repo, task.id, design, 10)?;
+    let invalid = complete_and_start_stage(&task_repo, task.id, design, test, 20);
+    assert!(invalid.is_err());
     Ok(())
 }
 
 #[test]
-fn set_stage_state_supports_all_current_stage_states() -> Result<(), Box<dyn std::error::Error>> {
+fn reset_stage_returns_to_waiting_or_not_started() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open_in_memory()?;
     let project_repo = ProjectRepository::new(db.clone());
-    let task_repo = TaskRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
     let project = project_repo.create(&NewProject {
-        name: "States".into(),
+        name: "Reset".into(),
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
@@ -1435,7 +1528,7 @@ fn set_stage_state_supports_all_current_stage_states() -> Result<(), Box<dyn std
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
-        title: "States".into(),
+        title: "Reset".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
         remarks: Vec::new(),
@@ -1444,95 +1537,30 @@ fn set_stage_state_supports_all_current_stage_states() -> Result<(), Box<dyn std
         end_date: day(5),
         status: TaskStatus::Pending,
     })?;
-    let design = task
-        .stages
-        .iter()
-        .find(|stage| stage.stage_key == StageKey::Design)
-        .map(|stage| stage.id)
-        .ok_or("design stage")?;
-    let dev = task
-        .stages
-        .iter()
-        .find(|stage| stage.stage_key == StageKey::Dev)
-        .map(|stage| stage.id)
-        .ok_or("dev stage")?;
-    let set_state = |state: StageState, now: i64| {
-        task_repo.apply_stage_action(
-            task.id,
-            &StageAction::SetStageState {
-                stage_id: design,
-                state,
-            },
-            now,
-        )
+    let design = task.stages[0].id;
+    let dev = task.stages[1].id;
+    let reset = |stage_id: StageId, now: i64| {
+        task_repo.apply_stage_action(task.id, &StageAction::ResetStage { stage_id }, now)
     };
 
-    let task = set_state(StageState::Waiting, 10)?;
-    let design_stage = task
-        .stages
-        .iter()
-        .find(|stage| stage.id == design)
-        .ok_or("design stage")?;
-    assert_eq!(design_stage.state(), StageState::Waiting);
-    assert_eq!(design_stage.ready_at, Some(10));
-    assert_eq!(design_stage.started_at, None);
-
-    let task = set_state(StageState::InProgress, 20)?;
-    let design_stage = task
-        .stages
-        .iter()
-        .find(|stage| stage.id == design)
-        .ok_or("design stage")?;
-    assert_eq!(design_stage.state(), StageState::InProgress);
-    assert_eq!(design_stage.started_at, Some(20));
-    assert_eq!(design_stage.ready_at, Some(10));
-
-    let task = set_state(StageState::Done, 30)?;
-    let design_stage = task
-        .stages
-        .iter()
-        .find(|stage| stage.id == design)
-        .ok_or("design stage")?;
-    assert_eq!(design_stage.state(), StageState::Done);
-    assert_eq!(design_stage.completed_at, Some(30));
-    assert_eq!(task.current_stage().map(|stage| stage.id), Some(dev));
-
-    let task = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::SetStageState {
-            stage_id: dev,
-            state: StageState::Waiting,
-        },
-        40,
-    )?;
-    let dev_stage = task
+    start_stage(&task_repo, task.id, design, 10)?;
+    complete_stage(&task_repo, task.id, design, 20)?;
+    start_stage(&task_repo, task.id, dev, 30)?;
+    let reset_task = reset(dev, 40)?;
+    let dev_stage = reset_task
         .stages
         .iter()
         .find(|stage| stage.id == dev)
         .ok_or("dev stage")?;
     assert_eq!(dev_stage.state(), StageState::Waiting);
-    assert_eq!(dev_stage.ready_at, Some(40));
+    assert_eq!(dev_stage.ready_at, Some(20));
     assert_eq!(dev_stage.started_at, None);
-    Ok(())
-}
+    assert_eq!(reset_task.stage_display_label(), "等待开发");
+    assert!(reset(dev, 50).is_err());
 
-#[test]
-fn set_stage_state_not_started_after_completion_enters_waiting()
--> Result<(), Box<dyn std::error::Error>> {
-    let db = Database::open_in_memory()?;
-    let project_repo = ProjectRepository::new(db.clone());
-    let task_repo = TaskRepository::new(db.clone());
-    let project = project_repo.create(&NewProject {
-        name: "Merged pre-start".into(),
-        description: String::new(),
-        color_hex: PROJECT_COLORS[0],
-        current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
-    })?;
-    let task = task_repo.create(&NewTask {
+    let first_stage_task = task_repo.create(&NewTask {
         project_id: project.id,
-        title: "Merged pre-start".into(),
+        title: "First".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
         remarks: Vec::new(),
@@ -1541,45 +1569,430 @@ fn set_stage_state_not_started_after_completion_enters_waiting()
         end_date: day(5),
         status: TaskStatus::Pending,
     })?;
-    let find_stage = |task: &flux_core::Task, key: StageKey| -> Option<StageId> {
-        task.stages
-            .iter()
-            .find(|stage| stage.stage_key == key)
-            .map(|stage| stage.id)
-    };
-    let design = find_stage(&task, StageKey::Design).ok_or("design stage")?;
-    let test = find_stage(&task, StageKey::Test).ok_or("test stage")?;
-    let task =
-        task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 10)?;
-    let task = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::SetStageState {
-            stage_id: test,
-            state: StageState::NotStarted,
+    let first_design = first_stage_task.stages[0].id;
+    start_stage(&task_repo, first_stage_task.id, first_design, 10)?;
+    let reset_first = task_repo.apply_stage_action(
+        first_stage_task.id,
+        &StageAction::ResetStage {
+            stage_id: first_design,
         },
         20,
     )?;
-    let design_stage = task
+    let first_design_stage = reset_first
         .stages
         .iter()
-        .find(|stage| stage.stage_key == StageKey::Design)
+        .find(|stage| stage.id == first_design)
         .ok_or("design stage")?;
-    assert_eq!(design_stage.state(), StageState::Done);
-    for key in [StageKey::Dev, StageKey::Integration] {
-        let stage = task
-            .stages
+    assert_eq!(first_design_stage.state(), StageState::NotStarted);
+    assert_eq!(first_design_stage.ready_at, None);
+    assert_eq!(first_design_stage.wait_reason, None);
+    Ok(())
+}
+
+#[test]
+fn update_stage_reconciles_anchor_and_rejects_out_of_order_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "Order".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let make_task = |title: &str| {
+        task_repo.create(&NewTask {
+            project_id: project.id,
+            title: title.into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            remarks: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            end_date: day(5),
+            status: TaskStatus::Pending,
+        })
+    };
+    let task = make_task("Editor anchor")?;
+    let design = task.stages[0].id;
+    let dev = task.stages[1].id;
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    let noon = |n: i64| unix_day_start(day(n)).saturating_add(43_200);
+    let edited = task_repo.update_stage(
+        task.id,
+        design,
+        &UpdateStage {
+            started_at: Some(noon(1)),
+            completed_at: Some(noon(3)),
+            note: None,
+            assignees: Vec::new(),
+        },
+        day_ts(4),
+    )?;
+    let dev_stage = edited
+        .stages
+        .iter()
+        .find(|stage| stage.id == dev)
+        .ok_or("dev stage")?;
+    assert_eq!(dev_stage.state(), StageState::Waiting);
+    assert_eq!(dev_stage.ready_date(), Some(day(3)));
+
+    start_stage(&task_repo, task.id, dev, day_ts(4))?;
+    let reopen = task_repo.update_stage(
+        task.id,
+        design,
+        &UpdateStage {
+            started_at: Some(noon(1)),
+            completed_at: None,
+            note: None,
+            assignees: Vec::new(),
+        },
+        day_ts(5),
+    );
+    assert!(reopen.is_err());
+
+    let out_of_order = make_task("Out of order")?;
+    let second_design = out_of_order.stages[0].id;
+    let second_dev = out_of_order.stages[1].id;
+    let forward = task_repo.update_stage(
+        out_of_order.id,
+        second_dev,
+        &UpdateStage {
+            started_at: Some(noon(2)),
+            completed_at: None,
+            note: None,
+            assignees: Vec::new(),
+        },
+        day_ts(4),
+    );
+    assert!(forward.is_err());
+    let _ = second_design;
+    Ok(())
+}
+
+#[test]
+fn rollback_revives_skipped_anchor_and_delete_recomputes_neighbors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "Anchors".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let make_task = |title: &str| {
+        task_repo.create(&NewTask {
+            project_id: project.id,
+            title: title.into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            remarks: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            end_date: day(5),
+            status: TaskStatus::Pending,
+        })
+    };
+    let by_key = |task: &flux_core::Task, key: StageKey| {
+        task.stages
             .iter()
             .find(|stage| stage.stage_key == key)
-            .ok_or("stage")?;
-        assert_eq!(stage.state(), StageState::Skipped);
-    }
-    let test_stage = task
+            .cloned()
+    };
+    let task = make_task("Revive")?;
+    let design = task.stages[0].id;
+    let dev = task.stages[1].id;
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    complete_stage(&task_repo, task.id, design, day_ts(2))?;
+    let deleted = delete_stage_action(&task_repo, task.id, dev, day_ts(3))?;
+    let integration = by_key(&deleted, StageKey::Integration).ok_or("integration stage")?;
+    assert_eq!(integration.state(), StageState::Waiting);
+    assert_eq!(integration.ready_date(), Some(day(2)));
+
+    let revived = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::RollbackTo {
+            target_stage_id: dev,
+        },
+        day_ts(4),
+    )?;
+    let dev_stage = by_key(&revived, StageKey::Dev).ok_or("dev stage")?;
+    assert_eq!(dev_stage.state(), StageState::Waiting);
+    assert_eq!(dev_stage.ready_date(), Some(day(2)));
+    let integration = by_key(&revived, StageKey::Integration).ok_or("integration stage")?;
+    assert_eq!(integration.state(), StageState::NotStarted);
+    assert_eq!(integration.ready_date(), None);
+
+    // Deleting the completed predecessor clears its successor's orphaned anchor.
+    let orphan = delete_stage_action(&task_repo, task.id, design, day_ts(5))?;
+    let dev_stage = by_key(&orphan, StageKey::Dev).ok_or("dev stage")?;
+    assert_eq!(dev_stage.state(), StageState::NotStarted);
+    assert_eq!(dev_stage.ready_date(), None);
+    assert_eq!(dev_stage.wait_reason, None);
+
+    // Deleting an in-progress current stage with no previous Done leaves the next NotStarted.
+    let task = make_task("Delete current")?;
+    let design = task.stages[0].id;
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    let deleted = delete_stage_action(&task_repo, task.id, design, day_ts(2))?;
+    let dev_stage = by_key(&deleted, StageKey::Dev).ok_or("dev stage")?;
+    assert_eq!(dev_stage.state(), StageState::NotStarted);
+    assert_eq!(dev_stage.ready_date(), None);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn backfill_repairs_dirty_wait_anchors_and_preserves_updated_at()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flux.db");
+    let (project_id, task_id) = {
+        let db = Database::open(&path)?;
+        let project_repo = ProjectRepository::new(db.clone());
+        let task_repo = TaskRepository::new(db.clone());
+        let project = project_repo.create(&NewProject {
+            name: "Backfill".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[0],
+            current_version: String::new(),
+            next_version: String::new(),
+            next_release_date: None,
+        })?;
+        let task = task_repo.create(&NewTask {
+            project_id: project.id,
+            title: "Dirty".into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            remarks: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            end_date: day(5),
+            status: TaskStatus::Pending,
+        })?;
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE task_stages
+                 SET completed_at = ?1, ready_at = ?2, wait_reason = 'stale'
+                 WHERE task_id = ?3 AND sort_order = 0",
+                params![day_ts(2), day_ts(1), task.id.as_i64()],
+            )?;
+            conn.execute(
+                "UPDATE task_stages
+                 SET ready_at = ?1, wait_reason = 'orphan'
+                 WHERE task_id = ?2 AND sort_order = 2",
+                params![day_ts(9), task.id.as_i64()],
+            )?;
+            conn.execute(
+                "UPDATE task_milestones SET actual_at = 777
+                 WHERE task_id = ?1 AND key = 'test_submit'",
+                params![task.id.as_i64()],
+            )?;
+            conn.execute(
+                "UPDATE gantt_tasks SET status = 'done', updated_at = 12345
+                 WHERE id = ?1",
+                params![task.id.as_i64()],
+            )?;
+            // Simulate reopening a database created before the one-time marker existed.
+            conn.execute(
+                "DELETE FROM app_meta WHERE key = 'stage_invariants_backfill_v1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        (project.id, task.id)
+    };
+
+    let db = Database::open(&path)?;
+    let task_repo = TaskRepository::new(db.clone());
+    let task = task_repo.list_by_project(project_id)?.remove(0);
+    let by_key = |key: StageKey| {
+        task.stages
+            .iter()
+            .find(|stage| stage.stage_key == key)
+            .cloned()
+    };
+    let design = by_key(StageKey::Design).ok_or("design stage")?;
+    assert_eq!(design.ready_at, None);
+    assert_eq!(design.wait_reason, None);
+    let dev = by_key(StageKey::Dev).ok_or("dev stage")?;
+    assert_eq!(dev.state(), StageState::Waiting);
+    assert_eq!(dev.ready_date(), Some(day(2)));
+    let integration = by_key(StageKey::Integration).ok_or("integration stage")?;
+    assert_eq!(integration.state(), StageState::NotStarted);
+    assert_eq!(integration.ready_at, None);
+    assert_eq!(integration.wait_reason, None);
+    assert_eq!(
+        task.milestone(MilestoneKey::TestSubmit)
+            .and_then(|milestone| milestone.actual_at),
+        None
+    );
+    assert_eq!(task.status, TaskStatus::InProgress);
+    let updated_at: i64 = db.with_connection(|conn| {
+        let value = conn.query_row(
+            "SELECT updated_at FROM gantt_tasks WHERE id = ?1",
+            params![task_id.as_i64()],
+            |row| row.get(0),
+        )?;
+        Ok(value)
+    })?;
+    assert_eq!(updated_at, 12345);
+
+    let changes_before: i64 = db.with_connection(|conn| {
+        let value = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        Ok(value)
+    })?;
+    db.with_transaction(|tx| crate::task_repo::backfill_stage_invariants(tx))?;
+    let changes_after: i64 = db.with_connection(|conn| {
+        let value = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        Ok(value)
+    })?;
+    assert_eq!(changes_before, changes_after);
+    Ok(())
+}
+
+#[test]
+fn delete_many_removes_tasks_and_prunes_undersized_groups() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+    let project = project_repo.create(&NewProject {
+        name: "Batch delete".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let make_task = |title: &str| {
+        task_repo.create(&NewTask {
+            project_id: project.id,
+            title: title.into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            remarks: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            end_date: day(3),
+            status: TaskStatus::Pending,
+        })
+    };
+    let first = make_task("First")?;
+    let second = make_task("Second")?;
+    let third = make_task("Third")?;
+    task_repo.create_group(
+        project.id,
+        "Group",
+        flux_core::GROUP_COLORS[0],
+        &[first.id, second.id],
+        &[first.id, second.id, third.id],
+    )?;
+    task_repo.delete_many(&[first.id, second.id])?;
+    let remaining = task_repo.list_by_project(project.id)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, third.id);
+    assert_eq!(task_repo.list_groups_by_project(project.id)?.len(), 0);
+    let orphan_stages: i64 = db.with_connection(|conn| {
+        let count = conn.query_row(
+            "SELECT COUNT(*) FROM task_stages WHERE task_id IN (?1, ?2)",
+            params![first.id.as_i64(), second.id.as_i64()],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    })?;
+    assert_eq!(orphan_stages, 0);
+    task_repo.delete_many(&[third.id])?;
+    assert_eq!(task_repo.list_by_project(project.id)?.len(), 0);
+    assert!(task_repo.delete_many(&[flux_core::TaskId(9999)]).is_err());
+    Ok(())
+}
+
+#[test]
+fn update_stage_with_wait_is_atomic_and_applies_both_fields()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "Atomic stage".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "Atomic".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        remarks: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(0),
+        end_date: day(5),
+        status: TaskStatus::Pending,
+    })?;
+    let design = task.stages[0].id;
+    let dev = task.stages[1].id;
+    let noon = |n: i64| unix_day_start(day(n)).saturating_add(43_200);
+
+    // A stage without a wait record rejects the wait update; the stage edit rolls back too.
+    let rejected = task_repo.update_stage_with_wait(
+        task.id,
+        design,
+        &UpdateStage {
+            started_at: Some(noon(1)),
+            completed_at: None,
+            note: Some("should roll back".into()),
+            assignees: Vec::new(),
+        },
+        Some(&UpdateStageWait {
+            reason: Some("no wait record".into()),
+        }),
+        day_ts(2),
+    );
+    assert!(rejected.is_err());
+    let unchanged = task_repo.list_by_project(project.id)?.remove(0);
+    let design_stage = unchanged
         .stages
         .iter()
-        .find(|stage| stage.stage_key == StageKey::Test)
-        .ok_or("test stage")?;
-    assert_eq!(test_stage.state(), StageState::Waiting);
-    assert_eq!(test_stage.ready_at, Some(20));
-    assert_eq!(test_stage.started_at, None);
+        .find(|stage| stage.id == design)
+        .ok_or("design stage")?;
+    assert_eq!(design_stage.started_at, None);
+    assert_eq!(design_stage.note, None);
+
+    // A valid merged update applies both the stage fields and the wait reason together.
+    start_stage(&task_repo, task.id, design, day_ts(1))?;
+    complete_stage_with_reason(&task_repo, task.id, design, "old reason", day_ts(2))?;
+    let updated = task_repo.update_stage_with_wait(
+        task.id,
+        dev,
+        &UpdateStage {
+            started_at: Some(noon(4)),
+            completed_at: None,
+            note: Some("合并更新".into()),
+            assignees: Vec::new(),
+        },
+        Some(&UpdateStageWait {
+            reason: Some("  等待联调  ".into()),
+        }),
+        day_ts(5),
+    )?;
+    let dev_stage = updated
+        .stages
+        .iter()
+        .find(|stage| stage.id == dev)
+        .ok_or("dev stage")?;
+    assert_eq!(dev_stage.started_at, Some(noon(4)));
+    assert_eq!(dev_stage.note.as_deref(), Some("合并更新"));
+    assert_eq!(dev_stage.wait_reason.as_deref(), Some("等待联调"));
     Ok(())
 }

@@ -14,12 +14,50 @@ pub(crate) use ics::parse_ics;
 /// Errors raised while fetching or parsing calendar subscriptions.
 #[derive(Debug, Error)]
 pub enum CalendarError {
-    /// Failed to read the calendar source.
+    /// Network/domain/connection failure while fetching the calendar source.
     #[error("failed to fetch calendar source: {0}")]
-    Fetch(String),
+    Network(String),
+    /// The remote calendar source timed out.
+    #[error("calendar source timed out: {0}")]
+    Timeout(String),
+    /// The server rejected the request with an HTTP error status.
+    #[error("calendar source returned HTTP {status}")]
+    HttpStatus { status: u16 },
+    /// The configured local calendar file does not exist.
+    #[error("calendar file not found: {0}")]
+    NotFound(String),
+    /// The calendar payload exceeds the supported size limit.
+    #[error("calendar source exceeds 4 MiB limit")]
+    TooLarge,
+    /// The calendar content is not valid UTF-8 or cannot be interpreted.
+    #[error("invalid calendar format: {0}")]
+    InvalidFormat(String),
     /// Failed to parse the iCalendar payload.
     #[error("failed to parse ics: {0}")]
     Parse(String),
+    /// Local filesystem error while reading the calendar file.
+    #[error("calendar source I/O error: {0}")]
+    Io(String),
+}
+
+impl CalendarError {
+    /// User-facing Chinese hint for this error, safe to display directly in the UI.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Network(_) => "无法连接该日历地址，请检查网络或链接是否正确".into(),
+            Self::Timeout(_) => "获取日历超时，请稍后重试".into(),
+            Self::HttpStatus {
+                status: 401 | 403 | 404,
+            } => "日历地址不可访问，请检查订阅链接或权限".into(),
+            Self::HttpStatus { .. } => "获取日历失败，请稍后重试".into(),
+            Self::NotFound(_) => "找不到该本地日历文件，请检查路径".into(),
+            Self::InvalidFormat(_) | Self::Parse(_) => {
+                "日历文件格式无法识别，请确认是有效的 .ics 文件".into()
+            }
+            Self::TooLarge => "日历文件过大，无法导入".into(),
+            Self::Io(_) => "无法读取该本地日历文件，请检查路径".into(),
+        }
+    }
 }
 
 const MAX_ICS_BYTES: usize = 4 * 1024 * 1024;
@@ -39,9 +77,9 @@ fn read_limited(reader: impl Read) -> Result<Vec<u8>, CalendarError> {
     reader
         .take(u64::try_from(MAX_ICS_BYTES + 1).unwrap_or(u64::MAX))
         .read_to_end(&mut bytes)
-        .map_err(|err| CalendarError::Fetch(err.to_string()))?;
+        .map_err(|err| CalendarError::Network(err.to_string()))?;
     if bytes.len() > MAX_ICS_BYTES {
-        return Err(CalendarError::Fetch("日历内容超过 4 MiB 上限".to_string()));
+        return Err(CalendarError::TooLarge);
     }
     Ok(bytes)
 }
@@ -67,7 +105,7 @@ fn percent_decode(input: &str) -> Result<String, CalendarError> {
         }
     }
     String::from_utf8(out)
-        .map_err(|err| CalendarError::Fetch(format!("invalid file URI encoding: {err}")))
+        .map_err(|err| CalendarError::InvalidFormat(format!("invalid file URI encoding: {err}")))
 }
 
 fn decode_file_uri(rest: &str) -> Result<String, CalendarError> {
@@ -84,7 +122,7 @@ fn decode_file_uri(rest: &str) -> Result<String, CalendarError> {
 pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
-        return Err(CalendarError::Fetch("日历地址为空".into()));
+        return Err(CalendarError::Network("日历地址为空".into()));
     }
     let lowered = trimmed.to_ascii_lowercase();
     let normalized = if lowered.starts_with("webcal://") {
@@ -97,10 +135,11 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
         let response = http_agent()
             .get(&normalized)
             .call()
-            .map_err(|err| CalendarError::Fetch(err.to_string()))?;
+            .map_err(|err| classify_ureq_error(&err))?;
         let bytes = read_limited(response.into_reader())?;
-        return String::from_utf8(bytes)
-            .map_err(|err| CalendarError::Fetch(format!("invalid UTF-8 calendar body: {err}")));
+        return String::from_utf8(bytes).map_err(|err| {
+            CalendarError::InvalidFormat(format!("invalid UTF-8 calendar body: {err}"))
+        });
     }
     let path = if lowered.starts_with("file://") {
         decode_file_uri(trimmed.get(7..).unwrap_or(""))?
@@ -112,11 +151,40 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     } else {
         trimmed.to_string()
     };
-    let file =
-        std::fs::File::open(&path).map_err(|err| CalendarError::Fetch(format!("{path}: {err}")))?;
+    let file = std::fs::File::open(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CalendarError::NotFound(path.clone())
+        } else {
+            CalendarError::Io(format!("{path}: {err}"))
+        }
+    })?;
     let bytes = read_limited(file)?;
     String::from_utf8(bytes)
-        .map_err(|err| CalendarError::Fetch(format!("{path}: invalid UTF-8: {err}")))
+        .map_err(|err| CalendarError::InvalidFormat(format!("{path}: invalid UTF-8: {err}")))
+}
+
+fn classify_ureq_error(err: &ureq::Error) -> CalendarError {
+    match err {
+        ureq::Error::Status(status, _) => CalendarError::HttpStatus { status: *status },
+        ureq::Error::Transport(transport) => {
+            let detail = transport.to_string();
+            let kind = transport.kind();
+            if kind == ureq::ErrorKind::Io {
+                if let Some(io_err) = std::error::Error::source(transport)
+                    .and_then(|source| source.downcast_ref::<std::io::Error>())
+                    && io_err.kind() == std::io::ErrorKind::TimedOut
+                {
+                    return CalendarError::Timeout(detail);
+                }
+                if detail.to_ascii_lowercase().contains("timed out")
+                    || detail.to_ascii_lowercase().contains("timeout")
+                {
+                    return CalendarError::Timeout(detail);
+                }
+            }
+            CalendarError::Network(detail)
+        }
+    }
 }
 
 /// Parses a subscription's `.ics` content, expands recurrences inside the

@@ -269,6 +269,7 @@ impl WorkspaceView {
             original_calendar_days,
             current_start: original_start,
             current_end: original_end,
+            last_delta_days: 0,
         }));
         cx.notify();
     }
@@ -349,6 +350,10 @@ impl WorkspaceView {
         if let Some(mut drag) = self.bar_drag() {
             let day_width = self.day_width();
             let delta_days = ((current_x - drag.start_x) / day_width).round() as i64;
+            if delta_days == drag.last_delta_days {
+                return;
+            }
+            drag.last_delta_days = delta_days;
             let calendar = Arc::clone(&self.calendar);
             let scope = self.scope_for_task_id(drag.task_id);
             let (start, end) = match drag.mode {
@@ -407,9 +412,9 @@ impl WorkspaceView {
             if start != drag.current_start || end != drag.current_end {
                 drag.current_start = start;
                 drag.current_end = end;
-                self.set_bar_drag(Some(drag));
                 cx.notify();
             }
+            self.set_bar_drag(Some(drag));
             return;
         }
         if let Some(mut drag) = self.expected_marker_drag() {
@@ -461,11 +466,8 @@ impl WorkspaceView {
             };
             let available_max = (viewport_width - sidebar_reserved - 240.0)
                 .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
-            let max_w = self
-                .total_table_columns_width()
-                .clamp(MIN_TABLE_PANE_WIDTH, available_max);
             self.table_pane_width =
-                (start_width + (current_x - start_x)).clamp(MIN_TABLE_PANE_WIDTH, max_w);
+                (start_width + (current_x - start_x)).clamp(MIN_TABLE_PANE_WIDTH, available_max);
             let max_scroll = (self.total_table_columns_width() - self.table_pane_width).max(0.0);
             let cur_scroll = (-f32::from(self.table_h_scroll.offset().x)).clamp(0.0, max_scroll);
             self.table_h_scroll
@@ -516,8 +518,30 @@ impl WorkspaceView {
         if let Some(resize) = self.resizing_col() {
             let delta = current_x - resize.start_x;
             let min_w = MIN_COL_WIDTHS[resize.col_index];
-            self.col_widths[resize.col_index] =
-                (resize.start_width + delta).clamp(min_w, MAX_COL_WIDTH);
+            let old_total = self.total_table_columns_width();
+            let prev_width = self.col_widths[resize.col_index];
+            let new_width = (resize.start_width + delta).clamp(min_w, MAX_COL_WIDTH);
+            let frame_delta = new_width - prev_width;
+            self.col_widths[resize.col_index] = new_width;
+            let last_visible_col = self
+                .col_order
+                .iter()
+                .rev()
+                .copied()
+                .find(|&idx| self.col_visible[idx]);
+            if last_visible_col == Some(resize.col_index)
+                && self.table_pane_width >= old_total - 0.5
+            {
+                let sidebar_reserved = if self.sidebar_visible {
+                    self.sidebar_width
+                } else {
+                    0.0
+                };
+                let available_max = (viewport_width - sidebar_reserved - 240.0)
+                    .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+                self.table_pane_width = (self.table_pane_width + frame_delta)
+                    .clamp(MIN_TABLE_PANE_WIDTH, available_max);
+            }
             cx.notify();
         }
     }

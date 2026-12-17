@@ -10,7 +10,8 @@ use gpui::{
 
 use crate::Theme;
 use crate::workspace::{
-    DraggedProject, ProjectFormMode, SIDEBAR_RESIZABLE, ViewActions, WorkspaceView,
+    CalendarIdentity, DraggedProject, ProjectFormMode, SIDEBAR_RESIZABLE, ViewActions,
+    WorkspaceView,
 };
 
 const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
@@ -27,10 +28,9 @@ struct SidebarKey {
     visible: bool,
     width_bits: u32,
     selected_project_id: Option<ProjectId>,
-    projects: Vec<Project>,
-    summaries: std::collections::HashMap<ProjectId, ProjectTaskSummary>,
+    sidebar_version: u64,
     project_form: Option<SidebarFormKey>,
-    calendar: *const WorkCalendar,
+    calendar: CalendarIdentity,
     is_dark: bool,
     theme_mode: ThemeMode,
     font_size: FontSizePreset,
@@ -52,8 +52,7 @@ impl SidebarKey {
             visible,
             width_bits: view.sidebar_width.to_bits(),
             selected_project_id: view.selected_project_id,
-            projects: view.projects.clone(),
-            summaries: view.project_summaries.clone(),
+            sidebar_version: view.sidebar_version,
             project_form: view.project_form().map(|form| SidebarFormKey {
                 mode: form.mode,
                 next_release_date: form.next_release_date,
@@ -61,7 +60,7 @@ impl SidebarKey {
                 color_hex: form.color_hex,
                 error: form.error.clone(),
             }),
-            calendar: std::sync::Arc::as_ptr(&view.calendar),
+            calendar: CalendarIdentity::new(&view.calendar),
             is_dark: theme.is_dark,
             theme_mode: view.config.theme,
             font_size: view.config.font_size,
@@ -120,6 +119,7 @@ pub(crate) fn render_sidebar(
         view.project_form().map(|f| &f.mode),
         Some(ProjectFormMode::Create)
     );
+    let today = CivilDate::today();
 
     div()
         .relative()
@@ -147,7 +147,7 @@ pub(crate) fn render_sidebar(
                 .flex_col()
                 .gap_1p5()
                 .when(is_creating, |el| {
-                    el.child(render_expanded_project_card(view, theme, cx))
+                    el.child(render_expanded_project_card(view, theme, today, cx))
                 })
                 .when(view.projects.is_empty() && !is_creating, |el| {
                     el.child(
@@ -162,7 +162,7 @@ pub(crate) fn render_sidebar(
                 .children(
                     view.projects
                         .iter()
-                        .map(|project| render_project_row(view, project, theme, cx)),
+                        .map(|project| render_project_row(view, project, theme, today, cx)),
                 ),
         )
         .when(SIDEBAR_RESIZABLE, |el| {
@@ -320,6 +320,7 @@ fn render_project_row(
     view: &WorkspaceView,
     project: &Project,
     theme: Theme,
+    today: CivilDate,
     cx: &ViewActions,
 ) -> Stateful<Div> {
     let project_id = project.id;
@@ -328,7 +329,7 @@ fn render_project_row(
         Some(ProjectFormMode::Edit(id)) if *id == project_id
     );
     if is_editing {
-        return render_expanded_project_card(view, theme, cx);
+        return render_expanded_project_card(view, theme, today, cx);
     }
 
     let is_selected = view.selected_project_id == Some(project_id);
@@ -350,7 +351,7 @@ fn render_project_row(
     let version_badge = format_version_badge(&project.current_version, &project.next_version);
     let release_badge = project
         .next_release_date
-        .map(|date| format_release_countdown(date, &view.calendar, project.id));
+        .map(|date| format_release_countdown(date, &view.calendar, project.id, today));
 
     div()
         .id(("project-row", raw_id))
@@ -549,8 +550,8 @@ fn format_release_countdown(
     release_date: CivilDate,
     calendar: &WorkCalendar,
     project_id: ProjectId,
+    today: CivilDate,
 ) -> (String, ReleaseTone) {
-    let today = CivilDate::today();
     let scope = WorkScope::project(project_id);
     let date_str = if release_date.year() == today.year() {
         format!("{:02}-{:02}", release_date.month(), release_date.day())
@@ -620,6 +621,7 @@ fn render_project_row_actions(
 fn render_expanded_project_card(
     view: &WorkspaceView,
     theme: Theme,
+    today: CivilDate,
     cx: &ViewActions,
 ) -> Stateful<Div> {
     let Some(form) = view.project_form() else {
@@ -788,6 +790,7 @@ fn render_expanded_project_card(
                     el.child(render_inline_release_calendar(
                         view_month,
                         release_date,
+                        today,
                         theme,
                         cx,
                     ))
@@ -928,13 +931,13 @@ fn render_form_field(
 fn render_inline_release_calendar(
     view_month: CivilDate,
     selected: Option<CivilDate>,
+    today: CivilDate,
     theme: Theme,
     cx: &ViewActions,
 ) -> Div {
     let first = view_month.first_of_month();
     let offset = i64::from(first.weekday_monday_zero());
     let grid_start = first.add_days(-offset);
-    let today = CivilDate::today();
 
     div()
         .w_full()

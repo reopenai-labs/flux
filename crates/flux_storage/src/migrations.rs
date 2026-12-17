@@ -23,6 +23,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "migrations/014_drop_unused_calendar_index.sql"
         )),
+        M::up(include_str!("migrations/015_app_meta.sql")),
     ])
 }
 

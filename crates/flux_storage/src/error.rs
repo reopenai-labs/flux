@@ -15,6 +15,10 @@ pub enum StorageError {
     #[error("database connection lock poisoned")]
     LockPoisoned,
 
+    /// Filesystem error while preparing a database backup.
+    #[error("database backup I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
     /// Requested record was not found.
     #[error("record not found: {0}")]
     NotFound(String),

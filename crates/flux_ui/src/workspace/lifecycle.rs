@@ -24,6 +24,7 @@ use flux_core::Project;
 use flux_core::ProjectId;
 use flux_core::Task;
 use flux_core::TaskGroupId;
+use flux_core::TaskId;
 use flux_core::WorkCalendar;
 use flux_core::format_assignees;
 use flux_storage::CalendarRepository;
@@ -93,6 +94,7 @@ impl WorkspaceView {
             let query = input.read(cx).value().to_string();
             if this.search_query != query {
                 this.search_query = query;
+                this.bump_filter_version();
                 cx.notify();
             }
         }));
@@ -101,6 +103,7 @@ impl WorkspaceView {
                 input.update(cx, |input, cx| input.set_value("", cx));
                 if !this.search_query.is_empty() {
                     this.search_query.clear();
+                    this.bump_filter_version();
                     cx.notify();
                 }
             }
@@ -144,6 +147,7 @@ impl WorkspaceView {
             calendar_only,
             search_input,
             search_query: String::new(),
+            filter_version: 0,
             filter_priority: None,
             filter_stage: None,
             filter_assignee: None,
@@ -154,6 +158,7 @@ impl WorkspaceView {
             calendar_sync_states: HashMap::new(),
             calendar_name_input,
             calendar_url_input,
+            calendar_editing_id: None,
             calendar_form_error: None,
             calendar_syncing: false,
             calendar_resync_pending: false,
@@ -165,7 +170,6 @@ impl WorkspaceView {
             hover_anchor: Point::default(),
             hover_pending_task: None,
             hover_task_timer: None,
-            stage_menu_flyout_timer: None,
             focus_handle: cx.focus_handle(),
             _search_subscriptions: search_subscriptions,
             appearance_subscription: None,
@@ -173,13 +177,21 @@ impl WorkspaceView {
             persist_task: None,
             persist_config_task: None,
             calendar_render_cache: None,
+            derived_gantt_cache: None,
             active_overlay: None,
             active_drag: None,
             confirm_dialog: None,
+            confirm_focus: super::ConfirmButton::Confirm,
             project_form: None,
             active_cell_edit: None,
             group_name_edit: None,
             tasks_epoch: 0,
+            tasks_version: 0,
+            sidebar_version: 0,
+            stage_popover_state: super::StagePopoverState::default(),
+            pending_stage_tasks: std::collections::HashSet::new(),
+            stage_write_queue: std::collections::VecDeque::new(),
+            stage_write_in_flight: false,
             last_synced_dark: None,
             sidebar_view,
             settings_view,
@@ -407,14 +419,15 @@ impl WorkspaceView {
                     )) => {
                         this.projects = projects;
                         this.project_summaries = summaries;
+                        this.bump_sidebar_version();
                         this.selected_project_id = selected_id;
                         this.tasks = tasks;
                         this.task_groups = groups;
+                        this.bump_tasks_version();
                         this.calendar = Arc::new(calendar);
                         this.calendar_overrides = overrides;
                         this.calendar_sync_states = sync_states;
                         this.selected_task_ids.clear();
-                        this.status_message = None;
                         this.scroll_timeline_to_default();
                         this.sync_calendars(false, cx);
                     }
@@ -436,6 +449,7 @@ impl WorkspaceView {
 
     pub(super) fn reset_project_view_state(&mut self) {
         self.tasks.clear();
+        self.bump_tasks_version();
         self.task_groups.clear();
         self.selected_task_id = None;
         self.selected_task_ids.clear();
@@ -447,13 +461,13 @@ impl WorkspaceView {
         self.active_overlay = None;
         self.active_drag = None;
         self.confirm_dialog = None;
+        self.confirm_focus = super::ConfirmButton::Confirm;
         self.project_form = None;
         self.active_cell_edit = None;
         self.group_name_edit = None;
         self.status_message = None;
         self.hover_pending_task = None;
         self.hover_task_timer = None;
-        self.stage_menu_flyout_timer = None;
     }
 
     pub(crate) fn select_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
@@ -475,8 +489,26 @@ impl WorkspaceView {
         self.selected_task_ids.clear();
     }
 
+    pub(super) fn bump_tasks_version(&mut self) {
+        self.tasks_version = self.tasks_version.wrapping_add(1);
+    }
+
+    pub(super) fn bump_sidebar_version(&mut self) {
+        self.sidebar_version = self.sidebar_version.wrapping_add(1);
+    }
+
+    pub(crate) fn bump_filter_version(&mut self) {
+        self.filter_version = self.filter_version.wrapping_add(1);
+    }
+
+    /// Displays a one-off startup notice in the workspace status banner.
+    pub fn set_startup_notice(&mut self, message: String) {
+        self.status_message = Some(message);
+    }
+
     pub(super) fn next_tasks_epoch(&mut self) -> u64 {
         self.tasks_epoch = self.tasks_epoch.wrapping_add(1);
+        self.bump_tasks_version();
         self.tasks_epoch
     }
 
@@ -501,6 +533,7 @@ impl WorkspaceView {
                     Ok((tasks, groups)) => {
                         this.tasks = tasks;
                         this.task_groups = groups;
+                        this.bump_tasks_version();
                         this.selected_task_ids.clear();
                         this.scroll_timeline_to_default();
                     }
@@ -560,13 +593,77 @@ impl WorkspaceView {
             .sum()
     }
 
+    /// Ensures the derived Gantt cache matches the current workspace inputs.
+    pub(crate) fn ensure_gantt_cache(&mut self, today: CivilDate) {
+        let release_date = self
+            .selected_project()
+            .and_then(|project| project.next_release_date);
+        let is_current = self.derived_gantt_cache.as_ref().is_some_and(|cache| {
+            cache.tasks_version == self.tasks_version
+                && cache.filter_version == self.filter_version
+                && cache.timeline_scale == self.timeline_scale
+                && cache.selected_project_id == self.selected_project_id
+                && cache.release_date == release_date
+                && cache.today == today
+                && Arc::ptr_eq(&cache.calendar, &self.calendar)
+        });
+        if is_current {
+            return;
+        }
+        let (timeline_start, total_days) = self.compute_timeline_window_at(today);
+        let visible_task_indices = {
+            let query = self.search_query.trim().to_lowercase();
+            let group_names: Option<HashMap<TaskGroupId, &str>> = if query.is_empty() {
+                None
+            } else {
+                Some(
+                    self.task_groups
+                        .iter()
+                        .map(|group| (group.id, group.name.as_str()))
+                        .collect(),
+                )
+            };
+            self.tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| self.task_matches_filters(task, &query, group_names.as_ref()))
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let mut task_override_indices: HashMap<TaskId, Vec<usize>> = HashMap::new();
+        for (index, item) in self.calendar_overrides.iter().enumerate() {
+            if let Some(task_id) = item.task_id {
+                task_override_indices
+                    .entry(task_id)
+                    .or_default()
+                    .push(index);
+            }
+        }
+        self.derived_gantt_cache = Some(super::DerivedGanttCache {
+            tasks_version: self.tasks_version,
+            filter_version: self.filter_version,
+            timeline_scale: self.timeline_scale,
+            selected_project_id: self.selected_project_id,
+            release_date,
+            today,
+            calendar: Arc::clone(&self.calendar),
+            timeline_start,
+            total_days,
+            visible_task_indices,
+            task_override_indices,
+        });
+    }
+
     /// Computes an adaptive timeline range and default viewport anchor:
     /// - If `earliest > today` (or no tasks): default left edge is `today - 1`.
     /// - If `earliest <= today` and `today - earliest <= 4`: default left edge is `earliest - 1`.
     /// - If `earliest < today` and `today - earliest > 4`: default left edge is `today - 4`
     ///   (while still allowing scrolling left to `earliest - 1`).
     pub(crate) fn compute_timeline_window(&self) -> (CivilDate, usize) {
-        let today = CivilDate::today();
+        self.compute_timeline_window_at(CivilDate::today())
+    }
+
+    pub(crate) fn compute_timeline_window_at(&self, today: CivilDate) -> (CivilDate, usize) {
         let stage_dates = self.tasks.iter().flat_map(|task| {
             task.stages.iter().flat_map(|stage| {
                 [
@@ -642,20 +739,42 @@ impl WorkspaceView {
     /// and adapts the horizontal scroll offset cleanly.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub(super) fn apply_tasks_and_adapt_timeline(&mut self, new_tasks: Vec<Task>) {
+        let viewed_date = self.capture_timeline_anchor();
+        self.tasks = new_tasks;
+        self.finish_tasks_change_and_adapt_timeline(viewed_date);
+    }
+
+    /// Replaces a single task in place, refreshes summaries, and adapts the timeline.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub(super) fn apply_task_update_and_adapt_timeline(&mut self, updated: Task) {
+        let viewed_date = self.capture_timeline_anchor();
+        if let Some(existing) = self.tasks.iter_mut().find(|task| task.id == updated.id) {
+            *existing = updated;
+        } else {
+            self.tasks.push(updated);
+        }
+        self.finish_tasks_change_and_adapt_timeline(viewed_date);
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn capture_timeline_anchor(&self) -> CivilDate {
         let (old_start, _) = self.compute_timeline_window();
         let old_scroll_x = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
         let viewed_days = (old_scroll_x / self.day_width()).round() as i64;
-        let viewed_date = old_start.add_days(viewed_days);
+        old_start.add_days(viewed_days)
+    }
 
-        self.tasks = new_tasks;
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn finish_tasks_change_and_adapt_timeline(&mut self, viewed_date: CivilDate) {
+        self.bump_tasks_version();
         self.hovered_stage = None;
         self.hovered_wait_stage = None;
         self.hovered_expected_stage = None;
         if let Some(project_id) = self.selected_project_id {
             self.project_summaries
                 .insert(project_id, summarize_tasks(&self.tasks));
+            self.bump_sidebar_version();
         }
-
         let (new_start, new_total_days) = self.compute_timeline_window();
         let new_offset_days = new_start.days_between(viewed_date).max(0);
         let new_total_w = (new_total_days as f32) * self.day_width();

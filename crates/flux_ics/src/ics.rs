@@ -81,8 +81,8 @@ pub fn parse_ics(
             occurrences.push(CalendarOccurrence {
                 uid: event.uid.clone(),
                 summary: event.summary.clone(),
-                start,
-                end,
+                start: start.max(window_start),
+                end: end.min(window_end),
                 special_day: event.special_day.clone(),
             });
         }
@@ -94,6 +94,8 @@ pub fn parse_ics(
         if end < window_start || start > window_end {
             continue;
         }
+        let start = start.max(window_start);
+        let end = end.min(window_end);
         let summary = if event.summary.trim().is_empty() {
             master_summaries
                 .get(uid)
@@ -240,7 +242,7 @@ fn parse_property(line: &str) -> Prop {
         if let Some((key, value)) = part.split_once('=') {
             params.insert(
                 key.trim().to_ascii_uppercase(),
-                value.trim().trim_matches('"').to_ascii_uppercase(),
+                value.trim().trim_matches('"').to_string(),
             );
         }
         remaining = next;
@@ -288,7 +290,9 @@ fn parse_event_time(value: &str, params: &HashMap<String, String>) -> Option<Par
     let month: u8 = date_part.get(4..6)?.parse().ok()?;
     let day: u8 = date_part.get(6..8)?.parse().ok()?;
     let date = CivilDate::new(year, month, day)?;
-    let is_date_value = params.get("VALUE").is_some_and(|value| value == "DATE");
+    let is_date_value = params
+        .get("VALUE")
+        .is_some_and(|value| value.eq_ignore_ascii_case("DATE"));
     let Some(time_part) = time_part else {
         return Some(ParsedDateTime {
             date,
@@ -316,7 +320,10 @@ fn parse_event_time(value: &str, params: &HashMap<String, String>) -> Option<Par
         return None;
     }
     let (hour, minute, second) = parse_hms(digits)?;
-    let seconds_of_day = u32::from(hour) * 3_600 + u32::from(minute) * 60 + u32::from(second);
+    // RFC 5545 permits a leap second (`:60`); clamp it so civil-time conversion
+    // stays valid instead of rolling 23:59:60 into an out-of-range hour.
+    let seconds_of_day =
+        u32::from(hour) * 3_600 + u32::from(minute) * 60 + u32::from(second.min(59));
     let (local_date, local_seconds) = if is_utc {
         convert_utc_to_local(date, seconds_of_day)
     } else if let Some(tzid) = params.get("TZID") {
@@ -1027,7 +1034,7 @@ fn nth_weekday_of_year(year: i32, weekday: u8, ordinal: i32) -> Option<CivilDate
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{convert_tz_to_local, parse_hms, parse_ics};
+    use super::{convert_tz_to_local, parse_hms, parse_ics, parse_property};
     use flux_core::CivilDate;
 
     fn day(iso: &str) -> CivilDate {
@@ -1147,6 +1154,16 @@ DTSTART;VALUE=DATE:20260101\nDURATION:+P1W\nEND:VEVENT\nEND:VCALENDAR\n";
     }
 
     #[test]
+    fn clamps_oversized_event_ranges_to_the_sync_window() {
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:long\nSUMMARY:超长\n\
+DTSTART;VALUE=DATE:20000101\nDTEND;VALUE=DATE:21000101\nEND:VEVENT\nEND:VCALENDAR\n";
+        let occurrences = parse_ics(ics, day("2026-01-01"), day("2026-01-10")).expect("parse");
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].start, day("2026-01-01"));
+        assert_eq!(occurrences[0].end, day("2026-01-10"));
+    }
+
+    #[test]
     fn rejects_documents_without_vcalendar_header() {
         let result = parse_ics(
             "<html>not calendar</html>",
@@ -1172,5 +1189,39 @@ DTSTART;VALUE=DATE:20260101\nDURATION:+P1W\nEND:VEVENT\nEND:VCALENDAR\n";
         assert!(parse_hms("246000").is_none());
         assert!(parse_hms("235900").is_some());
         assert!(parse_hms("9999").is_none());
+    }
+
+    #[test]
+    fn preserves_tzid_case_and_handles_leap_second_end_to_end() {
+        let (name, params, _) =
+            parse_property("DTSTART;TZID=America/New_York;VALUE=date-time:20260115T003000");
+        assert_eq!(name, "DTSTART");
+        assert_eq!(
+            params.get("TZID").map(String::as_str),
+            Some("America/New_York")
+        );
+        assert_eq!(params.get("VALUE").map(String::as_str), Some("date-time"));
+
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:mixed\nSUMMARY:Mixed TZ\n\
+DTSTART;TZID=America/New_York:20260115T003000\n\
+DTEND;TZID=America/New_York:20260115T013000\n\
+END:VEVENT\nEND:VCALENDAR\n";
+        let occurrences = parse_ics(ics, day("2026-01-01"), day("2026-02-01")).expect("parse");
+        assert_eq!(occurrences.len(), 1);
+        let expected = convert_tz_to_local(day("2026-01-15"), 30 * 60, "America/New_York").0;
+        assert_eq!(occurrences[0].start, expected);
+
+        let leap = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:leap\nSUMMARY:Leap\n\
+DTSTART;TZID=America/New_York:20260115T235960\n\
+END:VEVENT\nEND:VCALENDAR\n";
+        let occurrences = parse_ics(leap, day("2026-01-01"), day("2026-02-01")).expect("parse");
+        assert_eq!(occurrences.len(), 1);
+        let expected = convert_tz_to_local(
+            day("2026-01-15"),
+            23 * 3_600 + 59 * 60 + 59,
+            "America/New_York",
+        )
+        .0;
+        assert_eq!(occurrences[0].start, expected);
     }
 }

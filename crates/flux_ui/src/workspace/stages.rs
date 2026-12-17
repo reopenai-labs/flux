@@ -1,17 +1,22 @@
 use super::DropdownKind;
-use super::StageAdjustPrompt;
 use super::StageEditState;
 use super::StageEditorDateField;
 use super::StageEditorField;
+use super::StagePopoverAction;
+use super::StageReasonInput;
 use super::StageWaitEditState;
+use super::StageWriteJob;
+use super::StageWriteKind;
 use super::WorkspaceView;
 use super::calendar::noon_timestamp;
 use crate::text_input::TextInput;
 use crate::text_input::TextInputEvent;
 use flux_core::CivilDate;
+use flux_core::ProjectId;
 use flux_core::StageAction;
 use flux_core::StageId;
 use flux_core::StageState;
+use flux_core::Task;
 use flux_core::TaskId;
 use flux_core::UpdateStage;
 use flux_core::UpdateStagePlan;
@@ -25,7 +30,6 @@ use gpui::Pixels;
 use gpui::Point;
 use gpui::Window;
 use gpui::prelude::*;
-use std::time::Duration;
 use tracing::error;
 
 impl WorkspaceView {
@@ -77,35 +81,14 @@ impl WorkspaceView {
             return;
         };
         self.set_active_dropdown(None);
-        let task_repo = self.task_repo.clone();
         self.status_message = None;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.ensure_stages(task_id)?;
-                    task_repo.list_by_project(project_id)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) {
-                    return;
-                }
-                match result {
-                    Ok(tasks) => {
-                        this.apply_tasks_and_adapt_timeline(tasks);
-                        this.status_message = None;
-                    }
-                    Err(err) => {
-                        error!(error = %err, "failed to initialize task stages");
-                        this.status_message = Some("初始化交付阶段失败，请重试".into());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        let job = StageWriteJob {
+            project_id,
+            task_id,
+            kind: StageWriteKind::Initialize,
+            now: now_unix_seconds(),
+        };
+        self.enqueue_stage_write(job, cx);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -401,6 +384,11 @@ impl WorkspaceView {
             self.set_stage_editor_error("结束日期不能早于开始日期".into(), cx);
             return;
         }
+        if let Some(message) = self.stage_editor_order_error(task_id, stage_id, end_date.is_some())
+        {
+            self.set_stage_editor_error(message, cx);
+            return;
+        }
         let payload = UpdateStage {
             started_at: Some(noon_timestamp(start_date)),
             completed_at: end_date.map(noon_timestamp),
@@ -413,6 +401,41 @@ impl WorkspaceView {
         };
         self.set_stage_editor(None);
         self.update_stage_async(task_id, stage_id, payload, wait_update, cx);
+    }
+
+    fn stage_editor_order_error(
+        &self,
+        task_id: TaskId,
+        stage_id: StageId,
+        completed_at_provided: bool,
+    ) -> Option<String> {
+        let task = self.tasks.iter().find(|task| task.id == task_id)?;
+        let stage = task.stages.iter().find(|stage| stage.id == stage_id)?;
+        if stage.skipped {
+            return Some("该阶段已跳过，请先在阶段面板恢复后再编辑".into());
+        }
+        let stage_key = stage.order_key();
+        if let Some(predecessor) = task.stages.iter().find(|candidate| {
+            candidate.order_key() < stage_key
+                && !candidate.skipped
+                && candidate.completed_at.is_none()
+        }) {
+            return Some(format!(
+                "前置阶段「{}」尚未完成，请先完成前置阶段",
+                predecessor.stage_key.label()
+            ));
+        }
+        if stage.completed_at.is_some() && !completed_at_provided {
+            let has_later_progress = task.stages.iter().any(|candidate| {
+                candidate.order_key() > stage_key
+                    && !candidate.skipped
+                    && (candidate.started_at.is_some() || candidate.completed_at.is_some())
+            });
+            if has_later_progress {
+                return Some("后续阶段已开始，请使用阶段面板的「回退」功能重新打开此阶段".into());
+            }
+        }
+        None
     }
 
     pub(crate) fn open_stage_wait_editor(
@@ -527,42 +550,17 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let task_repo = self.task_repo.clone();
-        let now = now_unix_seconds();
-        let epoch = self.next_tasks_epoch();
-        self.status_message = None;
-
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.update_stage(task_id, stage_id, &payload, now)?;
-                    if let Some(wait_update) = &wait_update {
-                        task_repo.update_stage_wait(task_id, stage_id, wait_update, now)?;
-                    }
-                    task_repo.list_by_project(project_id)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                    return;
-                }
-                match result {
-                    Ok(tasks) => {
-                        this.apply_tasks_and_adapt_timeline(tasks);
-                        this.status_message = None;
-                    }
-                    Err(err) => {
-                        error!(error = %err, "failed to update task stage");
-                        this.status_message = Some("更新阶段失败，请重试".into());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        let job = StageWriteJob {
+            project_id,
+            task_id,
+            kind: StageWriteKind::Update {
+                stage_id,
+                payload,
+                wait_update,
+            },
+            now: now_unix_seconds(),
+        };
+        self.enqueue_stage_write(job, cx);
     }
 
     pub(super) fn update_stage_plan_async(
@@ -575,40 +573,16 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let task_repo = self.task_repo.clone();
-        let now = now_unix_seconds();
-        let epoch = self.next_tasks_epoch();
-        let payload = UpdateStagePlan { planned_end };
-        self.status_message = None;
-
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.update_stage_plan(task_id, stage_id, &payload, now)?;
-                    task_repo.list_by_project(project_id)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                    return;
-                }
-                match result {
-                    Ok(tasks) => {
-                        this.apply_tasks_and_adapt_timeline(tasks);
-                        this.status_message = None;
-                    }
-                    Err(err) => {
-                        error!(error = %err, "failed to update stage expected delivery");
-                        this.status_message = Some("更新期望交付失败，请重试".into());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        let job = StageWriteJob {
+            project_id,
+            task_id,
+            kind: StageWriteKind::UpdatePlan {
+                stage_id,
+                payload: UpdateStagePlan { planned_end },
+            },
+            now: now_unix_seconds(),
+        };
+        self.enqueue_stage_write(job, cx);
     }
 
     pub(super) fn update_stage_wait_async(
@@ -621,125 +595,430 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let task_repo = self.task_repo.clone();
-        let now = now_unix_seconds();
-        let epoch = self.next_tasks_epoch();
-        self.status_message = None;
+        let job = StageWriteJob {
+            project_id,
+            task_id,
+            kind: StageWriteKind::UpdateWait { stage_id, payload },
+            now: now_unix_seconds(),
+        };
+        self.enqueue_stage_write(job, cx);
+    }
 
+    fn enqueue_stage_write(&mut self, job: StageWriteJob, cx: &mut Context<'_, Self>) {
+        if self.pending_stage_tasks.contains(&job.task_id) {
+            return;
+        }
+        self.pending_stage_tasks.insert(job.task_id);
+        self.status_message = None;
+        self.stage_write_queue.push_back(job);
+        cx.notify();
+        self.pump_stage_write_queue(cx);
+    }
+
+    fn pump_stage_write_queue(&mut self, cx: &mut Context<'_, Self>) {
+        if self.stage_write_in_flight {
+            return;
+        }
+        let Some(job) = self.stage_write_queue.pop_front() else {
+            return;
+        };
+        self.stage_write_in_flight = true;
+        let task_id = job.task_id;
+        let project_id = job.project_id;
+        let error_message = job.error_message();
+        let task_repo = self.task_repo.clone();
+        let epoch = self.next_tasks_epoch();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    task_repo.update_stage_wait(task_id, stage_id, &payload, now)?;
-                    task_repo.list_by_project(project_id)
-                })
+                .spawn(async move { execute_stage_write_job(&task_repo, job) })
                 .await;
-
             let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                    return;
-                }
-                match result {
-                    Ok(tasks) => {
-                        this.apply_tasks_and_adapt_timeline(tasks);
-                        this.status_message = None;
-                    }
-                    Err(err) => {
-                        error!(error = %err, "failed to update stage wait info");
-                        this.status_message = Some("更新等待信息失败，请重试".into());
-                    }
-                }
+                this.finish_stage_write_job(task_id, project_id, epoch, result, error_message, cx);
                 cx.notify();
             });
         })
         .detach();
-        cx.notify();
     }
 
-    pub(crate) fn open_stage_state_menu(
+    fn finish_stage_write_job(
         &mut self,
         task_id: TaskId,
-        stage_id: StageId,
-        position: Point<Pixels>,
+        project_id: ProjectId,
+        epoch: u64,
+        result: Result<Task, flux_storage::StorageError>,
+        error_message: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Some(mut dropdown) = self.active_dropdown().copied()
-            && dropdown.task_id == task_id
-            && dropdown.kind == DropdownKind::Stage
-        {
-            if dropdown.stage_target == Some(stage_id) {
-                self.stage_menu_flyout_timer = None;
-                return;
+        let has_queued_same_task = self
+            .stage_write_queue
+            .iter()
+            .any(|job| job.task_id == task_id);
+        if !has_queued_same_task {
+            self.pending_stage_tasks.remove(&task_id);
+        }
+        self.stage_write_in_flight = false;
+        let same_project = self.selected_project_id == Some(project_id);
+        match result {
+            Ok(task) => {
+                if same_project && self.tasks_epoch == epoch {
+                    if self.tasks.iter().any(|existing| existing.id == task.id) {
+                        self.apply_task_update_and_adapt_timeline(task);
+                    } else {
+                        self.reload_tasks_for(project_id, cx);
+                    }
+                    self.status_message = None;
+                } else if same_project && self.stage_write_queue.is_empty() {
+                    self.reload_tasks_for(project_id, cx);
+                }
             }
-            dropdown.stage_target = Some(stage_id);
-            dropdown.stage_position = position;
-            self.set_active_dropdown(Some(dropdown));
-            cx.notify();
+            Err(err) => {
+                error!(error = %err, "failed to update task stage");
+                if same_project {
+                    self.status_message = Some(error_message.into());
+                }
+            }
         }
+        self.pump_stage_write_queue(cx);
     }
 
-    pub(crate) fn keep_stage_state_menu_open(&mut self, task_id: TaskId, stage_id: StageId) {
-        if self.active_dropdown().is_some_and(|dropdown| {
-            dropdown.task_id == task_id
-                && dropdown.kind == DropdownKind::Stage
-                && dropdown.stage_target == Some(stage_id)
-        }) {
-            self.stage_menu_flyout_timer = None;
+    pub(crate) fn stage_popover_actions(task: &Task) -> Vec<StagePopoverAction> {
+        let mut actions = Vec::new();
+        if task.stages.is_empty() {
+            actions.push(StagePopoverAction::Initialize);
+            return actions;
         }
+        let mut stages: Vec<&flux_core::TaskStage> = task.stages.iter().collect();
+        stages.sort_by_key(|stage| (stage.sort_order, stage.id.as_i64()));
+        let current = task.current_stage();
+        if let Some(current) = current {
+            match current.state() {
+                StageState::NotStarted | StageState::Waiting => {
+                    actions.push(StagePopoverAction::Start {
+                        stage_id: current.id,
+                    });
+                    if task.next_unskipped_stage(current).is_some() {
+                        actions.push(StagePopoverAction::Skip {
+                            stage_id: current.id,
+                        });
+                    }
+                }
+                StageState::InProgress => {
+                    actions.push(StagePopoverAction::Complete {
+                        stage_id: current.id,
+                    });
+                    if let Some(next) = task.next_unskipped_stage(current)
+                        && matches!(next.state(), StageState::NotStarted | StageState::Waiting)
+                    {
+                        actions.push(StagePopoverAction::CompleteAndStart {
+                            stage_id: current.id,
+                            next_stage_id: next.id,
+                        });
+                        actions.push(StagePopoverAction::CompleteWithReason {
+                            stage_id: current.id,
+                        });
+                    }
+                }
+                StageState::Done | StageState::Skipped => {}
+            }
+        }
+        let current_key = current.map(|stage| (stage.sort_order, stage.id.as_i64()));
+        let current_in_progress =
+            current.is_some_and(|stage| stage.state() == StageState::InProgress);
+        let adjacent_next = current
+            .filter(|stage| stage.state() == StageState::InProgress)
+            .and_then(|stage| task.next_unskipped_stage(stage));
+        for stage in &stages {
+            let state = stage.state();
+            let key = stage.order_key();
+            match state {
+                StageState::Done | StageState::Skipped => {
+                    let allowed = current_key.is_none_or(|current_key| key < current_key);
+                    if allowed {
+                        actions.push(StagePopoverAction::RollbackTo {
+                            target_stage_id: stage.id,
+                        });
+                    }
+                }
+                StageState::NotStarted | StageState::Waiting | StageState::InProgress => {
+                    if let Some(current_key) = current_key
+                        && key > current_key
+                        && matches!(state, StageState::NotStarted | StageState::Waiting)
+                    {
+                        let is_adjacent_while_progress = current_in_progress
+                            && adjacent_next.is_some_and(|next| next.id == stage.id);
+                        if !is_adjacent_while_progress {
+                            actions.push(StagePopoverAction::JumpTo {
+                                target_stage_id: stage.id,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(current) = current {
+            match current.state() {
+                StageState::Waiting => {
+                    actions.push(StagePopoverAction::EditWaitInfo {
+                        stage_id: current.id,
+                    });
+                    if current.wait_reason.is_some() {
+                        actions.push(StagePopoverAction::ClearWaitReason {
+                            stage_id: current.id,
+                        });
+                    }
+                }
+                StageState::InProgress => {
+                    actions.push(StagePopoverAction::ResetStage {
+                        stage_id: current.id,
+                    });
+                }
+                StageState::NotStarted | StageState::Done | StageState::Skipped => {}
+            }
+        }
+        actions
     }
 
-    pub(crate) fn schedule_close_stage_state_menu(
+    pub(crate) fn trigger_stage_popover_action(
         &mut self,
         task_id: TaskId,
-        stage_id: StageId,
+        action: StagePopoverAction,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.active_dropdown().is_some_and(|dropdown| {
-            dropdown.task_id == task_id
-                && dropdown.kind == DropdownKind::Stage
-                && dropdown.stage_target == Some(stage_id)
-        }) {
+        if self.pending_stage_tasks.contains(&task_id)
+            || !self.tasks.iter().any(|task| task.id == task_id)
+        {
             return;
         }
-        self.stage_menu_flyout_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(160))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(mut dropdown) = this.active_dropdown().copied()
-                    && dropdown.task_id == task_id
-                    && dropdown.kind == DropdownKind::Stage
-                    && dropdown.stage_target == Some(stage_id)
-                {
-                    dropdown.stage_target = None;
-                    this.set_active_dropdown(Some(dropdown));
-                    cx.notify();
-                }
-            });
-        }));
+        match action {
+            StagePopoverAction::Initialize => {
+                window.focus(&self.focus_handle, cx);
+                self.initialize_task_pipeline(task_id, cx);
+            }
+            StagePopoverAction::Start { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.apply_stage_action_async(task_id, StageAction::Start { stage_id }, cx);
+            }
+            StagePopoverAction::Skip { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.apply_stage_action_async(task_id, StageAction::Delete { stage_id }, cx);
+            }
+            StagePopoverAction::Complete { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.apply_stage_action_async(
+                    task_id,
+                    StageAction::Complete {
+                        stage_id,
+                        next_wait_reason: None,
+                    },
+                    cx,
+                );
+            }
+            StagePopoverAction::CompleteAndStart {
+                stage_id,
+                next_stage_id,
+            } => {
+                self.close_stage_popover(window, cx);
+                self.apply_stage_action_async(
+                    task_id,
+                    StageAction::CompleteAndStart {
+                        stage_id,
+                        next_stage_id,
+                    },
+                    cx,
+                );
+            }
+            StagePopoverAction::CompleteWithReason { stage_id } => {
+                self.begin_stage_reason_input(task_id, stage_id, window, cx);
+            }
+            StagePopoverAction::JumpTo { target_stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.request_jump_to_task_stage(task_id, target_stage_id, window, cx);
+            }
+            StagePopoverAction::RollbackTo { target_stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.request_rollback_to_task_stage(task_id, target_stage_id, window, cx);
+            }
+            StagePopoverAction::ResetStage { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.request_reset_task_stage(task_id, stage_id, window, cx);
+            }
+            StagePopoverAction::EditWaitInfo { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.open_stage_wait_editor(task_id, stage_id, window, cx);
+            }
+            StagePopoverAction::ClearWaitReason { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.update_stage_wait_async(
+                    task_id,
+                    stage_id,
+                    UpdateStageWait { reason: None },
+                    cx,
+                );
+            }
+        }
     }
 
-    pub(crate) fn set_task_stage_state(
+    pub(crate) fn handle_stage_popover_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(dropdown) = self
+            .active_dropdown()
+            .copied()
+            .filter(|dropdown| dropdown.kind == DropdownKind::Stage)
+        else {
+            return false;
+        };
+        if self.stage_popover_state.inline_reason.is_some() {
+            if key == "escape" {
+                self.cancel_stage_reason_inline(window, cx);
+                return true;
+            }
+            return false;
+        }
+        let Some(task) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == dropdown.task_id)
+            .cloned()
+        else {
+            if key == "escape" {
+                self.close_stage_popover(window, cx);
+                cx.notify();
+                return true;
+            }
+            return false;
+        };
+        let actions = Self::stage_popover_actions(&task);
+        let len = actions.len();
+        let current_index = if len == 0 {
+            0
+        } else {
+            self.stage_popover_state.focus_index.min(len - 1)
+        };
+        match key {
+            "escape" => {
+                self.close_stage_popover(window, cx);
+                cx.notify();
+                true
+            }
+            "up" | "down" => {
+                if len == 0 {
+                    return true;
+                }
+                let next = if key == "down" {
+                    (current_index + 1) % len
+                } else {
+                    (current_index + len - 1) % len
+                };
+                self.stage_popover_state.focus_index = next;
+                cx.notify();
+                true
+            }
+            "left" | "right" => {
+                let top_indices: Vec<usize> = actions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, action)| action.is_top_action().then_some(index))
+                    .collect();
+                if let Some(position) = top_indices.iter().position(|index| *index == current_index)
+                {
+                    let next_position = if key == "right" {
+                        (position + 1) % top_indices.len()
+                    } else {
+                        (position + top_indices.len() - 1) % top_indices.len()
+                    };
+                    self.stage_popover_state.focus_index = top_indices[next_position];
+                    cx.notify();
+                }
+                true
+            }
+            "enter" | "space" => {
+                if let Some(action) = actions.get(current_index).copied() {
+                    self.trigger_stage_popover_action(task.id, action, window, cx);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn close_stage_popover(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let was_stage = self
+            .active_dropdown()
+            .is_some_and(|dropdown| dropdown.kind == DropdownKind::Stage);
+        if was_stage {
+            self.set_active_dropdown(None);
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.stage_popover_state.reset();
+        }
+    }
+
+    fn begin_stage_reason_input(
         &mut self,
         task_id: TaskId,
         stage_id: StageId,
-        state: StageState,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.set_active_dropdown(None);
-        self.set_stage_adjust_prompt(None);
-        self.apply_stage_action_async(task_id, StageAction::SetStageState { stage_id, state }, cx);
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let Some(stage) = task.stages.iter().find(|stage| stage.id == stage_id) else {
+            return;
+        };
+        let Some(next) = task.next_unskipped_stage(stage) else {
+            return;
+        };
+        let placeholder = format!("等待「{}」的原因（可选）", next.stage_key.label());
+        let input = cx.new(|cx| TextInput::new(placeholder, cx));
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+                TextInputEvent::Submit => this.submit_stage_reason_inline(window, cx),
+                TextInputEvent::Cancel => this.cancel_stage_reason_inline(window, cx),
+                TextInputEvent::NextField | TextInputEvent::PrevField => {}
+            });
+        let focus_handle = input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        self.stage_popover_state.inline_reason = Some(StageReasonInput {
+            task_id,
+            stage_id,
+            input,
+            _subscriptions: vec![subscription],
+        });
+        self.stage_popover_state.focus_index = 0;
+        cx.notify();
     }
 
-    pub(crate) fn open_stage_adjust_prompt(
-        &mut self,
-        task_id: TaskId,
-        position: Point<Pixels>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.set_active_dropdown(None);
-        self.set_stage_adjust_prompt(Some(StageAdjustPrompt { task_id, position }));
-        cx.notify();
+    fn submit_stage_reason_inline(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(inline) = self.stage_popover_state.inline_reason.take() else {
+            return;
+        };
+        let text = inline.input.read(cx).value().trim().to_string();
+        let task_id = inline.task_id;
+        let stage_id = inline.stage_id;
+        self.close_stage_popover(window, cx);
+        self.apply_stage_action_async(
+            task_id,
+            StageAction::Complete {
+                stage_id,
+                next_wait_reason: (!text.is_empty()).then_some(text),
+            },
+            cx,
+        );
+    }
+
+    fn cancel_stage_reason_inline(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.stage_popover_state.inline_reason.take().is_some() {
+            self.stage_popover_state.focus_index = 0;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn rollback_to_task_stage(
@@ -748,7 +1027,6 @@ impl WorkspaceView {
         target_stage_id: StageId,
         cx: &mut Context<'_, Self>,
     ) {
-        self.set_stage_adjust_prompt(None);
         self.set_active_dropdown(None);
         self.apply_stage_action_async(task_id, StageAction::RollbackTo { target_stage_id }, cx);
     }
@@ -759,9 +1037,26 @@ impl WorkspaceView {
         stage_id: StageId,
         cx: &mut Context<'_, Self>,
     ) {
-        self.set_stage_adjust_prompt(None);
         self.set_active_dropdown(None);
         self.apply_stage_action_async(task_id, StageAction::ResetStage { stage_id }, cx);
+    }
+
+    pub(crate) fn jump_to_task_stage(
+        &mut self,
+        task_id: TaskId,
+        target_stage_id: StageId,
+        start_immediately: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.set_active_dropdown(None);
+        self.apply_stage_action_async(
+            task_id,
+            StageAction::JumpTo {
+                target_stage_id,
+                start_immediately,
+            },
+            cx,
+        );
     }
 
     pub(super) fn apply_stage_action_async(
@@ -773,38 +1068,39 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let task_repo = self.task_repo.clone();
-        let now = now_unix_seconds();
-        let epoch = self.next_tasks_epoch();
-        self.status_message = None;
+        let job = StageWriteJob {
+            project_id,
+            task_id,
+            kind: StageWriteKind::Action(action),
+            now: now_unix_seconds(),
+        };
+        self.enqueue_stage_write(job, cx);
+    }
+}
 
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.apply_stage_action(task_id, &action, now)?;
-                    task_repo.list_by_project(project_id)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                    return;
-                }
-                match result {
-                    Ok(tasks) => {
-                        this.apply_tasks_and_adapt_timeline(tasks);
-                        this.status_message = None;
-                    }
-                    Err(err) => {
-                        error!(error = %err, "failed to update task stage");
-                        this.status_message = Some("更新阶段失败，请重试".into());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+fn execute_stage_write_job(
+    repo: &flux_storage::TaskRepository,
+    job: StageWriteJob,
+) -> Result<Task, flux_storage::StorageError> {
+    let StageWriteJob {
+        project_id: _,
+        task_id,
+        kind,
+        now,
+    } = job;
+    match kind {
+        StageWriteKind::Initialize => repo.ensure_stages(task_id),
+        StageWriteKind::Action(action) => repo.apply_stage_action(task_id, &action, now),
+        StageWriteKind::Update {
+            stage_id,
+            payload,
+            wait_update,
+        } => repo.update_stage_with_wait(task_id, stage_id, &payload, wait_update.as_ref(), now),
+        StageWriteKind::UpdateWait { stage_id, payload } => {
+            repo.update_stage_wait(task_id, stage_id, &payload, now)
+        }
+        StageWriteKind::UpdatePlan { stage_id, payload } => {
+            repo.update_stage_plan(task_id, stage_id, &payload, now)
+        }
     }
 }

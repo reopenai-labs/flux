@@ -24,8 +24,29 @@ fn main() -> Result<()> {
     let _log_guard = logging::init(&paths);
     info!(root = %paths.root().display(), "starting flux");
 
-    let config =
-        AppConfig::load_or_default(&paths.config_file()).context("failed to load config.toml")?;
+    let (config, config_notice) = match AppConfig::load_or_default(&paths.config_file()) {
+        Ok(config) => (config, None),
+        Err(ConfigError::TomlDeserialize { path, .. }) => {
+            let backup = corrupt_backup_path(&path);
+            match std::fs::rename(&path, &backup) {
+                Ok(()) => warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "config.toml was corrupt; backed up and reset to defaults"
+                ),
+                Err(err) => warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "config.toml was corrupt; failed to back up corrupt file"
+                ),
+            }
+            (
+                AppConfig::default(),
+                Some("配置文件已损坏，已恢复默认配置并备份原文件".to_string()),
+            )
+        }
+        Err(err) => return Err(err).context("failed to load config.toml"),
+    };
     if !paths.config_file().exists() {
         config
             .save(&paths.config_file())
@@ -52,7 +73,8 @@ fn main() -> Result<()> {
         }
         Err(err) => return Err(err).context("failed to load state.json"),
     };
-    let db = Database::open(&paths.database_file()).context("failed to open SQLite database")?;
+    let db = Database::open_with_backup_dir(&paths.database_file(), Some(&paths.backups_dir()))
+        .context("failed to open SQLite database")?;
 
     let db_for_quit = db.clone();
     gpui_platform::application()
@@ -99,6 +121,9 @@ fn main() -> Result<()> {
                     let theme = Theme::from_config(&config, window.appearance());
                     cx.set_global(theme);
                     let view = cx.new(|cx| WorkspaceView::new(db, paths, config, state, cx));
+                    if let Some(notice) = config_notice.clone() {
+                        view.update(cx, |view, _cx| view.set_startup_notice(notice));
+                    }
                     let focus_handle = view.read(cx).focus_handle(cx);
                     window.focus(&focus_handle, cx);
                     let view_for_appearance = view.clone();

@@ -637,9 +637,22 @@ pub(super) fn render_task_context_menu(
                             .flex_shrink_0()
                             .bg(next_group_color),
                     )
-                    .child(format!("组合为需求组 ({multi_count})")),
+                    .child(format!("组合为分组 ({multi_count})")),
             );
         }
+
+        panel = panel
+            .child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
+            .child(context_menu_action(
+                "ctx-multi-delete-tasks",
+                format!("删除选中的任务 ({multi_count})").into(),
+                theme.danger,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.request_delete_selected_tasks(window, cx);
+                },
+            ));
 
         return deferred(
             anchored()
@@ -741,12 +754,7 @@ pub(super) fn render_task_context_menu(
     }
 
     for (idx, (wait_stage_id, wait_stage_label)) in wait_targets.iter().copied().enumerate() {
-        let label: SharedString = if wait_targets.len() == 1 && menu.clicked_wait_stage_id.is_none()
-        {
-            format!("编辑等待信息（{wait_stage_label}）…").into()
-        } else {
-            format!("编辑「{wait_stage_label}」等待信息…").into()
-        };
+        let label: SharedString = format!("编辑「{wait_stage_label}」等待信息…").into();
         let item_id = ("ctx-edit-wait", idx);
         panel = panel.child(context_menu_action(
             item_id,
@@ -860,7 +868,7 @@ pub(super) fn render_group_context_menu(
     let title: SharedString = group
         .map(|g| g.name.trim())
         .filter(|name| !name.is_empty())
-        .map_or_else(|| "未命名需求组".into(), |name| name.to_string().into());
+        .map_or_else(|| "未命名分组".into(), |name| name.to_string().into());
     let current_color = group.map_or(GROUP_COLORS[0], |g| g.color_hex);
 
     let panel = div()
@@ -893,7 +901,7 @@ pub(super) fn render_group_context_menu(
         )
         .child(context_menu_action(
             "group-ctx-rename",
-            "重命名需求组…".into(),
+            "重命名分组…".into(),
             theme.text_primary,
             theme,
             cx,
@@ -1005,6 +1013,7 @@ pub(super) fn filter_chip(
             MouseButton::Left,
             cx.listener(move |this, _event, _window, cx| {
                 cx.stop_propagation();
+                this.bump_filter_version();
                 action(this, cx);
                 cx.notify();
             }),
@@ -1212,6 +1221,7 @@ pub(super) fn render_filter_popover(
                                 cx.listener(|this, _event, _window, cx| {
                                     cx.stop_propagation();
                                     this.filter_risky_only = !this.filter_risky_only;
+                                    this.bump_filter_version();
                                     cx.notify();
                                 }),
                             )

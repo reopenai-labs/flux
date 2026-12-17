@@ -244,6 +244,15 @@ pub struct WorkCalendar {
     overrides: Vec<WorkdayOverride>,
 }
 
+/// Hard upper bound (10 years) on the number of days a single event or override
+/// range may expand into, preventing runaway memory/CPU for malformed feeds.
+const MAX_RANGE_DAYS: i64 = 3_660;
+
+fn bounded_end_day(start_day: i64, end_day: i64) -> i64 {
+    let max_end = start_day.saturating_add(MAX_RANGE_DAYS - 1);
+    end_day.min(max_end)
+}
+
 impl WorkCalendar {
     /// Builds a calendar from expanded subscription events and manual overrides.
     pub fn new(
@@ -256,7 +265,7 @@ impl WorkCalendar {
             let start = event.start.min(event.end);
             let end = event.end.max(event.start);
             let start_day = start.to_epoch_days();
-            let end_day = end.to_epoch_days();
+            let end_day = bounded_end_day(start_day, end.to_epoch_days());
             let event_index = stored_events.len();
             stored_events.push(EventEntry {
                 role: event.role,
@@ -275,7 +284,7 @@ impl WorkCalendar {
             normalized.start = start;
             normalized.end = end;
             let start_day = start.to_epoch_days();
-            let end_day = end.to_epoch_days();
+            let end_day = bounded_end_day(start_day, end.to_epoch_days());
             let override_index = stored_overrides.len();
             stored_overrides.push(normalized);
             for day in start_day..=end_day {
@@ -938,5 +947,48 @@ mod tests {
             assert_eq!(result, day(expected), "{start} {delta}");
             assert!(calendar.is_workday(result, scope), "{start} {delta}");
         }
+    }
+    #[test]
+    fn oversized_event_and_override_ranges_are_clamped() {
+        let events = vec![CalendarEventRange {
+            subscription_id: "bad".into(),
+            summary: "超长假期".into(),
+            start: day("2000-01-01"),
+            end: day("2100-01-01"),
+            role: CalendarEventRole::Rest,
+        }];
+        let calendar = WorkCalendar::new(events, Vec::new());
+        assert_eq!(
+            calendar.day_kind(day("2000-01-01"), scope()),
+            DayKind::Holiday {
+                name: "超长假期".into(),
+                source: "bad".into(),
+            }
+        );
+        assert_eq!(
+            calendar.day_kind(day("2015-01-01"), scope()),
+            DayKind::Workday
+        );
+
+        let overrides = vec![override_item(
+            1,
+            None,
+            None,
+            "2000-01-01",
+            "2100-01-01",
+            OverrideEffect::Rest,
+            "超长",
+        )];
+        let calendar = WorkCalendar::new(Vec::new(), overrides);
+        assert_eq!(
+            calendar.day_kind(day("2000-01-01"), scope()),
+            DayKind::ManualRest {
+                name: "超长".into()
+            }
+        );
+        assert_eq!(
+            calendar.day_kind(day("2015-01-01"), scope()),
+            DayKind::Workday
+        );
     }
 }
