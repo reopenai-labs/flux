@@ -18,8 +18,14 @@ pub(super) const GROUP_MARGIN_Y: f32 = 5.0;
 
 pub(super) const MILESTONE_TRACK_HEIGHT: f32 = 20.0;
 
-/// Fixed height of the always-visible footer calendar track.
-pub(super) const CALENDAR_TRACK_HEIGHT: f32 = 20.0;
+/// Height of the bottom holiday calendar track.
+pub(super) const CALENDAR_TRACK_HEIGHT: f32 = 26.0;
+
+/// Height of the slim horizontal scrollbar row.
+pub(super) const H_SCROLLBAR_HEIGHT: f32 = 14.0;
+
+/// Height of the macOS-style horizontal scrollbar track and thumb.
+pub(super) const H_SCROLLBAR_THUMB_HEIGHT: f32 = 8.0;
 
 pub(super) fn header_height_with_track(has_track: bool) -> f32 {
     HEADER_HEIGHT

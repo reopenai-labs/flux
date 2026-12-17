@@ -1,9 +1,9 @@
 use super::hover_card::expected_status_color_and_glow;
 use super::layout::{
     CALENDAR_TRACK_HEIGHT, EXPECTED_NEAR_DAYS, GANTT_BAR_PADDING_X, GROUP_HEADER_HEIGHT,
-    GROUP_MARGIN_Y, MILESTONE_TRACK_HEIGHT, ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx,
-    WEEKDAY_LABELS, compute_month_spans, f32_from_i64, f32_from_usize, group_box_height,
-    header_height_with_track, timeline_date_at_x,
+    GROUP_MARGIN_Y, H_SCROLLBAR_HEIGHT, H_SCROLLBAR_THUMB_HEIGHT, MILESTONE_TRACK_HEIGHT,
+    ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx, WEEKDAY_LABELS, compute_month_spans,
+    f32_from_i64, f32_from_usize, group_box_height, header_height_with_track, timeline_date_at_x,
 };
 use super::pipeline::{build_pipeline_fills, compute_pipeline_bar_bounds};
 use crate::Theme;
@@ -55,6 +55,7 @@ pub(super) fn render_timeline_group_box(
         .relative()
         .h(px(GROUP_HEADER_HEIGHT))
         .w(px(total_width))
+        .flex_shrink_0()
         .border_b_1()
         .border_color(theme.grid_line)
         .on_mouse_down(
@@ -1350,13 +1351,12 @@ pub(super) fn render_timeline_horizontal_scrollbar(
     let left_pct = ratio * (1.0 - thumb_fraction);
 
     div()
-        .h(px(14.0))
+        .h(px(H_SCROLLBAR_HEIGHT))
         .w_full()
         .px_1()
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap_2()
         .bg(theme.sidebar)
         .border_t_1()
         .border_color(theme.grid_line)
@@ -1370,9 +1370,7 @@ pub(super) fn render_timeline_horizontal_scrollbar(
             div()
                 .relative()
                 .flex_1()
-                .h(px(8.0))
-                .rounded_full()
-                .bg(theme.grid_line)
+                .h(px(H_SCROLLBAR_THUMB_HEIGHT))
                 .child(
                     div()
                         .id("timeline-h-scrollbar-thumb")
@@ -1380,7 +1378,7 @@ pub(super) fn render_timeline_horizontal_scrollbar(
                         .top_0()
                         .left(gpui::relative(left_pct))
                         .w(gpui::relative(thumb_fraction))
-                        .h(px(8.0))
+                        .h(px(H_SCROLLBAR_THUMB_HEIGHT))
                         .rounded_full()
                         .bg(theme.text_muted.opacity(0.5))
                         .cursor_pointer()
@@ -1403,10 +1401,8 @@ pub(super) fn render_calendar_track(
     timeline_scroll_left: f32,
     visible_days: (usize, usize),
     calendar_spans: &[CalendarSpan],
-    pane_width: f32,
 ) -> Div {
     let TimelineRenderCtx {
-        view,
         timeline_start,
         total_days,
         day_width,
@@ -1426,77 +1422,25 @@ pub(super) fn render_calendar_track(
 
     let total_w = f32_from_usize(total_days) * day_width;
     let visible_left = (-timeline_scroll_left).max(0.0);
-    let legend_item = |label: &'static str, color: Hsla, theme: Theme| {
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(div().size(px(6.0)).rounded_full().bg(color))
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .text_size(theme.font_px(10.0))
-                    .text_color(theme.text_secondary)
-                    .child(label),
-            )
-    };
 
     div()
+        .relative()
         .h(px(CALENDAR_TRACK_HEIGHT))
         .w_full()
         .flex_shrink_0()
-        .flex()
-        .when(!view.calendar_only, |el| {
-            el.child(
-                div()
-                    .w(px(pane_width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(theme.surface)
-                    .border_t_1()
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .px_2p5()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_size(theme.font_px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .child("节假日"),
-                    )
-                    .when(pane_width >= 300.0, |el| {
-                        el.child(legend_item("休", theme.holiday.fill, theme))
-                            .child(legend_item("班", theme.makeup.fill, theme))
-                            .child(legend_item("加班", theme.overtime.fill, theme))
-                    }),
-            )
-        })
+        .min_w_0()
+        .overflow_hidden()
+        .bg(theme.sidebar)
         .child(
             div()
-                .relative()
-                .flex_1()
-                .min_w_0()
+                .absolute()
+                .top_0()
+                .left(px(timeline_scroll_left))
+                .w(px(total_w))
                 .h_full()
-                .overflow_hidden()
-                .bg(theme.sidebar)
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(timeline_scroll_left))
-                        .w(px(total_w))
-                        .h_full()
-                        .children(spans.into_iter().filter_map(|(index, span)| {
-                            render_calendar_span(ctx, index, span, visible_left)
-                        })),
-                ),
+                .children(spans.into_iter().filter_map(|(index, span)| {
+                    render_calendar_span(ctx, index, span, visible_left)
+                })),
         )
 }
 

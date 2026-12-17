@@ -74,7 +74,7 @@ impl WorkspaceView {
             let key = event.keystroke.key.as_str();
             if matches!(
                 key,
-                "up" | "down" | "left" | "right" | "enter" | "space" | "escape"
+                "up" | "down" | "left" | "right" | "tab" | "enter" | "space" | "escape"
             ) && self.handle_stage_popover_key(key, window, cx)
             {
                 cx.stop_propagation();

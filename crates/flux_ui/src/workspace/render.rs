@@ -620,7 +620,6 @@ mod tests {
         };
         let in_progress = make_task("进行中");
         let in_progress_design = in_progress.stages[0].id;
-        let in_progress_test = in_progress.stages[3].id;
         task_repo
             .apply_stage_action(
                 in_progress.id,
@@ -633,7 +632,6 @@ mod tests {
 
         let waiting = make_task("等待中");
         let waiting_design = waiting.stages[0].id;
-        let waiting_test = waiting.stages[3].id;
         task_repo
             .apply_stage_action(
                 waiting.id,
@@ -653,9 +651,6 @@ mod tests {
                 200,
             )
             .expect("complete design");
-        let not_started = make_task("未开始");
-        let not_started_dev = not_started.stages[1].id;
-
         let dev_progress = make_task("开发中");
         let dev_progress_design = dev_progress.stages[0].id;
         let dev_progress_dev = dev_progress.stages[1].id;
@@ -739,89 +734,118 @@ mod tests {
                     window,
                     cx,
                 );
-                view.request_jump_to_task_stage(in_progress.id, in_progress_test, window, cx);
-                assert!(view.active_dropdown().is_none());
-                let dialog = view.confirm_dialog().expect("jump confirm");
-                assert_eq!(dialog.title, "跳至「测试」阶段？");
-                assert_eq!(
-                    dialog.message,
-                    "将完成「方案设计」、跳过「开发、联调」，并推进到「测试」。"
+                view.trigger_stage_popover_action(
+                    in_progress.id,
+                    crate::workspace::StagePopoverAction::ResetStage {
+                        stage_id: in_progress_design,
+                    },
+                    window,
+                    cx,
                 );
-                assert_eq!(dialog.confirm_label, "开始「测试」");
-                assert_eq!(dialog.secondary_label.as_deref(), Some("等待「测试」"));
-                assert!(!dialog.destructive);
-                assert!(matches!(
-                    dialog.action,
-                    crate::workspace::ConfirmAction::JumpToStage {
-                        start_immediately: true,
-                        ..
-                    }
-                ));
-                assert!(matches!(
-                    dialog.secondary_action,
-                    Some(crate::workspace::ConfirmAction::JumpToStage {
-                        start_immediately: false,
-                        ..
-                    })
-                ));
-                view.cancel_confirm_dialog(cx);
+                assert!(view.active_dropdown().is_some());
+                assert!(view.confirm_dialog().is_none());
+                let confirm = view
+                    .stage_popover_state
+                    .confirm
+                    .as_ref()
+                    .expect("reset inline confirm");
+                assert_eq!(confirm.title, "重置「方案设计」为未开始？");
+                assert_eq!(confirm.message, "当前进度将丢失，此操作无法撤销。");
+                assert_eq!(confirm.confirm_label, "重置为未开始");
+                assert!(!confirm.confirm_focused);
+                view.cancel_stage_popover_confirm(cx);
+                view.close_stage_popover(window, cx);
 
-                view.request_jump_to_task_stage(waiting.id, waiting_test, window, cx);
-                let dialog = view.confirm_dialog().expect("waiting jump confirm");
-                assert_eq!(
-                    dialog.message,
-                    "将跳过「开发」、「联调」，并推进到「测试」。"
+                view.toggle_dropdown(
+                    dev_progress.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
                 );
-                assert_eq!(dialog.confirm_label, "开始「测试」");
-                assert_eq!(dialog.secondary_label.as_deref(), Some("等待「测试」"));
-                assert!(!dialog.destructive);
-                view.cancel_confirm_dialog(cx);
-
-                view.request_jump_to_task_stage(not_started.id, not_started_dev, window, cx);
-                let dialog = view.confirm_dialog().expect("not started jump confirm");
-                assert_eq!(dialog.message, "将跳过「方案设计」，并推进到「开发」。");
-                assert_eq!(dialog.confirm_label, "开始「开发」");
-                assert_eq!(dialog.secondary_label.as_deref(), Some("暂不开始"));
-                assert!(!dialog.destructive);
-                view.cancel_confirm_dialog(cx);
-
-                view.request_reset_task_stage(in_progress.id, in_progress_design, window, cx);
-                let dialog = view.confirm_dialog().expect("reset confirm");
-                assert_eq!(dialog.title, "重置「方案设计」为未开始？");
-                assert_eq!(dialog.message, "当前进度将丢失，此操作无法撤销。");
-                assert!(dialog.destructive);
-                view.cancel_confirm_dialog(cx);
-
-                view.request_reset_task_stage(dev_progress.id, dev_progress_dev, window, cx);
-                let dialog = view.confirm_dialog().expect("withdraw confirm");
-                assert_eq!(dialog.title, "撤回「开发」开始？");
+                view.trigger_stage_popover_action(
+                    dev_progress.id,
+                    crate::workspace::StagePopoverAction::ResetStage {
+                        stage_id: dev_progress_dev,
+                    },
+                    window,
+                    cx,
+                );
+                let confirm = view
+                    .stage_popover_state
+                    .confirm
+                    .as_ref()
+                    .expect("withdraw inline confirm");
+                assert_eq!(confirm.title, "撤回「开发」开始？");
                 assert_eq!(
-                    dialog.message,
+                    confirm.message,
                     "将清空开始日期并恢复为等待中，此操作无法撤销。"
                 );
-                view.cancel_confirm_dialog(cx);
+                assert_eq!(confirm.confirm_label, "撤回开始");
+                view.cancel_stage_popover_confirm(cx);
+                view.close_stage_popover(window, cx);
 
-                view.request_rollback_to_task_stage(waiting.id, waiting_design, window, cx);
-                let dialog = view.confirm_dialog().expect("rollback confirm");
-                assert_eq!(dialog.title, "回退到「方案设计」？");
+                view.toggle_dropdown(
+                    waiting.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+                view.trigger_stage_popover_action(
+                    waiting.id,
+                    crate::workspace::StagePopoverAction::RollbackTo {
+                        target_stage_id: waiting_design,
+                    },
+                    window,
+                    cx,
+                );
+                let confirm = view
+                    .stage_popover_state
+                    .confirm
+                    .as_ref()
+                    .expect("rollback inline confirm");
+                assert_eq!(confirm.title, "回退到「方案设计」？");
                 assert_eq!(
-                    dialog.message,
+                    confirm.message,
                     "将清空后续阶段「开发」的进度，此操作无法撤销。"
                 );
-                view.cancel_confirm_dialog(cx);
+                assert_eq!(confirm.confirm_label, "回退阶段");
+                view.cancel_stage_popover_confirm(cx);
+                view.close_stage_popover(window, cx);
 
-                view.request_rollback_to_task_stage(done_task.id, done_design, window, cx);
-                let dialog = view.confirm_dialog().expect("restore confirm");
-                assert_eq!(dialog.title, "恢复「方案设计」？");
-                assert!(dialog.message.contains("上线"));
-                view.cancel_confirm_dialog(cx);
+                view.toggle_dropdown(
+                    done_task.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+                view.trigger_stage_popover_action(
+                    done_task.id,
+                    crate::workspace::StagePopoverAction::RollbackTo {
+                        target_stage_id: done_design,
+                    },
+                    window,
+                    cx,
+                );
+                let confirm = view
+                    .stage_popover_state
+                    .confirm
+                    .as_ref()
+                    .expect("restore inline confirm");
+                assert_eq!(confirm.title, "恢复「方案设计」？");
+                assert!(confirm.message.contains("上线"));
+                assert_eq!(confirm.confirm_label, "恢复阶段");
+                view.cancel_stage_popover_confirm(cx);
+                view.close_stage_popover(window, cx);
             });
         });
     }
 
     #[gpui::test]
     #[allow(clippy::too_many_lines)]
-    fn confirm_dialog_keyboard_navigation_and_jump_wait(cx: &mut TestAppContext) {
+    fn confirm_dialog_keyboard_navigation(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_global(Theme::light()));
         let db = Database::open_in_memory().expect("in-memory database");
         let project_repo = flux_storage::ProjectRepository::new(db.clone());
@@ -839,7 +863,7 @@ mod tests {
         let task = task_repo
             .create(&NewTask {
                 project_id: project.id,
-                title: "键盘跳转".into(),
+                title: "键盘确认".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
                 remarks: Vec::new(),
@@ -849,11 +873,6 @@ mod tests {
                 status: TaskStatus::Pending,
             })
             .expect("task created");
-        let design = task.stages[0].id;
-        let test = task.stages[3].id;
-        task_repo
-            .apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 100)
-            .expect("start design");
 
         let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-confirm-keyboard"));
         let handle = cx.add_window(|_window, cx| {
@@ -873,94 +892,68 @@ mod tests {
         });
         visual.run_until_parked();
 
-        let open_jump = |visual: &mut VisualTestContext| {
+        let open_delete = |visual: &mut VisualTestContext| {
             visual.update(|window, cx| {
                 root.update(cx, |view, cx| {
-                    view.request_jump_to_task_stage(task.id, test, window, cx);
-                    assert_eq!(view.confirm_focus, ConfirmButton::Confirm);
+                    view.request_delete_task(task.id, window, cx);
+                    assert_eq!(view.confirm_focus, ConfirmButton::Cancel);
                 });
             });
         };
 
-        open_jump(&mut visual);
-        visual.simulate_keystrokes("left");
+        open_delete(&mut visual);
+        visual.simulate_keystrokes("right");
         visual.update(|_window, cx| {
             root.update(cx, |view, _cx| {
-                assert_eq!(view.confirm_focus, ConfirmButton::Secondary);
+                assert_eq!(view.confirm_focus, ConfirmButton::Confirm);
             });
         });
-        visual.simulate_keystrokes("left");
+        visual.simulate_keystrokes("right");
         visual.update(|_window, cx| {
             root.update(cx, |view, _cx| {
                 assert_eq!(view.confirm_focus, ConfirmButton::Cancel);
             });
         });
-        visual.simulate_keystrokes("tab");
+        visual.simulate_keystrokes("left");
         visual.update(|_window, cx| {
             root.update(cx, |view, _cx| {
-                assert_eq!(view.confirm_focus, ConfirmButton::Secondary);
+                assert_eq!(view.confirm_focus, ConfirmButton::Confirm);
             });
         });
         visual.simulate_keystrokes("tab");
         visual.update(|_window, cx| {
             root.update(cx, |view, _cx| {
-                assert_eq!(view.confirm_focus, ConfirmButton::Confirm);
+                assert_eq!(view.confirm_focus, ConfirmButton::Cancel);
             });
         });
         visual.simulate_keystrokes("escape");
         visual.update(|_window, cx| {
             root.update(cx, |view, _cx| {
                 assert!(view.confirm_dialog().is_none());
+                assert!(view.tasks.iter().any(|candidate| candidate.id == task.id));
             });
         });
 
-        // Tab from the default primary focus wraps to cancel; Enter cancels.
-        open_jump(&mut visual);
-        visual.simulate_keystrokes("tab");
+        // Enter on the default Cancel focus cancels without deleting the task.
+        open_delete(&mut visual);
         visual.simulate_keystrokes("enter");
         visual.update(|_window, cx| {
             root.update(cx, |view, _cx| {
                 assert!(view.confirm_dialog().is_none());
+                assert!(view.tasks.iter().any(|candidate| candidate.id == task.id));
             });
         });
 
-        // Left moves from primary to the secondary "等待「测试」" action.
-        open_jump(&mut visual);
-        visual.simulate_keystrokes("left");
+        // Moving to Confirm and pressing Enter executes the destructive action.
+        open_delete(&mut visual);
+        visual.simulate_keystrokes("right");
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         visual.update(|_window, cx| {
             root.update(cx, |view, _cx| {
                 assert!(view.confirm_dialog().is_none());
                 assert_eq!(view.confirm_focus, ConfirmButton::Confirm);
-                let updated = view
-                    .tasks
-                    .iter()
-                    .find(|candidate| candidate.id == task.id)
-                    .expect("task reloaded");
-                let stage_state = |key: flux_core::StageKey| {
-                    updated
-                        .stages
-                        .iter()
-                        .find(|stage| stage.stage_key == key)
-                        .map(flux_core::TaskStage::state)
-                };
-                assert_eq!(
-                    stage_state(flux_core::StageKey::Design),
-                    Some(flux_core::StageState::Done)
-                );
-                assert_eq!(
-                    stage_state(flux_core::StageKey::Dev),
-                    Some(flux_core::StageState::Skipped)
-                );
-                assert_eq!(
-                    stage_state(flux_core::StageKey::Integration),
-                    Some(flux_core::StageState::Skipped)
-                );
-                assert_eq!(
-                    stage_state(flux_core::StageKey::Test),
-                    Some(flux_core::StageState::Waiting)
-                );
+                assert!(view.tasks.iter().all(|candidate| candidate.id != task.id));
             });
         });
     }
@@ -1179,7 +1172,7 @@ mod tests {
                 view.calendar_url_input.update(cx, |input, cx| {
                     input.set_value("/tmp/flux-test-missing-calendar-new.ics", cx);
                 });
-                view.add_calendar_subscription(cx);
+                view.submit_calendar_form(cx);
                 assert!(view.calendar_editing_id.is_none());
                 assert_eq!(view.config.calendar_subscriptions.len(), 1);
                 let edited = &view.config.calendar_subscriptions[0];
@@ -1191,12 +1184,50 @@ mod tests {
 
                 view.begin_edit_calendar_subscription("test-sub", window, cx);
                 assert_eq!(view.calendar_name_input.read(cx).value(), "新标题");
-                view.cancel_calendar_subscription_edit(cx);
+                assert!(!view.calendar_adding);
+
+                // Opening the add form cancels edit mode and clears the inputs.
+                view.begin_add_calendar(window, cx);
                 assert!(view.calendar_editing_id.is_none());
+                assert!(view.calendar_adding);
                 assert_eq!(view.calendar_name_input.read(cx).value(), "");
+                assert_eq!(view.calendar_url_input.read(cx).value(), "");
+                assert!(view.calendar_form_error.is_none());
 
                 view.settings_open = true;
                 view.settings_tab = crate::settings::SettingsTab::Calendar;
+                cx.notify();
+            });
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        // Submit the inline add form; it collapses and appends a new subscription.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.calendar_name_input
+                    .update(cx, |input, cx| input.set_value("新日历", cx));
+                view.calendar_url_input.update(cx, |input, cx| {
+                    input.set_value("/tmp/flux-test-added-calendar.ics", cx);
+                });
+                view.submit_calendar_form(cx);
+                assert!(!view.calendar_adding);
+                assert!(view.calendar_editing_id.is_none());
+                assert_eq!(view.config.calendar_subscriptions.len(), 2);
+                assert_eq!(view.config.calendar_subscriptions[1].name, "新日历");
+                assert_eq!(view.calendar_name_input.read(cx).value(), "");
+                assert_eq!(view.calendar_url_input.read(cx).value(), "");
+
+                // Editing another card flips mutually exclusive modes cleanly.
+                view.begin_edit_calendar_subscription("test-sub", window, cx);
+                assert!(!view.calendar_adding);
+                assert_eq!(view.calendar_editing_id.as_deref(), Some("test-sub"));
+                view.cancel_calendar_edit(cx);
+                assert!(!view.calendar_adding);
+                assert!(view.calendar_editing_id.is_none());
+                assert_eq!(view.calendar_name_input.read(cx).value(), "");
                 cx.notify();
             });
         });
@@ -1310,5 +1341,420 @@ mod tests {
             });
         });
         visual.run_until_parked();
+    }
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn stage_jump_popover_is_direct(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "跳转直达".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let task = task_repo
+            .create(&NewTask {
+                project_id: project.id,
+                title: "跳转任务".into(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                remarks: Vec::new(),
+                expected_launch_date: None,
+                start_date: flux_core::CivilDate::today(),
+                end_date: flux_core::CivilDate::today().add_days(3),
+                status: TaskStatus::Pending,
+            })
+            .expect("task created");
+        let design = task.stages[0].id;
+        let dev = task.stages[1].id;
+        let integration = task.stages[2].id;
+        let test = task.stages[3].id;
+        task_repo
+            .apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 100)
+            .expect("start design");
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-stage-jump-direct"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        // Open the popover and use keyboard navigation:
+        // down to Integration, right to toggle to "等待", enter to jump directly.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.toggle_dropdown(
+                    task.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("down");
+        visual.simulate_keystrokes("down");
+        visual.simulate_keystrokes("down");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.stage_popover_state.focus_index, 3);
+                assert!(view.stage_popover_state.keyboard_jump_start);
+            });
+        });
+        visual.simulate_keystrokes("right");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(!view.stage_popover_state.keyboard_jump_start);
+            });
+        });
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.confirm_dialog().is_none());
+                let updated = view
+                    .tasks
+                    .iter()
+                    .find(|candidate| candidate.id == task.id)
+                    .expect("task reloaded");
+                let state_of = |id: flux_core::StageId| {
+                    updated
+                        .stages
+                        .iter()
+                        .find(|stage| stage.id == id)
+                        .map(flux_core::TaskStage::state)
+                };
+                assert_eq!(state_of(design), Some(flux_core::StageState::Done));
+                assert_eq!(state_of(dev), Some(flux_core::StageState::Skipped));
+                assert_eq!(state_of(integration), Some(flux_core::StageState::Waiting));
+            });
+        });
+
+        // Direct JumpTo with start_immediately=true persists without a confirm dialog.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.toggle_dropdown(
+                    task.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+                view.trigger_stage_popover_action(
+                    task.id,
+                    crate::workspace::StagePopoverAction::JumpTo {
+                        target_stage_id: test,
+                        start_immediately: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(view.confirm_dialog().is_none());
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                let updated = view
+                    .tasks
+                    .iter()
+                    .find(|candidate| candidate.id == task.id)
+                    .expect("task reloaded");
+                let state_of = |id: flux_core::StageId| {
+                    updated
+                        .stages
+                        .iter()
+                        .find(|stage| stage.id == id)
+                        .map(flux_core::TaskStage::state)
+                };
+                assert_eq!(state_of(design), Some(flux_core::StageState::Done));
+                assert_eq!(state_of(dev), Some(flux_core::StageState::Skipped));
+                assert_eq!(state_of(integration), Some(flux_core::StageState::Skipped));
+                assert_eq!(state_of(test), Some(flux_core::StageState::InProgress));
+            });
+        });
+    }
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn stage_popover_inline_confirm_keyboard_and_execution(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "原地确认".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let make_task = |title: &str| {
+            task_repo
+                .create(&NewTask {
+                    project_id: project.id,
+                    title: title.into(),
+                    priority: TaskPriority::P1,
+                    assignees: Vec::new(),
+                    remarks: Vec::new(),
+                    expected_launch_date: None,
+                    start_date: flux_core::CivilDate::today(),
+                    end_date: flux_core::CivilDate::today().add_days(3),
+                    status: TaskStatus::Pending,
+                })
+                .expect("task created")
+        };
+        let reset_task = make_task("重置任务");
+        let reset_design = reset_task.stages[0].id;
+        task_repo
+            .apply_stage_action(
+                reset_task.id,
+                &StageAction::Start {
+                    stage_id: reset_design,
+                },
+                100,
+            )
+            .expect("start design");
+        let rollback_task = make_task("回退任务");
+        let rollback_design = rollback_task.stages[0].id;
+        task_repo
+            .apply_stage_action(
+                rollback_task.id,
+                &StageAction::Start {
+                    stage_id: rollback_design,
+                },
+                100,
+            )
+            .expect("start design");
+        task_repo
+            .apply_stage_action(
+                rollback_task.id,
+                &StageAction::Complete {
+                    stage_id: rollback_design,
+                    next_wait_reason: None,
+                },
+                200,
+            )
+            .expect("complete design");
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-inline-confirm"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        // Reset confirm: opens inline, Escape returns to the stage list.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.toggle_dropdown(
+                    reset_task.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+                view.trigger_stage_popover_action(
+                    reset_task.id,
+                    crate::workspace::StagePopoverAction::ResetStage {
+                        stage_id: reset_design,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(view.confirm_dialog().is_none());
+                assert!(view.active_dropdown().is_some());
+                let confirm = view
+                    .stage_popover_state
+                    .confirm
+                    .as_ref()
+                    .expect("inline reset confirm");
+                assert!(!confirm.confirm_focused);
+                assert_eq!(confirm.title, "重置「方案设计」为未开始？");
+            });
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.stage_popover_state.confirm.is_none());
+                assert!(view.active_dropdown().is_some());
+                assert!(view.confirm_dialog().is_none());
+            });
+        });
+
+        // Reopen inline confirm, toggle focus with Tab/Right, then Enter executes reset.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.trigger_stage_popover_action(
+                    reset_task.id,
+                    crate::workspace::StagePopoverAction::ResetStage {
+                        stage_id: reset_design,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        visual.simulate_keystrokes("tab");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(
+                    view.stage_popover_state
+                        .confirm
+                        .as_ref()
+                        .is_some_and(|confirm| confirm.confirm_focused)
+                );
+            });
+        });
+        visual.simulate_keystrokes("tab");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(
+                    view.stage_popover_state
+                        .confirm
+                        .as_ref()
+                        .is_some_and(|confirm| !confirm.confirm_focused)
+                );
+            });
+        });
+        visual.simulate_keystrokes("right");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.stage_popover_state.confirm.is_none());
+                assert!(view.active_dropdown().is_none());
+                assert!(view.confirm_dialog().is_none());
+                let updated = view
+                    .tasks
+                    .iter()
+                    .find(|candidate| candidate.id == reset_task.id)
+                    .expect("reset task reloaded");
+                let stage = updated
+                    .stages
+                    .iter()
+                    .find(|stage| stage.id == reset_design)
+                    .expect("reset design stage");
+                assert_eq!(stage.state(), flux_core::StageState::NotStarted);
+                assert_eq!(stage.started_at, None);
+            });
+        });
+
+        // Rollback confirm follows the same inline flow and executes rollback.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.toggle_dropdown(
+                    rollback_task.id,
+                    DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    window,
+                    cx,
+                );
+                view.trigger_stage_popover_action(
+                    rollback_task.id,
+                    crate::workspace::StagePopoverAction::RollbackTo {
+                        target_stage_id: rollback_design,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(view.confirm_dialog().is_none());
+                assert!(view.active_dropdown().is_some());
+                let confirm = view
+                    .stage_popover_state
+                    .confirm
+                    .as_ref()
+                    .expect("inline rollback confirm");
+                assert!(!confirm.confirm_focused);
+                assert_eq!(confirm.title, "回退到「方案设计」？");
+                assert_eq!(confirm.confirm_label, "回退阶段");
+            });
+        });
+        visual.simulate_keystrokes("escape");
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.stage_popover_state.confirm.is_none());
+                assert!(view.active_dropdown().is_some());
+            });
+        });
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.trigger_stage_popover_action(
+                    rollback_task.id,
+                    crate::workspace::StagePopoverAction::RollbackTo {
+                        target_stage_id: rollback_design,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        visual.simulate_keystrokes("right");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert!(view.stage_popover_state.confirm.is_none());
+                assert!(view.active_dropdown().is_none());
+                let updated = view
+                    .tasks
+                    .iter()
+                    .find(|candidate| candidate.id == rollback_task.id)
+                    .expect("rollback task reloaded");
+                let design = updated
+                    .stages
+                    .iter()
+                    .find(|stage| stage.id == rollback_design)
+                    .expect("rollback design stage");
+                assert_eq!(design.state(), flux_core::StageState::InProgress);
+                assert_eq!(design.completed_at, None);
+                let dev = updated
+                    .stages
+                    .iter()
+                    .find(|stage| stage.stage_key == flux_core::StageKey::Dev)
+                    .expect("dev stage");
+                assert_eq!(dev.state(), flux_core::StageState::NotStarted);
+            });
+        });
     }
 }

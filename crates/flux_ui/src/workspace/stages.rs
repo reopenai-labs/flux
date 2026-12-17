@@ -682,6 +682,143 @@ impl WorkspaceView {
         self.pump_stage_write_queue(cx);
     }
 
+    fn begin_stage_popover_rollback_confirm(
+        &mut self,
+        task_id: TaskId,
+        target_stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let Some(target) = task.stages.iter().find(|stage| stage.id == target_stage_id) else {
+            return;
+        };
+        let target_key = (target.sort_order, target.id.as_i64());
+        let is_restore = target.state() == StageState::Skipped;
+        let target_label = target.stage_key.label();
+        let mut details: Vec<String> = Vec::new();
+        let cleared_labels: Vec<&str> = task
+            .stages
+            .iter()
+            .filter(|stage| {
+                let key = (stage.sort_order, stage.id.as_i64());
+                key > target_key && stage.state() != StageState::NotStarted
+            })
+            .map(|stage| stage.stage_key.label())
+            .collect();
+        if !cleared_labels.is_empty() {
+            details.push(format!(
+                "将清空后续阶段「{}」的进度",
+                cleared_labels.join("、")
+            ));
+        }
+        let cleared_milestones: Vec<&str> = flux_core::MilestoneKey::ALL
+            .iter()
+            .copied()
+            .filter(|milestone| {
+                let stage_key = match milestone {
+                    flux_core::MilestoneKey::TestSubmit => flux_core::StageKey::Dev,
+                    flux_core::MilestoneKey::UatDelivery => flux_core::StageKey::Test,
+                    flux_core::MilestoneKey::Release => flux_core::StageKey::Release,
+                };
+                task.stages.iter().any(|stage| {
+                    let key = (stage.sort_order, stage.id.as_i64());
+                    stage.stage_key == stage_key
+                        && stage.state() == StageState::Done
+                        && (stage.id == target.id || key > target_key)
+                })
+            })
+            .map(flux_core::MilestoneKey::label)
+            .collect();
+        if !cleared_milestones.is_empty() {
+            details.push(format!("并重置里程碑「{}」", cleared_milestones.join("、")));
+        }
+        details.push("此操作无法撤销。".into());
+        let title = if is_restore {
+            format!("恢复「{target_label}」？")
+        } else {
+            format!("回退到「{target_label}」？")
+        };
+        let confirm_label = if is_restore {
+            "恢复阶段"
+        } else {
+            "回退阶段"
+        };
+        self.stage_popover_state.confirm = Some(super::StagePopoverConfirm {
+            task_id,
+            title,
+            message: details.join("，"),
+            confirm_label: confirm_label.into(),
+            action: super::StagePopoverConfirmAction::RollbackTo { target_stage_id },
+            confirm_focused: false,
+        });
+        cx.notify();
+    }
+
+    fn begin_stage_popover_reset_confirm(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let Some(stage) = task.stages.iter().find(|stage| stage.id == stage_id) else {
+            return;
+        };
+        let has_previous_done = task.has_previous_done(stage);
+        let label = stage.stage_key.label();
+        let (title, message, confirm_label) = if has_previous_done {
+            (
+                format!("撤回「{label}」开始？"),
+                "将清空开始日期并恢复为等待中，此操作无法撤销。",
+                "撤回开始",
+            )
+        } else {
+            (
+                format!("重置「{label}」为未开始？"),
+                "当前进度将丢失，此操作无法撤销。",
+                "重置为未开始",
+            )
+        };
+        self.stage_popover_state.confirm = Some(super::StagePopoverConfirm {
+            task_id,
+            title,
+            message: message.into(),
+            confirm_label: confirm_label.into(),
+            action: super::StagePopoverConfirmAction::ResetStage { stage_id },
+            confirm_focused: false,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn accept_stage_popover_confirm(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(confirm) = self.stage_popover_state.confirm.take() else {
+            return;
+        };
+        self.close_stage_popover(window, cx);
+        match confirm.action {
+            super::StagePopoverConfirmAction::RollbackTo { target_stage_id } => {
+                self.rollback_to_task_stage(confirm.task_id, target_stage_id, cx);
+            }
+            super::StagePopoverConfirmAction::ResetStage { stage_id } => {
+                self.reset_current_task_stage(confirm.task_id, stage_id, cx);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_stage_popover_confirm(&mut self, cx: &mut Context<'_, Self>) {
+        if self.stage_popover_state.confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn stage_popover_actions(task: &Task) -> Vec<StagePopoverAction> {
         let mut actions = Vec::new();
         if task.stages.is_empty() {
@@ -750,6 +887,7 @@ impl WorkspaceView {
                         if !is_adjacent_while_progress {
                             actions.push(StagePopoverAction::JumpTo {
                                 target_stage_id: stage.id,
+                                start_immediately: true,
                             });
                         }
                     }
@@ -832,17 +970,18 @@ impl WorkspaceView {
             StagePopoverAction::CompleteWithReason { stage_id } => {
                 self.begin_stage_reason_input(task_id, stage_id, window, cx);
             }
-            StagePopoverAction::JumpTo { target_stage_id } => {
+            StagePopoverAction::JumpTo {
+                target_stage_id,
+                start_immediately,
+            } => {
                 self.close_stage_popover(window, cx);
-                self.request_jump_to_task_stage(task_id, target_stage_id, window, cx);
+                self.jump_to_task_stage(task_id, target_stage_id, start_immediately, cx);
             }
             StagePopoverAction::RollbackTo { target_stage_id } => {
-                self.close_stage_popover(window, cx);
-                self.request_rollback_to_task_stage(task_id, target_stage_id, window, cx);
+                self.begin_stage_popover_rollback_confirm(task_id, target_stage_id, cx);
             }
             StagePopoverAction::ResetStage { stage_id } => {
-                self.close_stage_popover(window, cx);
-                self.request_reset_task_stage(task_id, stage_id, window, cx);
+                self.begin_stage_popover_reset_confirm(task_id, stage_id, cx);
             }
             StagePopoverAction::EditWaitInfo { stage_id } => {
                 self.close_stage_popover(window, cx);
@@ -860,6 +999,7 @@ impl WorkspaceView {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn handle_stage_popover_key(
         &mut self,
         key: &str,
@@ -873,6 +1013,35 @@ impl WorkspaceView {
         else {
             return false;
         };
+        if self.stage_popover_state.confirm.is_some() {
+            return match key {
+                "escape" => {
+                    self.cancel_stage_popover_confirm(cx);
+                    true
+                }
+                "left" | "right" | "tab" => {
+                    if let Some(confirm) = self.stage_popover_state.confirm.as_mut() {
+                        confirm.confirm_focused = !confirm.confirm_focused;
+                        cx.notify();
+                    }
+                    true
+                }
+                "enter" | "space" => {
+                    let confirm_focused = self
+                        .stage_popover_state
+                        .confirm
+                        .as_ref()
+                        .is_some_and(|confirm| confirm.confirm_focused);
+                    if confirm_focused {
+                        self.accept_stage_popover_confirm(window, cx);
+                    } else {
+                        self.cancel_stage_popover_confirm(cx);
+                    }
+                    true
+                }
+                _ => false,
+            };
+        }
         if self.stage_popover_state.inline_reason.is_some() {
             if key == "escape" {
                 self.cancel_stage_reason_inline(window, cx);
@@ -916,10 +1085,20 @@ impl WorkspaceView {
                     (current_index + len - 1) % len
                 };
                 self.stage_popover_state.focus_index = next;
+                self.stage_popover_state.keyboard_jump_start = true;
                 cx.notify();
                 true
             }
             "left" | "right" => {
+                if matches!(
+                    actions.get(current_index),
+                    Some(StagePopoverAction::JumpTo { .. })
+                ) {
+                    self.stage_popover_state.keyboard_jump_start =
+                        !self.stage_popover_state.keyboard_jump_start;
+                    cx.notify();
+                    return true;
+                }
                 let top_indices: Vec<usize> = actions
                     .iter()
                     .enumerate()
@@ -939,6 +1118,15 @@ impl WorkspaceView {
             }
             "enter" | "space" => {
                 if let Some(action) = actions.get(current_index).copied() {
+                    let action = match action {
+                        StagePopoverAction::JumpTo {
+                            target_stage_id, ..
+                        } => StagePopoverAction::JumpTo {
+                            target_stage_id,
+                            start_immediately: self.stage_popover_state.keyboard_jump_start,
+                        },
+                        other => other,
+                    };
                     self.trigger_stage_popover_action(task.id, action, window, cx);
                 }
                 true
@@ -954,9 +1142,8 @@ impl WorkspaceView {
         if was_stage {
             self.set_active_dropdown(None);
             window.focus(&self.focus_handle, cx);
-        } else {
-            self.stage_popover_state.reset();
         }
+        self.stage_popover_state.reset();
     }
 
     fn begin_stage_reason_input(
@@ -1048,6 +1235,9 @@ impl WorkspaceView {
         start_immediately: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.pending_stage_tasks.contains(&task_id) {
+            return;
+        }
         self.set_active_dropdown(None);
         self.apply_stage_action_async(
             task_id,

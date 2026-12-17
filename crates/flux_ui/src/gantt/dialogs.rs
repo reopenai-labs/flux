@@ -79,10 +79,6 @@ pub(crate) fn render_confirm_dialog(
     let message = dialog.message.clone();
     let confirm_label = dialog.confirm_label.clone();
     let destructive = dialog.destructive;
-    let secondary = dialog
-        .secondary_label
-        .clone()
-        .filter(|_| dialog.secondary_action.is_some());
     let primary_bg = if destructive {
         theme.danger
     } else {
@@ -183,41 +179,6 @@ pub(crate) fn render_confirm_dialog(
                                     )
                                     .child("取消"),
                             )
-                            .when_some(secondary, |el, secondary_label| {
-                                el.child(
-                                    div()
-                                        .id("confirm-secondary-btn")
-                                        .h(px(28.0))
-                                        .px_3()
-                                        .flex()
-                                        .items_center()
-                                        .rounded(px(7.0))
-                                        .border_1()
-                                        .border_color(if focus == ConfirmButton::Secondary {
-                                            theme.accent
-                                        } else {
-                                            theme.border
-                                        })
-                                        .bg(theme.surface)
-                                        .text_size(theme.font_px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(theme.surface_hover))
-                                        .active(move |s| s.bg(theme.surface_active))
-                                        .when(focus == ConfirmButton::Secondary, |el| {
-                                            el.shadow(focus_ring(theme))
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _event, _window, cx| {
-                                                cx.stop_propagation();
-                                                this.accept_secondary_confirm_dialog(cx);
-                                            }),
-                                        )
-                                        .child(secondary_label),
-                                )
-                            })
                             .child(
                                 div()
                                     .id("confirm-accept-btn")

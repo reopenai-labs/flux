@@ -6,8 +6,9 @@ use std::sync::Arc;
 use flux_config::{AppConfig, AppState};
 use flux_core::{
     AppPaths, CivilDate, NewTask, Project, ProjectId, ProjectTaskSummary, StageAction, StageId,
-    StageKey, Task, TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStatus, UpdateStage,
-    UpdateStagePlan, UpdateStageWait, UpdateTask, WorkCalendar, WorkdayOverride,
+    StageKey, StageState, Task, TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStage,
+    TaskStatus, UpdateStage, UpdateStagePlan, UpdateStageWait, UpdateTask, WorkCalendar,
+    WorkdayOverride,
 };
 use flux_storage::{CalendarRepository, CalendarSyncState, ProjectRepository, TaskRepository};
 use gpui::{
@@ -435,27 +436,12 @@ pub(crate) struct StageDragState {
 
 /// Destructive action awaiting confirmation.
 #[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum ConfirmAction {
     DeleteProject(ProjectId),
     DeleteTask(TaskId),
     DeleteTasks(Vec<TaskId>),
-    DeleteStage {
-        task_id: TaskId,
-        stage_id: StageId,
-    },
-    RollbackStage {
-        task_id: TaskId,
-        target_stage_id: StageId,
-    },
-    ResetStage {
-        task_id: TaskId,
-        stage_id: StageId,
-    },
-    JumpToStage {
-        task_id: TaskId,
-        target_stage_id: StageId,
-        start_immediately: bool,
-    },
+    DeleteStage { task_id: TaskId, stage_id: StageId },
 }
 
 /// Modal confirmation dialog shown before irreversible or branching operations.
@@ -464,8 +450,6 @@ pub(crate) struct ConfirmDialog {
     pub title: String,
     pub message: String,
     pub confirm_label: String,
-    pub secondary_label: Option<String>,
-    pub secondary_action: Option<ConfirmAction>,
     pub destructive: bool,
     pub action: ConfirmAction,
 }
@@ -474,7 +458,6 @@ pub(crate) struct ConfirmDialog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfirmButton {
     Cancel,
-    Secondary,
     Confirm,
 }
 
@@ -507,6 +490,7 @@ pub(crate) enum StagePopoverAction {
     },
     JumpTo {
         target_stage_id: StageId,
+        start_immediately: bool,
     },
     RollbackTo {
         target_stage_id: StageId,
@@ -544,17 +528,51 @@ pub(crate) struct StageReasonInput {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Compact in-popover confirmation for destructive stage actions.
+#[derive(Debug, Clone)]
+pub(crate) struct StagePopoverConfirm {
+    pub task_id: TaskId,
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub action: StagePopoverConfirmAction,
+    /// Defaults to `false`, focusing "取消" to guard against accidental Enter.
+    pub confirm_focused: bool,
+}
+
+/// Destructive action confirmed inside the stage popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagePopoverConfirmAction {
+    RollbackTo { target_stage_id: StageId },
+    ResetStage { stage_id: StageId },
+}
+
 /// Transient state of the single-layer stage popover.
-#[derive(Default)]
 pub(crate) struct StagePopoverState {
     pub focus_index: usize,
     pub inline_reason: Option<StageReasonInput>,
+    pub confirm: Option<StagePopoverConfirm>,
+    /// Keyboard sub-mode while focused on a `JumpTo` row; `true` means start immediately.
+    pub keyboard_jump_start: bool,
+}
+
+impl Default for StagePopoverState {
+    fn default() -> Self {
+        Self {
+            focus_index: 0,
+            inline_reason: None,
+            confirm: None,
+            keyboard_jump_start: true,
+        }
+    }
 }
 
 impl StagePopoverState {
     pub(crate) fn reset(&mut self) {
         self.focus_index = 0;
         self.inline_reason = None;
+        self.confirm = None;
+        self.keyboard_jump_start = true;
     }
 }
 
@@ -642,6 +660,7 @@ pub struct WorkspaceView {
     pub(crate) calendar_name_input: Entity<TextInput>,
     pub(crate) calendar_url_input: Entity<TextInput>,
     pub(crate) calendar_editing_id: Option<String>,
+    pub(crate) calendar_adding: bool,
     pub(crate) calendar_form_error: Option<String>,
     pub(crate) calendar_syncing: bool,
     pub(crate) calendar_resync_pending: bool,
@@ -733,6 +752,18 @@ fn update_payload_from(task: &Task) -> UpdateTask {
         end_date: task.end_date,
         status: task.status,
     }
+}
+
+/// Whether jumping away from `current` leaves a previous completed stage in the
+/// pipeline, meaning the target stage will enter `Waiting` instead of `NotStarted`.
+pub(crate) fn jump_waits_after(task: &Task, current: &TaskStage) -> bool {
+    if current.state() == StageState::InProgress {
+        return true;
+    }
+    let current_key = current.order_key();
+    task.stages
+        .iter()
+        .any(|stage| stage.order_key() < current_key && stage.state() == StageState::Done)
 }
 
 fn compute_default_left_date(today: CivilDate, earliest_start: Option<CivilDate>) -> CivilDate {

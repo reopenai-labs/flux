@@ -214,6 +214,16 @@ impl WorkspaceView {
         self.calendar_form_error = None;
     }
 
+    /// Enters the inline add-calendar mode, clearing any edit state.
+    pub(crate) fn begin_add_calendar(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.calendar_editing_id = None;
+        self.calendar_adding = true;
+        self.reset_calendar_form(cx);
+        let focus_handle = self.calendar_name_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
     /// Enters edit mode for an existing calendar subscription, prefilling the form.
     pub(crate) fn begin_edit_calendar_subscription(
         &mut self,
@@ -221,6 +231,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.calendar_adding = false;
         let Some(subscription) = self
             .config
             .calendar_subscriptions
@@ -241,16 +252,18 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Cancels the current calendar subscription edit without changing config.
-    pub(crate) fn cancel_calendar_subscription_edit(&mut self, cx: &mut Context<'_, Self>) {
-        if self.calendar_editing_id.take().is_some() {
-            self.reset_calendar_form(cx);
+    /// Cancels the current calendar add/edit mode without changing config.
+    pub(crate) fn cancel_calendar_edit(&mut self, cx: &mut Context<'_, Self>) {
+        let had_mode = self.calendar_editing_id.take().is_some() || self.calendar_adding;
+        self.calendar_adding = false;
+        self.reset_calendar_form(cx);
+        if had_mode {
             cx.notify();
         }
     }
 
     /// Adds a calendar subscription, or saves the currently edited one.
-    pub(crate) fn add_calendar_subscription(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn submit_calendar_form(&mut self, cx: &mut Context<'_, Self>) {
         let name = self.calendar_name_input.read(cx).value().trim().to_string();
         let url = self.calendar_url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
@@ -271,6 +284,7 @@ impl WorkspaceView {
                 .position(|subscription| subscription.id == editing_id)
             else {
                 self.calendar_editing_id = None;
+                self.calendar_adding = false;
                 self.reset_calendar_form(cx);
                 self.calendar_form_error = Some("要编辑的日历不存在".into());
                 cx.notify();
@@ -286,6 +300,7 @@ impl WorkspaceView {
                 .url
                 .clone_from(&url);
             self.calendar_editing_id = None;
+            self.calendar_adding = false;
             self.reset_calendar_form(cx);
             self.persist_config(cx);
             if url_changed {
@@ -309,6 +324,7 @@ impl WorkspaceView {
         self.config
             .calendar_subscriptions
             .push(CalendarSubscription::new(id, name, url));
+        self.calendar_adding = false;
         self.reset_calendar_form(cx);
         self.persist_config(cx);
         self.sync_calendars(true, cx);
@@ -377,6 +393,7 @@ impl WorkspaceView {
             .retain(|subscription| subscription.id != id);
         if self.calendar_editing_id.as_deref() == Some(id.as_str()) {
             self.calendar_editing_id = None;
+            self.calendar_adding = false;
             self.reset_calendar_form(cx);
         }
         self.calendar_sync_states.remove(&id);

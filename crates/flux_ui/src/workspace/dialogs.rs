@@ -2,12 +2,8 @@ use super::ConfirmAction;
 use super::ConfirmButton;
 use super::ConfirmDialog;
 use super::WorkspaceView;
-use flux_core::MilestoneKey;
 use flux_core::ProjectId;
 use flux_core::StageAction;
-use flux_core::StageId;
-use flux_core::StageKey;
-use flux_core::StageState;
 use flux_core::TaskId;
 use gpui::Context;
 use gpui::KeyDownEvent;
@@ -40,8 +36,6 @@ impl WorkspaceView {
                 title: "删除项目".into(),
                 message,
                 confirm_label: "删除项目".into(),
-                secondary_label: None,
-                secondary_action: None,
                 destructive: true,
                 action: ConfirmAction::DeleteProject(project_id),
             },
@@ -68,8 +62,6 @@ impl WorkspaceView {
                 title: "删除任务".into(),
                 message,
                 confirm_label: "删除任务".into(),
-                secondary_label: None,
-                secondary_action: None,
                 destructive: true,
                 action: ConfirmAction::DeleteTask(task_id),
             },
@@ -118,8 +110,6 @@ impl WorkspaceView {
                 title,
                 message,
                 confirm_label,
-                secondary_label: None,
-                secondary_action: None,
                 destructive: true,
                 action: ConfirmAction::DeleteTasks(selected_ids),
             },
@@ -156,214 +146,8 @@ impl WorkspaceView {
                     "将清空任务「{task_title}」中「{stage_label}」阶段的进度，可在阶段面板中恢复为未开始。"
                 ),
                 confirm_label: "跳过阶段".into(),
-                secondary_label: None,
-                secondary_action: None,
                 destructive: true,
                 action: ConfirmAction::DeleteStage { task_id, stage_id },
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn request_rollback_to_task_stage(
-        &mut self,
-        task_id: TaskId,
-        target_stage_id: StageId,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
-            return;
-        };
-        let Some(target) = task.stages.iter().find(|stage| stage.id == target_stage_id) else {
-            return;
-        };
-        let target_key = (target.sort_order, target.id.as_i64());
-        let is_restore = target.state() == StageState::Skipped;
-        let target_label = target.stage_key.label();
-        let mut details: Vec<String> = Vec::new();
-        let cleared_labels: Vec<&str> = task
-            .stages
-            .iter()
-            .filter(|stage| {
-                let key = (stage.sort_order, stage.id.as_i64());
-                key > target_key && stage.state() != StageState::NotStarted
-            })
-            .map(|stage| stage.stage_key.label())
-            .collect();
-        if !cleared_labels.is_empty() {
-            details.push(format!(
-                "将清空后续阶段「{}」的进度",
-                cleared_labels.join("、")
-            ));
-        }
-        let cleared_milestones: Vec<&str> = MilestoneKey::ALL
-            .iter()
-            .copied()
-            .filter(|milestone| {
-                let stage_key = match milestone {
-                    MilestoneKey::TestSubmit => StageKey::Dev,
-                    MilestoneKey::UatDelivery => StageKey::Test,
-                    MilestoneKey::Release => StageKey::Release,
-                };
-                task.stages.iter().any(|stage| {
-                    let key = (stage.sort_order, stage.id.as_i64());
-                    stage.stage_key == stage_key
-                        && stage.state() == StageState::Done
-                        && (stage.id == target.id || key > target_key)
-                })
-            })
-            .map(flux_core::MilestoneKey::label)
-            .collect();
-        if !cleared_milestones.is_empty() {
-            details.push(format!("并重置里程碑「{}」", cleared_milestones.join("、")));
-        }
-        details.push("此操作无法撤销。".into());
-        let title = if is_restore {
-            format!("恢复「{target_label}」？")
-        } else {
-            format!("回退到「{target_label}」？")
-        };
-        let confirm_label = if is_restore {
-            "恢复阶段"
-        } else {
-            "回退阶段"
-        };
-        self.open_confirm_dialog(
-            ConfirmDialog {
-                title,
-                message: details.join("，"),
-                confirm_label: confirm_label.into(),
-                secondary_label: None,
-                secondary_action: None,
-                destructive: true,
-                action: ConfirmAction::RollbackStage {
-                    task_id,
-                    target_stage_id,
-                },
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn request_reset_task_stage(
-        &mut self,
-        task_id: TaskId,
-        stage_id: StageId,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
-            return;
-        };
-        let Some(stage) = task.stages.iter().find(|stage| stage.id == stage_id) else {
-            return;
-        };
-        let has_previous_done = task.has_previous_done(stage);
-        let label = stage.stage_key.label();
-        let (title, message, confirm_label) = if has_previous_done {
-            (
-                format!("撤回「{label}」开始？"),
-                "将清空开始日期并恢复为等待中，此操作无法撤销。",
-                "撤回开始",
-            )
-        } else {
-            (
-                format!("重置「{label}」为未开始？"),
-                "当前进度将丢失，此操作无法撤销。",
-                "重置为未开始",
-            )
-        };
-        self.open_confirm_dialog(
-            ConfirmDialog {
-                title,
-                message: message.into(),
-                confirm_label: confirm_label.into(),
-                secondary_label: None,
-                secondary_action: None,
-                destructive: true,
-                action: ConfirmAction::ResetStage { task_id, stage_id },
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn request_jump_to_task_stage(
-        &mut self,
-        task_id: TaskId,
-        target_stage_id: StageId,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
-            return;
-        };
-        let Some(current) = task.current_stage() else {
-            return;
-        };
-        let Some(target) = task.stages.iter().find(|stage| stage.id == target_stage_id) else {
-            return;
-        };
-        let current_key = (current.sort_order, current.id.as_i64());
-        let target_key = (target.sort_order, target.id.as_i64());
-        let intermediate: Vec<&str> = task
-            .stages
-            .iter()
-            .filter(|stage| {
-                let key = (stage.sort_order, stage.id.as_i64());
-                key > current_key
-                    && key < target_key
-                    && !matches!(stage.state(), StageState::Done | StageState::Skipped)
-            })
-            .map(|stage| stage.stage_key.label())
-            .collect();
-        let current_label = current.stage_key.label();
-        let target_label = target.stage_key.label();
-        let message = if current.state() == StageState::InProgress {
-            let skipped = if intermediate.is_empty() {
-                String::new()
-            } else {
-                format!("、跳过「{}」", intermediate.join("、"))
-            };
-            format!("将完成「{current_label}」{skipped}，并推进到「{target_label}」。")
-        } else {
-            let skipped = if intermediate.is_empty() {
-                String::new()
-            } else {
-                format!("、「{}」", intermediate.join("、"))
-            };
-            format!("将跳过「{current_label}」{skipped}，并推进到「{target_label}」。")
-        };
-        let waits_after_jump = current.state() == StageState::InProgress
-            || task.stages.iter().any(|stage| {
-                let key = (stage.sort_order, stage.id.as_i64());
-                key < current_key && stage.state() == StageState::Done
-            });
-        let secondary_label = if waits_after_jump {
-            format!("等待「{target_label}」")
-        } else {
-            "暂不开始".to_string()
-        };
-        self.open_confirm_dialog(
-            ConfirmDialog {
-                title: format!("跳至「{target_label}」阶段？"),
-                message,
-                confirm_label: format!("开始「{target_label}」"),
-                secondary_label: Some(secondary_label),
-                secondary_action: Some(ConfirmAction::JumpToStage {
-                    task_id,
-                    target_stage_id,
-                    start_immediately: false,
-                }),
-                destructive: false,
-                action: ConfirmAction::JumpToStage {
-                    task_id,
-                    target_stage_id,
-                    start_immediately: true,
-                },
             },
             window,
             cx,
@@ -404,17 +188,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(crate) fn accept_secondary_confirm_dialog(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(dialog) = self.take_confirm_dialog() else {
-            return;
-        };
-        self.confirm_focus = ConfirmButton::Confirm;
-        if let Some(action) = dialog.secondary_action {
-            self.perform_confirm_action(action, cx);
-        }
-        cx.notify();
-    }
-
     fn perform_confirm_action(&mut self, action: ConfirmAction, cx: &mut Context<'_, Self>) {
         match action {
             ConfirmAction::DeleteProject(project_id) => self.delete_project(project_id, cx),
@@ -430,18 +203,6 @@ impl WorkspaceView {
                     self.apply_stage_action_async(task_id, StageAction::Delete { stage_id }, cx);
                 }
             }
-            ConfirmAction::RollbackStage {
-                task_id,
-                target_stage_id,
-            } => self.rollback_to_task_stage(task_id, target_stage_id, cx),
-            ConfirmAction::ResetStage { task_id, stage_id } => {
-                self.reset_current_task_stage(task_id, stage_id, cx);
-            }
-            ConfirmAction::JumpToStage {
-                task_id,
-                target_stage_id,
-                start_immediately,
-            } => self.jump_to_task_stage(task_id, target_stage_id, start_immediately, cx),
         }
     }
 
@@ -454,9 +215,6 @@ impl WorkspaceView {
         event: &KeyDownEvent,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        let has_secondary = self.confirm_dialog().is_some_and(|dialog| {
-            dialog.secondary_label.is_some() && dialog.secondary_action.is_some()
-        });
         if self.confirm_dialog().is_none() {
             return false;
         }
@@ -470,7 +228,6 @@ impl WorkspaceView {
             "enter" if !modifiers.modified() => {
                 match self.confirm_focus {
                     ConfirmButton::Cancel => self.cancel_confirm_dialog(cx),
-                    ConfirmButton::Secondary => self.accept_secondary_confirm_dialog(cx),
                     ConfirmButton::Confirm => self.accept_confirm_dialog(cx),
                 }
                 true
@@ -481,28 +238,19 @@ impl WorkspaceView {
                     && !modifiers.platform
                     && !modifiers.function =>
             {
-                self.cycle_confirm_focus(!modifiers.shift, has_secondary, cx);
+                self.cycle_confirm_focus(!modifiers.shift, cx);
                 true
             }
             "left" | "right" if !modifiers.modified() => {
-                self.cycle_confirm_focus(key == "right", has_secondary, cx);
+                self.cycle_confirm_focus(key == "right", cx);
                 true
             }
             _ => false,
         }
     }
 
-    fn cycle_confirm_focus(
-        &mut self,
-        forward: bool,
-        has_secondary: bool,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let mut order = vec![ConfirmButton::Cancel];
-        if has_secondary {
-            order.push(ConfirmButton::Secondary);
-        }
-        order.push(ConfirmButton::Confirm);
+    fn cycle_confirm_focus(&mut self, forward: bool, cx: &mut Context<'_, Self>) {
+        let order = [ConfirmButton::Cancel, ConfirmButton::Confirm];
         let len = order.len();
         let current = order
             .iter()

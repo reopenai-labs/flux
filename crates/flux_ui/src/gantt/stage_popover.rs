@@ -1,6 +1,8 @@
 use crate::Theme;
-use crate::workspace::{ActiveDropdown, StagePopoverAction, StageReasonInput, WorkspaceView};
-use flux_core::{CivilDate, StageState, Task, TaskId, TaskStage};
+use crate::workspace::{
+    ActiveDropdown, StagePopoverAction, StagePopoverConfirm, StageReasonInput, WorkspaceView,
+};
+use flux_core::{CivilDate, StageId, StageState, Task, TaskId, TaskStage};
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, SharedString, Stateful,
     anchored, deferred, div, point, prelude::*, px,
@@ -18,6 +20,122 @@ fn panel_title(title: &'static str, theme: Theme) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.text_muted)
         .child(title)
+}
+
+fn confirm_focus_ring(theme: Theme) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: theme.accent.opacity(0.38),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(1.5),
+        inset: false,
+    }]
+}
+
+fn render_stage_confirm_card(
+    confirm: &StagePopoverConfirm,
+    raw_id: u64,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Stateful<Div> {
+    let cancel_focused = !confirm.confirm_focused;
+    div()
+        .id(("stage-popover-confirm", raw_id))
+        .w(px(292.0))
+        .p_2p5()
+        .rounded(px(10.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .text_size(theme.font_px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(confirm.title.clone()),
+        )
+        .child(
+            div()
+                .text_size(theme.font_px(12.0))
+                .text_color(theme.text_secondary)
+                .child(confirm.message.clone()),
+        )
+        .child(
+            div()
+                .pt_1()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id(("stage-popover-confirm-cancel", raw_id))
+                        .h(px(28.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.0))
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(if cancel_focused {
+                            theme.accent
+                        } else {
+                            theme.border
+                        })
+                        .text_size(theme.font_px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(move |s| s.bg(theme.surface_active))
+                        .when(cancel_focused, |el| el.shadow(confirm_focus_ring(theme)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.cancel_stage_popover_confirm(cx);
+                            }),
+                        )
+                        .child("取消"),
+                )
+                .child(
+                    div()
+                        .id(("stage-popover-confirm-accept", raw_id))
+                        .h(px(28.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.0))
+                        .bg(theme.danger)
+                        .text_size(theme.font_px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.on_accent)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.danger.opacity(0.86)))
+                        .active(move |s| s.bg(theme.danger.opacity(0.78)))
+                        .when(confirm.confirm_focused, |el| {
+                            el.shadow(confirm_focus_ring(theme))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.accept_stage_popover_confirm(window, cx);
+                            }),
+                        )
+                        .child(confirm.confirm_label.clone()),
+                ),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,6 +345,20 @@ pub(super) fn render_stage_menu(
 ) -> impl IntoElement {
     let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
+    if let Some(confirm) = view
+        .stage_popover_state
+        .confirm
+        .as_ref()
+        .filter(|confirm| confirm.task_id == task_id)
+    {
+        return deferred(
+            anchored()
+                .position(dropdown.position)
+                .snap_to_window_with_margin(px(8.0))
+                .child(render_stage_confirm_card(confirm, raw_id, theme, cx)),
+        )
+        .with_priority(1);
+    }
     let pending = view.pending_stage_tasks.contains(&task_id);
     let actions = WorkspaceView::stage_popover_actions(task);
     let inline_active = view
@@ -235,10 +367,11 @@ pub(super) fn render_stage_menu(
         .as_ref()
         .is_some_and(|inline| inline.task_id == task_id);
     let focus_index = view.stage_popover_state.focus_index;
+    let keyboard_jump_start = view.stage_popover_state.keyboard_jump_start;
 
     let mut panel = div()
         .id(("stage-popover", raw_id))
-        .w(px(272.0))
+        .w(px(292.0))
         .p_1()
         .rounded(px(10.0))
         .bg(theme.surface_elevated)
@@ -435,6 +568,15 @@ pub(super) fn render_stage_menu(
     let mut sorted: Vec<&TaskStage> = task.stages.iter().collect();
     sorted.sort_by_key(|stage| stage.order_key());
     let current_id = current.map(|stage| stage.id);
+    let waits_after_jump =
+        current.is_some_and(|current| crate::workspace::jump_waits_after(task, current));
+    let focused_jump_target = actions.get(focus_index).and_then(|action| match action {
+        StagePopoverAction::JumpTo {
+            target_stage_id, ..
+        } => Some(*target_stage_id),
+        _ => None,
+    });
+    let jump_actions_width = f32::from(theme.font_px(11.5)) * 6.0 + 46.0;
     let today = CivilDate::today();
     let calendar = view.calendar.as_ref();
     for (idx, stage) in sorted.iter().enumerate() {
@@ -466,14 +608,14 @@ pub(super) fn render_stage_menu(
             StageState::Done => theme.success,
             StageState::Skipped | StageState::NotStarted => theme.text_muted,
         };
-        let row_key = raw_id
-            .saturating_mul(100)
-            .saturating_add(u64::try_from(idx).unwrap_or(0));
         let label_color = if state == StageState::Skipped {
             theme.text_muted
         } else {
             theme.text_primary
         };
+        let row_key = raw_id
+            .saturating_mul(100)
+            .saturating_add(u64::try_from(idx).unwrap_or(0));
         let mut label = div()
             .relative()
             .text_size(theme.font_px(12.5))
@@ -497,43 +639,11 @@ pub(super) fn render_stage_menu(
         let rollback_action = StagePopoverAction::RollbackTo {
             target_stage_id: stage_id,
         };
-        let jump_action = StagePopoverAction::JumpTo {
-            target_stage_id: stage_id,
-        };
-        let tail = if actions.contains(&rollback_action) {
-            Some((
-                rollback_action,
-                if state == StageState::Skipped {
-                    "恢复"
-                } else {
-                    "回退"
-                },
-            ))
-        } else if actions.contains(&jump_action) {
-            Some((jump_action, "跳至 ›"))
-        } else {
-            None
-        };
-        let tail_button = tail.map(|(action, tail_label)| {
-            let focused = action_index(&actions, action) == Some(focus_index);
-            let prefix = if action == rollback_action {
-                "stage-row-rollback"
-            } else {
-                "stage-row-jump"
-            };
-            tail_action_button(
-                prefix,
-                row_key,
-                tail_label.into(),
-                action,
-                task_id,
-                focused,
-                pending,
-                theme,
-                cx,
-            )
-        });
-        let row = div()
+        let is_jumpable = has_jump_action(&actions, stage_id);
+        let is_jump_focused = focused_jump_target == Some(stage_id);
+        let row_group: SharedString = format!("stage-jump-row-{row_key}").into();
+
+        let mut row = div()
             .id(("stage-popover-row", row_key))
             .h(px(30.0))
             .px_2()
@@ -542,6 +652,31 @@ pub(super) fn render_stage_menu(
             .items_center()
             .gap_1p5()
             .when(is_current, |el| el.bg(theme.surface_hover))
+            .when(is_jump_focused, |el| el.bg(theme.surface_hover));
+        if is_jumpable {
+            row = row
+                .group(row_group.clone())
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        if !this.pending_stage_tasks.contains(&task_id) {
+                            this.trigger_stage_popover_action(
+                                task_id,
+                                StagePopoverAction::JumpTo {
+                                    target_stage_id: stage_id,
+                                    start_immediately: true,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+                );
+        }
+        row = row
             .child(
                 div()
                     .w(px(14.0))
@@ -552,8 +687,145 @@ pub(super) fn render_stage_menu(
                     .child(icon),
             )
             .child(label)
-            .child(div().flex_1())
-            .child(
+            .child(div().flex_1());
+
+        if is_jumpable {
+            let secondary_label = if waits_after_jump {
+                "等待"
+            } else {
+                "暂不开始"
+            };
+            let secondary_selected = is_jump_focused && !keyboard_jump_start;
+            let secondary_button = div()
+                .id(("stage-row-jump-wait", row_key))
+                .h(px(22.0))
+                .px_2()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .border_1()
+                .border_color(if secondary_selected {
+                    theme.accent
+                } else {
+                    theme.border
+                })
+                .bg(if secondary_selected {
+                    theme.surface_hover
+                } else {
+                    theme.surface
+                })
+                .text_size(theme.font_px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if secondary_selected {
+                    theme.accent_text
+                } else {
+                    theme.text_secondary
+                })
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(theme.surface_hover)
+                        .border_color(theme.accent)
+                        .text_color(theme.accent_text)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        if !this.pending_stage_tasks.contains(&task_id) {
+                            this.trigger_stage_popover_action(
+                                task_id,
+                                StagePopoverAction::JumpTo {
+                                    target_stage_id: stage_id,
+                                    start_immediately: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+                )
+                .child(secondary_label);
+            let primary_button = div()
+                .id(("stage-row-jump-start", row_key))
+                .h(px(22.0))
+                .px_2p5()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .border_1()
+                .border_color(theme.accent_fill)
+                .bg(theme.accent_fill)
+                .text_size(theme.font_px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.on_accent)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.accent_fill_hover))
+                .active(move |s| s.bg(theme.accent_fill_active))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        if !this.pending_stage_tasks.contains(&task_id) {
+                            this.trigger_stage_popover_action(
+                                task_id,
+                                StagePopoverAction::JumpTo {
+                                    target_stage_id: stage_id,
+                                    start_immediately: true,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+                )
+                .child("开始");
+            let mut status_layer = div()
+                .text_size(theme.font_px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .whitespace_nowrap()
+                .child("未开始");
+            status_layer = if is_jump_focused {
+                status_layer.opacity(0.0)
+            } else {
+                status_layer
+                    .opacity(1.0)
+                    .group_hover(row_group.clone(), |s| s.opacity(0.0))
+            };
+            let mut actions_layer = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .child(secondary_button)
+                .child(primary_button);
+            actions_layer = if is_jump_focused {
+                actions_layer.opacity(1.0)
+            } else {
+                actions_layer
+                    .opacity(0.0)
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+            };
+            row = row.child(
+                div()
+                    .relative()
+                    .w(px(jump_actions_width))
+                    .h(px(22.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(status_layer)
+                    .child(actions_layer),
+            );
+        } else {
+            row = row.child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
@@ -561,8 +833,29 @@ pub(super) fn render_stage_menu(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(status_color)
                     .child(status_text),
-            )
-            .child(
+            );
+            let tail_button = if actions.contains(&rollback_action) {
+                let tail_label = if state == StageState::Skipped {
+                    "恢复"
+                } else {
+                    "回退"
+                };
+                let focused = action_index(&actions, rollback_action) == Some(focus_index);
+                Some(tail_action_button(
+                    "stage-row-rollback",
+                    row_key,
+                    tail_label.into(),
+                    rollback_action,
+                    task_id,
+                    focused,
+                    pending,
+                    theme,
+                    cx,
+                ))
+            } else {
+                None
+            };
+            row = row.child(
                 div()
                     .w(px(46.0))
                     .flex_shrink_0()
@@ -571,6 +864,7 @@ pub(super) fn render_stage_menu(
                     .justify_end()
                     .when_some(tail_button, gpui::ParentElement::child),
             );
+        }
         panel = panel.child(row);
     }
 
@@ -641,4 +935,13 @@ pub(super) fn render_stage_menu(
             .child(panel),
     )
     .with_priority(1)
+}
+
+fn has_jump_action(actions: &[StagePopoverAction], stage_id: StageId) -> bool {
+    actions.iter().any(|action| {
+        matches!(
+            action,
+            StagePopoverAction::JumpTo { target_stage_id, .. } if *target_stage_id == stage_id
+        )
+    })
 }

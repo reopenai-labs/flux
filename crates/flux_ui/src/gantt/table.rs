@@ -1,7 +1,7 @@
 use super::date_picker::{DatePickerCellProps, render_date_picker_cell};
 use super::layout::{
     COLUMN_HEADERS, DragColumnPreview, DragGroupPreview, DragTaskPreview, GROUP_HEADER_HEIGHT,
-    GROUP_MARGIN_Y, ROW_HEIGHT, group_box_height,
+    GROUP_MARGIN_Y, H_SCROLLBAR_HEIGHT, H_SCROLLBAR_THUMB_HEIGHT, ROW_HEIGHT, group_box_height,
 };
 use super::stage_popover::render_stage_menu;
 use crate::Theme;
@@ -30,7 +30,7 @@ pub(super) fn render_table_horizontal_scrollbar(
     let thumb_left = (current_scroll / max_scroll) * (track_w - thumb_w);
 
     div()
-        .h(px(14.0))
+        .h(px(H_SCROLLBAR_HEIGHT))
         .w_full()
         .px_1()
         .flex_shrink_0()
@@ -46,28 +46,32 @@ pub(super) fn render_table_horizontal_scrollbar(
             }),
         )
         .child(
-            div().relative().w(px(track_w)).h(px(8.0)).child(
-                div()
-                    .id("table-h-scrollbar-thumb")
-                    .absolute()
-                    .top_0()
-                    .left(px(thumb_left))
-                    .w(px(thumb_w))
-                    .h(px(8.0))
-                    .rounded_full()
-                    .bg(theme.text_muted.opacity(0.45))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.text_muted.opacity(0.75)))
-                    .active(move |s| s.bg(theme.text_secondary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            let start_x: f32 = event.position.x.into();
-                            this.start_table_scrollbar_drag(start_x, cx);
-                        }),
-                    ),
-            ),
+            div()
+                .relative()
+                .w(px(track_w))
+                .h(px(H_SCROLLBAR_THUMB_HEIGHT))
+                .child(
+                    div()
+                        .id("table-h-scrollbar-thumb")
+                        .absolute()
+                        .top_0()
+                        .left(px(thumb_left))
+                        .w(px(thumb_w))
+                        .h(px(H_SCROLLBAR_THUMB_HEIGHT))
+                        .rounded_full()
+                        .bg(theme.text_muted.opacity(0.5))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.text_muted.opacity(0.8)))
+                        .active(move |s| s.bg(theme.text_secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                let start_x: f32 = event.position.x.into();
+                                this.start_table_scrollbar_drag(start_x, cx);
+                            }),
+                        ),
+                ),
         )
 }
 
@@ -241,6 +245,7 @@ pub(super) fn render_table_group_box(
         .relative()
         .h(px(GROUP_HEADER_HEIGHT))
         .w_full()
+        .flex_shrink_0()
         .pr_2()
         .flex()
         .items_center()
@@ -371,6 +376,9 @@ pub(super) fn render_table_group_box(
                 .into_any_element()
         });
 
+    let last_task_selected = tasks
+        .last()
+        .is_some_and(|task| view.selected_task_id == Some(task.id));
     div()
         .my(px(GROUP_MARGIN_Y))
         .h(px(box_height))
@@ -380,10 +388,6 @@ pub(super) fn render_table_group_box(
         .rounded_l(px(4.0))
         .overflow_hidden()
         .bg(group_color.opacity(0.018))
-        .border_t_1()
-        .border_b_1()
-        .border_l_1()
-        .border_color(frame_border)
         .flex()
         .flex_col()
         .child(
@@ -410,6 +414,28 @@ pub(super) fn render_table_group_box(
                 cx,
             )
         }))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(1.0))
+                .bg(frame_border),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(1.0))
+                .bg(if last_task_selected {
+                    theme.accent.opacity(0.4)
+                } else {
+                    frame_border
+                }),
+        )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -453,7 +479,7 @@ pub(super) fn render_task_table_row(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .when(!hide_bottom_border, |el| {
+        .when(!hide_bottom_border || is_selected, |el| {
             el.border_b_1().border_color(if is_selected {
                 theme.accent.opacity(0.4)
             } else {

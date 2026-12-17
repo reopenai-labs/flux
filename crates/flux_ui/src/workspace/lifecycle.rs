@@ -159,6 +159,7 @@ impl WorkspaceView {
             calendar_name_input,
             calendar_url_input,
             calendar_editing_id: None,
+            calendar_adding: false,
             calendar_form_error: None,
             calendar_syncing: false,
             calendar_resync_pending: false,
@@ -460,6 +461,7 @@ impl WorkspaceView {
         self.hovered_expected_stage = None;
         self.active_overlay = None;
         self.active_drag = None;
+        self.stage_popover_state.reset();
         self.confirm_dialog = None;
         self.confirm_focus = super::ConfirmButton::Confirm;
         self.project_form = None;

@@ -1,8 +1,11 @@
 use crate::Theme;
 use crate::workspace::{DraggedGroup, DraggedTask, WorkspaceView};
-use flux_core::{CivilDate, DayKind, Project, ProjectId, TaskId, WorkScope};
+use flux_core::{
+    CivilDate, DayKind, Project, ProjectId, StageKey, StageState, Task, TaskId, TaskStatus,
+    WorkScope,
+};
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, Hsla, MouseButton, SharedString, Window,
+    BoxShadow, Context, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, Window,
     WindowControlArea, canvas, div, img, point, prelude::*, px, rgb, svg,
 };
 use std::collections::HashSet;
@@ -25,9 +28,9 @@ use dialogs::{
     render_status_banner,
 };
 use layout::{
-    CALENDAR_TRACK_HEIGHT, GanttBodyProps, ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx,
-    VisualBlock, blocks_total_height, build_project_release_summary, build_visual_blocks,
-    compute_visible_block_range, compute_visible_day_range, f32_from_usize,
+    CALENDAR_TRACK_HEIGHT, GanttBodyProps, H_SCROLLBAR_HEIGHT, ProjectReleaseMilestone, ROW_HEIGHT,
+    TimelineRenderCtx, VisualBlock, blocks_total_height, build_project_release_summary,
+    build_visual_blocks, compute_visible_block_range, compute_visible_day_range, f32_from_usize,
     header_height_with_track,
 };
 use menus::{
@@ -159,7 +162,7 @@ pub(crate) fn render_gantt(
     } else {
         (window_width - if reserve_traffic_lights { 64.0 } else { 0.0 }).max(320.0)
     };
-    let visible_tasks: Vec<&flux_core::Task> = gantt_cache
+    let visible_tasks: Vec<&Task> = gantt_cache
         .visible_task_indices
         .iter()
         .filter_map(|&index| view.tasks.get(index))
@@ -536,6 +539,7 @@ fn render_gantt_body(
         gantt_width,
     } = *props;
     let total_timeline_width = f32_from_usize(total_days) * day_width;
+    let visible_count = visible_tasks.len();
     let visual_blocks = build_visual_blocks(visible_tasks, &view.task_groups);
     let selected_ids: HashSet<TaskId> = view.selected_task_ids.iter().copied().collect();
     let multi_drag_payload = if view.selected_task_ids.len() > 1 {
@@ -576,16 +580,15 @@ fn render_gantt_body(
     } else {
         0.0
     };
+    let bottom_chrome_h = H_SCROLLBAR_HEIGHT + CALENDAR_TRACK_HEIGHT;
     let available_body_h =
-        (window_height - 52.0 - status_banner_h - header_h - 14.0 - CALENDAR_TRACK_HEIGHT).max(0.0);
+        (window_height - 52.0 - status_banner_h - header_h - bottom_chrome_h).max(0.0);
     let blank_rows = if filters_active {
         0
-    } else if content_height + ROW_HEIGHT + 1.0 <= available_body_h {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let fit = ((available_body_h - content_height - 1.0) / ROW_HEIGHT).floor() as usize;
-        fit
     } else {
-        4
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fit = ((available_body_h - content_height).max(0.0) / ROW_HEIGHT).ceil() as usize;
+        if fit == 0 { 4 } else { fit }
     };
     let rows_height = blocks_total_height(&visual_blocks, blank_rows);
 
@@ -617,6 +620,7 @@ fn render_gantt_body(
         timeline_scroll_left,
         timeline_viewport_width,
     );
+    let timeline_left_offset = if view.calendar_only { 0.0 } else { pane_width };
     let scroll_y = (-f32::from(view.task_v_scroll.offset().y)).max(0.0);
     let visible_blocks = compute_visible_block_range(
         &visual_blocks,
@@ -972,12 +976,11 @@ fn render_gantt_body(
                         ),
                 )
                 .when(filters_active && visible_tasks.is_empty(), |el| {
-                    let left_offset = if view.calendar_only { 0.0 } else { pane_width };
                     el.child(
                         div()
                             .absolute()
                             .top(px(40.0))
-                            .left(px(left_offset))
+                            .left(px(timeline_left_offset))
                             .right_0()
                             .flex()
                             .justify_center()
@@ -988,44 +991,86 @@ fn render_gantt_body(
                 }),
         )
         .child(
-            // Bottom horizontal scrollbar row aligned with table and timeline panes.
+            // Unified bottom container: left delivery summary, right holiday track + timeline scrollbar.
             div()
-                .h(px(14.0))
+                .h(px(CALENDAR_TRACK_HEIGHT + H_SCROLLBAR_HEIGHT))
                 .w_full()
                 .flex_shrink_0()
                 .flex()
+                .border_t_1()
+                .border_color(theme.grid_line)
                 .when(!view.calendar_only, |el| {
-                    el.child(
-                        div()
-                            .w(px(pane_width))
-                            .h_full()
-                            .flex_shrink_0()
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .child(if has_table_h_overflow {
-                                render_table_horizontal_scrollbar(
+                    let left = div()
+                        .w(px(pane_width))
+                        .h_full()
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .bg(theme.sidebar)
+                        .flex()
+                        .flex_col();
+                    let left = if has_table_h_overflow {
+                        left.child(
+                            div()
+                                .h(px(CALENDAR_TRACK_HEIGHT))
+                                .w_full()
+                                .flex_shrink_0()
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(render_bottom_track_summary(
                                     view,
-                                    pane_width,
-                                    total_cols_width,
+                                    visible_count,
                                     theme,
                                     cx,
-                                )
-                            } else {
-                                div()
-                                    .h(px(14.0))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .bg(theme.sidebar)
-                                    .border_t_1()
-                                    .border_color(theme.grid_line)
-                            }),
-                    )
+                                )),
+                        )
+                        .child(render_table_horizontal_scrollbar(
+                            view,
+                            pane_width,
+                            total_cols_width,
+                            theme,
+                            cx,
+                        ))
+                    } else {
+                        left.child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(render_bottom_track_summary(
+                                    view,
+                                    visible_count,
+                                    theme,
+                                    cx,
+                                )),
+                        )
+                    };
+                    el.child(left)
                 })
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(CALENDAR_TRACK_HEIGHT))
+                                .w_full()
+                                .flex_shrink_0()
+                                .child(render_calendar_track(
+                                    ctx,
+                                    timeline_scroll_left,
+                                    visible_days,
+                                    calendar_spans,
+                                )),
+                        )
                         .child(render_timeline_horizontal_scrollbar(
                             view,
                             total_timeline_width,
@@ -1034,13 +1079,6 @@ fn render_gantt_body(
                         )),
                 ),
         )
-        .child(render_calendar_track(
-            ctx,
-            timeline_scroll_left,
-            visible_days,
-            calendar_spans,
-            pane_width,
-        ))
         .when(!view.calendar_only, |el| {
             el.child(
                 // Soft left-edge shadow cast from the data table onto the calendar pane.
@@ -1088,6 +1126,417 @@ fn render_gantt_body(
                     ),
             )
         })
+}
+
+fn tabular_nums_features() -> gpui::FontFeatures {
+    gpui::FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgressBucket {
+    DoneReleased,
+    Uat,
+    Test,
+    Integration,
+    Dev,
+    Design,
+    NotStarted,
+}
+
+const PROGRESS_BUCKET_COUNT: usize = 7;
+
+impl ProgressBucket {
+    const ALL: [Self; PROGRESS_BUCKET_COUNT] = [
+        Self::DoneReleased,
+        Self::Uat,
+        Self::Test,
+        Self::Integration,
+        Self::Dev,
+        Self::Design,
+        Self::NotStarted,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::DoneReleased => 0,
+            Self::Uat => 1,
+            Self::Test => 2,
+            Self::Integration => 3,
+            Self::Dev => 4,
+            Self::Design => 5,
+            Self::NotStarted => 6,
+        }
+    }
+
+    fn color(self, theme: &Theme) -> Hsla {
+        match self {
+            Self::DoneReleased => theme.success,
+            Self::Uat => theme.stage_pair(StageKey::Uat).fill,
+            Self::Test => theme.stage_pair(StageKey::Test).fill,
+            Self::Integration => theme.stage_pair(StageKey::Integration).fill,
+            Self::Dev => theme.stage_pair(StageKey::Dev).fill,
+            Self::Design => theme.stage_pair(StageKey::Design).fill,
+            Self::NotStarted => theme.stage_pair(StageKey::Design).fill.opacity(0.35),
+        }
+    }
+}
+
+fn task_progress_bucket(task: &Task) -> ProgressBucket {
+    if task.stages.is_empty() {
+        return match task.status {
+            TaskStatus::Done => ProgressBucket::DoneReleased,
+            TaskStatus::Uat => ProgressBucket::Uat,
+            TaskStatus::Testing => ProgressBucket::Test,
+            TaskStatus::InProgress => ProgressBucket::Dev,
+            TaskStatus::Pending => ProgressBucket::NotStarted,
+        };
+    }
+    if matches!(task.status, TaskStatus::Done) || task.current_stage().is_none() {
+        return ProgressBucket::DoneReleased;
+    }
+    if matches!(task.status, TaskStatus::Pending) {
+        return ProgressBucket::NotStarted;
+    }
+    match task.current_stage().map(|stage| stage.stage_key) {
+        Some(StageKey::Release) | None => ProgressBucket::DoneReleased,
+        Some(StageKey::Uat) => ProgressBucket::Uat,
+        Some(StageKey::Test) => ProgressBucket::Test,
+        Some(StageKey::Integration) => ProgressBucket::Integration,
+        Some(StageKey::Dev) => ProgressBucket::Dev,
+        Some(StageKey::Design) => ProgressBucket::Design,
+    }
+}
+
+struct StatusBarStats {
+    total_tasks: usize,
+    visible_count: usize,
+    in_progress: usize,
+    waiting: usize,
+    risky_count: usize,
+    bucket_counts: [usize; PROGRESS_BUCKET_COUNT],
+}
+
+impl StatusBarStats {
+    fn compute(view: &WorkspaceView, visible_count: usize) -> Self {
+        let mut bucket_counts = [0_usize; PROGRESS_BUCKET_COUNT];
+        let mut in_progress = 0_usize;
+        let mut waiting = 0_usize;
+        let mut risky_count = 0_usize;
+        for task in &view.tasks {
+            bucket_counts[task_progress_bucket(task).index()] += 1;
+            if task.is_launch_at_risk() {
+                risky_count += 1;
+            }
+            match task.current_stage().map(flux_core::TaskStage::state) {
+                Some(StageState::InProgress) => in_progress += 1,
+                Some(StageState::Waiting) => waiting += 1,
+                Some(StageState::NotStarted | StageState::Done | StageState::Skipped) | None => {}
+            }
+        }
+        Self {
+            total_tasks: view.tasks.len(),
+            visible_count,
+            in_progress,
+            waiting,
+            risky_count,
+            bucket_counts,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn footer_text_button(
+    id: &'static str,
+    label: &'static str,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+    on_click: impl Fn(&mut WorkspaceView, &mut Window, &mut Context<'_, WorkspaceView>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(20.0))
+        .px_1p5()
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_size(theme.font_px(10.5))
+        .line_height(theme.font_px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.accent_text)
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }),
+        )
+        .child(label)
+}
+
+fn footer_risk_capsule(
+    risky_count: usize,
+    active: bool,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Stateful<Div> {
+    div()
+        .id("footer-risk-filter")
+        .h(px(18.0))
+        .px_1p5()
+        .rounded(px(4.0))
+        .bg(theme.danger.opacity(0.12))
+        .when(active, |el| {
+            el.border_1().border_color(theme.danger.opacity(0.45))
+        })
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_size(theme.font_px(10.5))
+        .line_height(theme.font_px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .font_features(tabular_nums_features())
+        .text_color(theme.danger)
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.danger.opacity(0.18)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| {
+                cx.stop_propagation();
+                this.filter_risky_only = !this.filter_risky_only;
+                this.bump_filter_version();
+                cx.notify();
+            }),
+        )
+        .child(format!("风险 {risky_count}"))
+}
+
+fn render_stage_progress_bar(counts: &[usize; PROGRESS_BUCKET_COUNT], theme: Theme) -> Div {
+    div()
+        .w(px(56.0))
+        .h(px(4.0))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(theme.grid_line.opacity(0.65))
+        .flex()
+        .items_center()
+        .gap(px(1.0))
+        .flex_shrink_0()
+        .children(ProgressBucket::ALL.into_iter().filter_map(|bucket| {
+            let count = counts[bucket.index()];
+            if count == 0 {
+                return None;
+            }
+            Some(
+                div()
+                    .h_full()
+                    .flex_basis(px(0.0))
+                    .flex_grow(f32_from_usize(count))
+                    .bg(bucket.color(&theme)),
+            )
+        }))
+}
+
+fn render_completion_summary(done: usize, total: usize, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .font_features(tabular_nums_features())
+                .text_color(theme.text_secondary)
+                .child(done.to_string()),
+        )
+        .child(
+            div()
+                .font_features(tabular_nums_features())
+                .text_color(theme.text_muted)
+                .child(format!("/{total} 已上线")),
+        )
+}
+
+fn render_active_status_item(color: Hsla, text: &'static str, value: usize, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .whitespace_nowrap()
+        .child(div().size(px(4.0)).rounded_full().bg(color))
+        .child(div().text_color(theme.text_muted).child(text))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .font_features(tabular_nums_features())
+                .text_color(theme.text_secondary)
+                .child(value.to_string()),
+        )
+}
+
+fn render_selected_status(
+    selected_count: usize,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .font_features(tabular_nums_features())
+                .text_color(theme.text_secondary)
+                .child(format!("已选 {selected_count} 项")),
+        )
+        .child(footer_text_button(
+            "footer-group-selected",
+            "编组",
+            theme,
+            cx,
+            WorkspaceView::group_selected_tasks,
+        ))
+        .child(footer_text_button(
+            "footer-clear-selection",
+            "取消选择",
+            theme,
+            cx,
+            |this, _window, cx| {
+                this.clear_task_selection();
+                cx.notify();
+            },
+        ))
+}
+
+fn render_filtered_status(
+    view: &WorkspaceView,
+    stats: &StatusBarStats,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .whitespace_nowrap()
+                .child(div().text_color(theme.text_muted).child("匹配"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_features(tabular_nums_features())
+                        .text_color(theme.text_secondary)
+                        .child(stats.visible_count.to_string()),
+                )
+                .child(div().text_color(theme.text_muted).child("/"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_features(tabular_nums_features())
+                        .text_color(theme.text_secondary)
+                        .child(stats.total_tasks.to_string()),
+                ),
+        )
+        .child(footer_text_button(
+            "footer-clear-filters",
+            "清除筛选",
+            theme,
+            cx,
+            |this, _window, cx| this.clear_task_filters(cx),
+        ));
+    if stats.risky_count > 0 {
+        row = row.child(footer_risk_capsule(
+            stats.risky_count,
+            view.filter_risky_only,
+            theme,
+            cx,
+        ));
+    }
+    row
+}
+
+fn render_regular_status(
+    view: &WorkspaceView,
+    stats: &StatusBarStats,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let done = stats.bucket_counts[ProgressBucket::DoneReleased.index()];
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .whitespace_nowrap()
+                .child(render_stage_progress_bar(&stats.bucket_counts, theme))
+                .child(render_completion_summary(done, stats.total_tasks, theme)),
+        );
+    if stats.in_progress > 0 {
+        row = row.child(render_active_status_item(
+            theme.accent.opacity(0.75),
+            "进行中",
+            stats.in_progress,
+            theme,
+        ));
+    }
+    if stats.waiting > 0 {
+        row = row.child(render_active_status_item(
+            theme.warning.text.opacity(0.75),
+            "等待",
+            stats.waiting,
+            theme,
+        ));
+    }
+    if stats.risky_count > 0 {
+        row = row.child(footer_risk_capsule(
+            stats.risky_count,
+            view.filter_risky_only,
+            theme,
+            cx,
+        ));
+    }
+    row
+}
+
+fn render_bottom_track_summary(
+    view: &WorkspaceView,
+    visible_count: usize,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let stats = StatusBarStats::compute(view, visible_count);
+    let selected_count = view.selected_task_ids.len();
+    let filtered = view.filters_active() && stats.visible_count != stats.total_tasks;
+    let content = if selected_count >= 2 {
+        render_selected_status(selected_count, theme, cx)
+    } else if filtered {
+        render_filtered_status(view, &stats, theme, cx)
+    } else {
+        render_regular_status(view, &stats, theme, cx)
+    };
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_3()
+        .whitespace_nowrap()
+        .text_size(theme.font_px(10.5))
+        .line_height(theme.font_px(10.5))
+        .child(content)
 }
 
 #[cfg(test)]
