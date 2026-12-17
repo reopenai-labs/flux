@@ -1,0 +1,718 @@
+use super::ActiveCellEdit;
+use super::ActiveDatePicker;
+use super::ActiveDrag;
+use super::ActiveDropdown;
+use super::ActiveOverlay;
+use super::BarDragState;
+use super::ColumnHeaderContextMenu;
+use super::ColumnResizeState;
+use super::ConfirmDialog;
+use super::DateCellMenu;
+use super::DuplicateTaskPrompt;
+use super::ExpectedMarkerDrag;
+use super::GroupContextMenu;
+use super::GroupNameEditState;
+use super::ProjectFormState;
+use super::StageAdjustPrompt;
+use super::StageDragState;
+use super::StageEditState;
+use super::StageWaitEditState;
+use super::TaskContextMenu;
+use super::WaitReasonPrompt;
+use super::WorkspaceView;
+use gpui::Context;
+use gpui::Pixels;
+use gpui::Point;
+
+impl WorkspaceView {
+    pub(crate) fn group_name_edit(&self) -> Option<&GroupNameEditState> {
+        self.group_name_edit.as_ref()
+    }
+
+    pub(crate) fn take_group_name_edit(&mut self) -> Option<GroupNameEditState> {
+        self.group_name_edit.take()
+    }
+
+    pub(crate) fn set_group_name_edit(&mut self, value: Option<GroupNameEditState>) {
+        self.group_name_edit = value;
+    }
+
+    pub(crate) fn group_context_menu(&self) -> Option<&GroupContextMenu> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::GroupContextMenu(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_group_context_menu(&mut self, value: Option<GroupContextMenu>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::GroupContextMenu(value));
+        } else if matches!(
+            self.active_overlay,
+            Some(ActiveOverlay::GroupContextMenu(_))
+        ) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn header_context_menu(&self) -> Option<&ColumnHeaderContextMenu> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::HeaderContextMenu(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_header_context_menu(&mut self, value: Option<ColumnHeaderContextMenu>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::HeaderContextMenu(value));
+        } else if matches!(
+            self.active_overlay,
+            Some(ActiveOverlay::HeaderContextMenu(_))
+        ) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn project_form(&self) -> Option<&ProjectFormState> {
+        self.project_form.as_ref()
+    }
+
+    pub(crate) fn project_form_mut(&mut self) -> Option<&mut ProjectFormState> {
+        self.project_form.as_mut()
+    }
+
+    pub(crate) fn set_project_form(&mut self, value: Option<ProjectFormState>) {
+        self.project_form = value;
+    }
+
+    pub(crate) fn active_cell_edit(&self) -> Option<&ActiveCellEdit> {
+        self.active_cell_edit.as_ref()
+    }
+
+    pub(crate) fn take_active_cell_edit(&mut self) -> Option<ActiveCellEdit> {
+        self.active_cell_edit.take()
+    }
+
+    pub(crate) fn set_active_cell_edit(&mut self, value: Option<ActiveCellEdit>) {
+        self.active_cell_edit = value;
+    }
+
+    pub(crate) fn active_dropdown(&self) -> Option<&ActiveDropdown> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::Dropdown(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_active_dropdown(&mut self, value: Option<ActiveDropdown>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::Dropdown(value));
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::Dropdown(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn wait_reason_prompt(&self) -> Option<&WaitReasonPrompt> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::WaitReasonPrompt(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_wait_reason_prompt(&mut self) -> Option<WaitReasonPrompt> {
+        if matches!(
+            self.active_overlay,
+            Some(ActiveOverlay::WaitReasonPrompt(_))
+        ) {
+            match self.active_overlay.take() {
+                Some(ActiveOverlay::WaitReasonPrompt(value)) => Some(value),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_wait_reason_prompt(&mut self, value: Option<WaitReasonPrompt>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::WaitReasonPrompt(value));
+        } else if matches!(
+            self.active_overlay,
+            Some(ActiveOverlay::WaitReasonPrompt(_))
+        ) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn stage_adjust_prompt(&self) -> Option<&StageAdjustPrompt> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::StageAdjustPrompt(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_stage_adjust_prompt(&mut self, value: Option<StageAdjustPrompt>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::StageAdjustPrompt(value));
+        } else if matches!(
+            self.active_overlay,
+            Some(ActiveOverlay::StageAdjustPrompt(_))
+        ) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn stage_editor(&self) -> Option<&StageEditState> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::StageEditor(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn stage_editor_mut(&mut self) -> Option<&mut StageEditState> {
+        match &mut self.active_overlay {
+            Some(ActiveOverlay::StageEditor(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_stage_editor(&mut self) -> Option<StageEditState> {
+        if matches!(self.active_overlay, Some(ActiveOverlay::StageEditor(_))) {
+            match self.active_overlay.take() {
+                Some(ActiveOverlay::StageEditor(value)) => Some(value),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_stage_editor(&mut self, value: Option<StageEditState>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::StageEditor(value));
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::StageEditor(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn stage_wait_editor(&self) -> Option<&StageWaitEditState> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::StageWaitEditor(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_stage_wait_editor(&mut self) -> Option<StageWaitEditState> {
+        if matches!(self.active_overlay, Some(ActiveOverlay::StageWaitEditor(_))) {
+            match self.active_overlay.take() {
+                Some(ActiveOverlay::StageWaitEditor(value)) => Some(value),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_stage_wait_editor(&mut self, value: Option<StageWaitEditState>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::StageWaitEditor(value));
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::StageWaitEditor(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn active_date_picker(&self) -> Option<&ActiveDatePicker> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::DatePicker(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn active_date_picker_mut(&mut self) -> Option<&mut ActiveDatePicker> {
+        match &mut self.active_overlay {
+            Some(ActiveOverlay::DatePicker(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_active_date_picker(&mut self, value: Option<ActiveDatePicker>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::DatePicker(value));
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::DatePicker(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn context_menu(&self) -> Option<&TaskContextMenu> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::TaskContextMenu(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_context_menu(&mut self, value: Option<TaskContextMenu>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::TaskContextMenu(value));
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::TaskContextMenu(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn date_cell_menu(&self) -> Option<&DateCellMenu> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::DateCellMenu(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_date_cell_menu(&mut self) -> Option<DateCellMenu> {
+        if matches!(self.active_overlay, Some(ActiveOverlay::DateCellMenu(_))) {
+            match self.active_overlay.take() {
+                Some(ActiveOverlay::DateCellMenu(value)) => Some(value),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_date_cell_menu(&mut self, value: Option<DateCellMenu>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::DateCellMenu(value));
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::DateCellMenu(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn duplicate_prompt(&self) -> Option<&DuplicateTaskPrompt> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::DuplicatePrompt(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_duplicate_prompt(&mut self) -> Option<DuplicateTaskPrompt> {
+        if matches!(self.active_overlay, Some(ActiveOverlay::DuplicatePrompt(_))) {
+            match self.active_overlay.take() {
+                Some(ActiveOverlay::DuplicatePrompt(value)) => Some(value),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_duplicate_prompt(&mut self, value: Option<DuplicateTaskPrompt>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::DuplicatePrompt(value));
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::DuplicatePrompt(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn filter_menu_open(&self) -> Option<&Point<Pixels>> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::FilterMenu(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_filter_menu_open(&mut self, value: Option<Point<Pixels>>) {
+        if let Some(value) = value {
+            self.active_overlay = Some(ActiveOverlay::FilterMenu(value));
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::FilterMenu(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn confirm_dialog(&self) -> Option<&ConfirmDialog> {
+        self.confirm_dialog.as_ref()
+    }
+
+    pub(crate) fn take_confirm_dialog(&mut self) -> Option<ConfirmDialog> {
+        self.confirm_dialog.take()
+    }
+
+    pub(crate) fn set_confirm_dialog(&mut self, value: Option<ConfirmDialog>) {
+        self.confirm_dialog = value;
+    }
+
+    pub(crate) fn resizing_sidebar(&self) -> Option<(f32, f32)> {
+        match self.active_drag {
+            Some(ActiveDrag::SidebarResize {
+                start_x,
+                orig_width,
+            }) => Some((start_x, orig_width)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_resizing_sidebar(&mut self) -> Option<(f32, f32)> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::SidebarResize {
+                start_x,
+                orig_width,
+            }) => Some((start_x, orig_width)),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_resizing_sidebar(&mut self, value: Option<(f32, f32)>) {
+        match value {
+            Some((start_x, orig_width)) => {
+                self.active_drag = Some(ActiveDrag::SidebarResize {
+                    start_x,
+                    orig_width,
+                });
+            }
+            None => {
+                if matches!(self.active_drag, Some(ActiveDrag::SidebarResize { .. })) {
+                    self.active_drag = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resizing_split(&self) -> Option<(f32, f32)> {
+        match self.active_drag {
+            Some(ActiveDrag::SplitResize {
+                start_x,
+                orig_width,
+            }) => Some((start_x, orig_width)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_resizing_split(&mut self) -> Option<(f32, f32)> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::SplitResize {
+                start_x,
+                orig_width,
+            }) => Some((start_x, orig_width)),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_resizing_split(&mut self, value: Option<(f32, f32)>) {
+        match value {
+            Some((start_x, orig_width)) => {
+                self.active_drag = Some(ActiveDrag::SplitResize {
+                    start_x,
+                    orig_width,
+                });
+            }
+            None => {
+                if matches!(self.active_drag, Some(ActiveDrag::SplitResize { .. })) {
+                    self.active_drag = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn dragging_table_scrollbar(&self) -> Option<(f32, f32)> {
+        match self.active_drag {
+            Some(ActiveDrag::TableScrollbar {
+                start_x,
+                start_scroll,
+            }) => Some((start_x, start_scroll)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_dragging_table_scrollbar(&mut self) -> Option<(f32, f32)> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::TableScrollbar {
+                start_x,
+                start_scroll,
+            }) => Some((start_x, start_scroll)),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_dragging_table_scrollbar(&mut self, value: Option<(f32, f32)>) {
+        match value {
+            Some((start_x, start_scroll)) => {
+                self.active_drag = Some(ActiveDrag::TableScrollbar {
+                    start_x,
+                    start_scroll,
+                });
+            }
+            None => {
+                if matches!(self.active_drag, Some(ActiveDrag::TableScrollbar { .. })) {
+                    self.active_drag = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn panning_timeline(&self) -> Option<(f32, f32)> {
+        match self.active_drag {
+            Some(ActiveDrag::TimelinePan {
+                start_x,
+                start_scroll,
+            }) => Some((start_x, start_scroll)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_panning_timeline(&mut self) -> Option<(f32, f32)> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::TimelinePan {
+                start_x,
+                start_scroll,
+            }) => Some((start_x, start_scroll)),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_panning_timeline(&mut self, value: Option<(f32, f32)>) {
+        match value {
+            Some((start_x, start_scroll)) => {
+                self.active_drag = Some(ActiveDrag::TimelinePan {
+                    start_x,
+                    start_scroll,
+                });
+            }
+            None => {
+                if matches!(self.active_drag, Some(ActiveDrag::TimelinePan { .. })) {
+                    self.active_drag = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn dragging_timeline_scrollbar(&self) -> Option<(f32, f32)> {
+        match self.active_drag {
+            Some(ActiveDrag::TimelineScrollbar {
+                start_x,
+                start_scroll,
+            }) => Some((start_x, start_scroll)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_dragging_timeline_scrollbar(&mut self) -> Option<(f32, f32)> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::TimelineScrollbar {
+                start_x,
+                start_scroll,
+            }) => Some((start_x, start_scroll)),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_dragging_timeline_scrollbar(&mut self, value: Option<(f32, f32)>) {
+        match value {
+            Some((start_x, start_scroll)) => {
+                self.active_drag = Some(ActiveDrag::TimelineScrollbar {
+                    start_x,
+                    start_scroll,
+                });
+            }
+            None => {
+                if matches!(self.active_drag, Some(ActiveDrag::TimelineScrollbar { .. })) {
+                    self.active_drag = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resizing_col(&self) -> Option<ColumnResizeState> {
+        match self.active_drag {
+            Some(ActiveDrag::ColumnResize(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_resizing_col(&mut self) -> Option<ColumnResizeState> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::ColumnResize(value)) => Some(value),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_resizing_col(&mut self, value: Option<ColumnResizeState>) {
+        if let Some(value) = value {
+            self.active_drag = Some(ActiveDrag::ColumnResize(value));
+        } else if matches!(self.active_drag, Some(ActiveDrag::ColumnResize(_))) {
+            self.active_drag = None;
+        }
+    }
+
+    pub(crate) fn expected_marker_drag(&self) -> Option<ExpectedMarkerDrag> {
+        match self.active_drag {
+            Some(ActiveDrag::ExpectedMarker(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_expected_marker_drag(&mut self) -> Option<ExpectedMarkerDrag> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::ExpectedMarker(value)) => Some(value),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_expected_marker_drag(&mut self, value: Option<ExpectedMarkerDrag>) {
+        if let Some(value) = value {
+            self.active_drag = Some(ActiveDrag::ExpectedMarker(value));
+        } else if matches!(self.active_drag, Some(ActiveDrag::ExpectedMarker(_))) {
+            self.active_drag = None;
+        }
+    }
+
+    pub(crate) fn bar_drag(&self) -> Option<BarDragState> {
+        match self.active_drag {
+            Some(ActiveDrag::TaskBar(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_bar_drag(&mut self) -> Option<BarDragState> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::TaskBar(value)) => Some(value),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_bar_drag(&mut self, value: Option<BarDragState>) {
+        if let Some(value) = value {
+            self.active_drag = Some(ActiveDrag::TaskBar(value));
+        } else if matches!(self.active_drag, Some(ActiveDrag::TaskBar(_))) {
+            self.active_drag = None;
+        }
+    }
+
+    pub(crate) fn stage_drag(&self) -> Option<StageDragState> {
+        match self.active_drag {
+            Some(ActiveDrag::StageSegment(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_stage_drag(&mut self) -> Option<StageDragState> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::StageSegment(value)) => Some(value),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_stage_drag(&mut self, value: Option<StageDragState>) {
+        if let Some(value) = value {
+            self.active_drag = Some(ActiveDrag::StageSegment(value));
+        } else if matches!(self.active_drag, Some(ActiveDrag::StageSegment(_))) {
+            self.active_drag = None;
+        }
+    }
+
+    pub(crate) fn dragging_transparency_slider(&self) -> bool {
+        matches!(self.active_drag, Some(ActiveDrag::TransparencySlider))
+    }
+
+    pub(crate) fn set_dragging_transparency_slider(&mut self, enabled: bool) {
+        if enabled {
+            self.active_drag = Some(ActiveDrag::TransparencySlider);
+        } else if matches!(self.active_drag, Some(ActiveDrag::TransparencySlider)) {
+            self.active_drag = None;
+        }
+    }
+
+    pub(super) fn clear_all_popovers(&mut self) {
+        if matches!(
+            self.active_overlay,
+            Some(
+                ActiveOverlay::Dropdown(_)
+                    | ActiveOverlay::WaitReasonPrompt(_)
+                    | ActiveOverlay::StageAdjustPrompt(_)
+                    | ActiveOverlay::DatePicker(_)
+                    | ActiveOverlay::TaskContextMenu(_)
+                    | ActiveOverlay::GroupContextMenu(_)
+                    | ActiveOverlay::HeaderContextMenu(_)
+                    | ActiveOverlay::FilterMenu(_)
+                    | ActiveOverlay::DateCellMenu(_)
+            )
+        ) {
+            self.active_overlay = None;
+        }
+    }
+
+    pub(crate) fn dismiss_overlays(&mut self, cx: &mut Context<'_, Self>) {
+        let mut changed = false;
+        if self.active_dropdown().is_some()
+            || self.wait_reason_prompt().is_some()
+            || self.stage_adjust_prompt().is_some()
+            || self.active_date_picker().is_some()
+            || self.context_menu().is_some()
+            || self.group_context_menu().is_some()
+            || self.header_context_menu().is_some()
+            || self.filter_menu_open().is_some()
+            || self.date_cell_menu().is_some()
+        {
+            self.clear_all_popovers();
+            changed = true;
+        }
+        if self.group_name_edit().is_some() {
+            self.commit_group_name_edit(cx);
+            changed = true;
+        }
+        if self.project_form().is_some() {
+            self.submit_project_form(cx);
+            changed = true;
+        }
+        if self.stage_editor().is_some() {
+            self.submit_stage_editor(cx);
+            changed = true;
+        }
+        if self.stage_wait_editor().is_some() {
+            self.submit_stage_wait_editor(cx);
+            changed = true;
+        }
+        if self.selected_task_id.take().is_some() || !self.selected_task_ids.is_empty() {
+            self.selected_task_ids.clear();
+            changed = true;
+        }
+        if self.active_cell_edit().is_some() {
+            self.commit_cell_edit(cx);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+}

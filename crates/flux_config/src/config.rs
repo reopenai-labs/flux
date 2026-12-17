@@ -81,7 +81,7 @@ impl CalendarSubscriptionRole {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Rest => "休息日",
-            Self::Work => "补班工作日",
+            Self::Work => "工作日",
             Self::Display => "仅展示",
         }
     }
@@ -139,8 +139,6 @@ pub struct AppConfig {
     pub font_size: FontSizePreset,
     /// Sidebar glass transparency percentage (`0..=100`, where `0` is fully opaque).
     pub sidebar_transparency: u8,
-    /// Enable periodic automatic SQLite backups.
-    pub auto_backup: bool,
     /// Custom global keybinding overrides (`action_id -> gpui keystroke string`).
     pub keybindings: BTreeMap<String, String>,
     /// Subscribed iCalendar sources used for holidays and calendar annotations.
@@ -153,7 +151,6 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             font_size: FontSizePreset::Medium,
             sidebar_transparency: DEFAULT_SIDEBAR_TRANSPARENCY,
-            auto_backup: true,
             keybindings: BTreeMap::new(),
             calendar_subscriptions: Vec::new(),
         }
@@ -163,14 +160,18 @@ impl Default for AppConfig {
 impl AppConfig {
     /// Loads `config.toml` from `path`, returning defaults when the file does not yet exist.
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-
-        let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
 
         let mut config: Self =
             toml::from_str(&raw).map_err(|source| ConfigError::TomlDeserialize {
@@ -183,9 +184,13 @@ impl AppConfig {
 
     /// Atomically persists the configuration as pretty-printed TOML.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let mut sanitized = self.clone();
-        sanitized.sidebar_transparency = sanitized.sidebar_transparency.min(100);
-        let serialized = toml::to_string_pretty(&sanitized)?;
+        let serialized = if self.sidebar_transparency > 100 {
+            let mut sanitized = self.clone();
+            sanitized.sidebar_transparency = 100;
+            toml::to_string_pretty(&sanitized)?
+        } else {
+            toml::to_string_pretty(self)?
+        };
         write_atomic(path, serialized.as_bytes())
     }
 }
@@ -211,7 +216,6 @@ mod tests {
             theme: ThemeMode::Dark,
             font_size: FontSizePreset::Large,
             sidebar_transparency: 65,
-            auto_backup: false,
             keybindings,
             calendar_subscriptions: vec![CalendarSubscription {
                 id: "cn-holidays".into(),

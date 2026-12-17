@@ -9,7 +9,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Writes `contents` atomically via a same-directory temporary file followed by `fs::rename`.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
         path: parent.to_path_buf(),
         source,
@@ -24,7 +27,14 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), ConfigErr
     let temp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
 
     let write_result = (|| -> Result<(), ConfigError> {
-        let mut file = fs::File::create(&temp_path).map_err(|source| ConfigError::Io {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path).map_err(|source| ConfigError::Io {
             path: temp_path.clone(),
             source,
         })?;
@@ -50,5 +60,16 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), ConfigErr
             path: path.to_path_buf(),
             source,
         }
-    })
+    })?;
+
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = fs::File::open(parent) {
+            dir.sync_all().map_err(|source| ConfigError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    Ok(())
 }

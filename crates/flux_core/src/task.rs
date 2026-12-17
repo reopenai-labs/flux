@@ -1,4 +1,4 @@
-use crate::{ProjectId, SimpleDate, TaskMilestone, TaskStage};
+use crate::{CivilDate, ProjectId, TaskMilestone, TaskStage};
 
 /// Strongly typed identifier for a `TaskGroup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,7 +32,7 @@ pub struct TaskGroup {
     pub color_hex: u32,
 }
 
-/// Strongly typed identifier for a `GanttTask`.
+/// Strongly typed identifier for a `Task`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId(pub i64);
 
@@ -186,17 +186,16 @@ pub fn format_assignees(assignees: &[String]) -> String {
 
 /// A scheduled task bar displayed on a project's Gantt chart.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GanttTask {
+pub struct Task {
     pub id: TaskId,
     pub project_id: ProjectId,
     pub title: String,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    pub dependencies: Vec<String>,
-    pub expected_launch_date: Option<SimpleDate>,
-    pub start_date: SimpleDate,
-    pub test_submit_date: Option<SimpleDate>,
-    pub end_date: SimpleDate,
+    pub remarks: Vec<String>,
+    pub expected_launch_date: Option<CivilDate>,
+    pub start_date: CivilDate,
+    pub end_date: CivilDate,
     pub status: TaskStatus,
     pub sort_order: i64,
     pub group_id: Option<TaskGroupId>,
@@ -206,7 +205,7 @@ pub struct GanttTask {
     pub milestones: Vec<TaskMilestone>,
 }
 
-impl GanttTask {
+impl Task {
     /// Inclusive duration in effective workdays, resolved through the shared
     /// [`crate::WorkCalendar`] (weekends, holidays and declared overtime days).
     ///
@@ -232,11 +231,10 @@ pub struct NewTask {
     pub title: String,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    pub dependencies: Vec<String>,
-    pub expected_launch_date: Option<SimpleDate>,
-    pub start_date: SimpleDate,
-    pub test_submit_date: Option<SimpleDate>,
-    pub end_date: SimpleDate,
+    pub remarks: Vec<String>,
+    pub expected_launch_date: Option<CivilDate>,
+    pub start_date: CivilDate,
+    pub end_date: CivilDate,
     pub status: TaskStatus,
 }
 
@@ -246,11 +244,10 @@ pub struct UpdateTask {
     pub title: String,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    pub dependencies: Vec<String>,
-    pub expected_launch_date: Option<SimpleDate>,
-    pub start_date: SimpleDate,
-    pub test_submit_date: Option<SimpleDate>,
-    pub end_date: SimpleDate,
+    pub remarks: Vec<String>,
+    pub expected_launch_date: Option<CivilDate>,
+    pub start_date: CivilDate,
+    pub end_date: CivilDate,
     pub status: TaskStatus,
 }
 

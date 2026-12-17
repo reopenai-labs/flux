@@ -1,8 +1,10 @@
 mod logging;
 
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result};
 use flux_assets::FluxAssets;
-use flux_config::{AppConfig, AppState};
+use flux_config::{AppConfig, AppState, ConfigError};
 use flux_core::AppPaths;
 use flux_storage::Database;
 use flux_ui::{OpenSettings, Quit, Theme, WorkspaceView, register_app_menus, register_keybindings};
@@ -10,8 +12,9 @@ use gpui::{
     App, AppContext, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowOptions, point, px, size,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     let paths = AppPaths::resolve().context("failed to resolve ~/.config/flux")?;
     paths
@@ -29,8 +32,26 @@ fn main() -> Result<()> {
             .context("failed to write default config.toml")?;
     }
 
-    let state =
-        AppState::load_or_default(&paths.state_file()).context("failed to load state.json")?;
+    let state = match AppState::load_or_default(&paths.state_file()) {
+        Ok(state) => state,
+        Err(ConfigError::Json { path, .. }) => {
+            let backup = corrupt_backup_path(&path);
+            match std::fs::rename(&path, &backup) {
+                Ok(()) => warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "state.json was corrupt; backed up and reset to defaults"
+                ),
+                Err(err) => warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "state.json was corrupt; failed to back up corrupt file"
+                ),
+            }
+            AppState::default()
+        }
+        Err(err) => return Err(err).context("failed to load state.json"),
+    };
     let db = Database::open(&paths.database_file()).context("failed to open SQLite database")?;
 
     let db_for_quit = db.clone();
@@ -40,10 +61,18 @@ fn main() -> Result<()> {
             register_keybindings(cx, &config.keybindings);
 
             let db_quit = db_for_quit.clone();
-            cx.on_action(move |_: &Quit, cx| {
-                if let Err(err) = db_quit.optimize() {
-                    error!(error = %err, "failed to run PRAGMA optimize on shutdown");
+            cx.on_app_quit(move |cx| {
+                let db = db_quit.clone();
+                let executor = cx.background_executor().clone();
+                async move {
+                    let result = executor.spawn(async move { db.optimize() }).await;
+                    if let Err(err) = result {
+                        error!(error = %err, "failed to run PRAGMA optimize on shutdown");
+                    }
                 }
+            })
+            .detach();
+            cx.on_action(|_: &Quit, cx| {
                 cx.quit();
             });
 
@@ -80,10 +109,21 @@ fn main() -> Result<()> {
                                 Theme::from_config(cfg, window.appearance())
                             };
                             cx.set_global(next_theme);
+                            view_for_appearance.update(cx, |_view, cx| cx.notify());
                             cx.refresh_windows();
                         });
-                    view.update(cx, |view, _| {
+                    view.update(cx, |view, cx| {
                         view.set_appearance_subscription(appearance_subscription);
+                        let bounds_subscription =
+                            cx.observe_window_bounds(window, |view, window, cx| {
+                                let bounds = window.window_bounds().get_bounds();
+                                view.handle_window_bounds(
+                                    f32::from(bounds.size.width),
+                                    f32::from(bounds.size.height),
+                                    cx,
+                                );
+                            });
+                        view.set_window_bounds_subscription(bounds_subscription);
                     });
                     view
                 },
@@ -100,6 +140,7 @@ fn main() -> Result<()> {
                 }
                 Err(err) => {
                     error!(error = %err, "failed to open main Flux window");
+                    cx.update(|cx| cx.quit());
                 }
             })
             .detach();
@@ -108,4 +149,15 @@ fn main() -> Result<()> {
         });
 
     Ok(())
+}
+
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let file_name = path.file_name().map_or_else(
+        || "state.json".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    path.with_file_name(format!("{file_name}.corrupt.{timestamp}"))
 }

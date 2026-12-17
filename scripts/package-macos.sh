@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 TARGET=""
 VERSION=""
 OUT_DIR="${ROOT_DIR}/dist"
@@ -35,6 +36,7 @@ if [[ -z "${VERSION}" ]]; then
     VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${ROOT_DIR}/Cargo.toml")"
 fi
 VERSION="${VERSION#v}"
+BUNDLE_VERSION="${VERSION%%[-+]*}"
 
 case "${TARGET}" in
     aarch64-apple-darwin)
@@ -49,9 +51,9 @@ case "${TARGET}" in
 esac
 
 echo "==> Building Flux v${VERSION} for ${TARGET} (${ARCH_LABEL})"
-cargo build --release --locked -p flux_app --bin Flux --target "${TARGET}"
+cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release --locked -p flux_app --bin Flux --target "${TARGET}"
 
-BIN_PATH="${ROOT_DIR}/target/${TARGET}/release/Flux"
+BIN_PATH="${TARGET_DIR}/${TARGET}/release/Flux"
 if [[ ! -f "${BIN_PATH}" ]]; then
     echo "Expected release binary not found at ${BIN_PATH}" >&2
     exit 1
@@ -70,7 +72,7 @@ cp "${BIN_PATH}" "${CONTENTS_DIR}/MacOS/Flux"
 chmod +x "${CONTENTS_DIR}/MacOS/Flux"
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${CONTENTS_DIR}/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${CONTENTS_DIR}/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUNDLE_VERSION}" "${CONTENTS_DIR}/Info.plist"
 
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     echo "==> Signing Flux.app with Developer ID identity"

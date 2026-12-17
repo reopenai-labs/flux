@@ -1,4 +1,4 @@
-use crate::SimpleDate;
+use crate::CivilDate;
 
 /// Curated macOS-friendly accent palette for projects (RGB hex values).
 pub const PROJECT_COLORS: [u32; 6] = [
@@ -38,7 +38,7 @@ pub struct Project {
     pub color_hex: u32,
     pub current_version: String,
     pub next_version: String,
-    pub next_release_date: Option<SimpleDate>,
+    pub next_release_date: Option<CivilDate>,
     pub sort_order: i64,
 }
 
@@ -50,7 +50,7 @@ pub struct NewProject {
     pub color_hex: u32,
     pub current_version: String,
     pub next_version: String,
-    pub next_release_date: Option<SimpleDate>,
+    pub next_release_date: Option<CivilDate>,
 }
 
 /// Payload for updating an existing project's metadata.
@@ -61,5 +61,5 @@ pub struct UpdateProject {
     pub color_hex: u32,
     pub current_version: String,
     pub next_version: String,
-    pub next_release_date: Option<SimpleDate>,
+    pub next_release_date: Option<CivilDate>,
 }

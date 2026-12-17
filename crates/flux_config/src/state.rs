@@ -8,6 +8,7 @@ use crate::atomic::write_atomic;
 
 /// Persisted window dimensions in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowGeometry {
     pub width: f32,
     pub height: f32,
@@ -41,14 +42,18 @@ pub struct AppState {
 impl AppState {
     /// Loads `state.json` from `path`, returning defaults when the file does not yet exist.
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-
-        let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
 
         serde_json::from_str(&raw).map_err(|source| ConfigError::Json {
             path: path.to_path_buf(),

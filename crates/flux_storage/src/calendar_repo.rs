@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use flux_core::{
-    CalendarEventRange, CalendarEventRole, OverrideEffect, ProjectId, SimpleDate, TaskId,
+    CalendarEventRange, CalendarEventRole, CivilDate, OverrideEffect, ProjectId, TaskId,
     WorkdayOverride,
 };
 use rusqlite::params;
@@ -32,7 +32,7 @@ impl CalendarRepository {
     /// Loads all cached subscription events as inclusive date ranges.
     pub fn load_events(&self) -> Result<Vec<CalendarEventRange>, StorageError> {
         self.db.with_connection(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT subscription_id, summary, start_date, end_date, role
                  FROM calendar_events
                  ORDER BY subscription_id ASC, start_date ASC, id ASC",
@@ -65,7 +65,7 @@ impl CalendarRepository {
                 "DELETE FROM calendar_events WHERE subscription_id = ?1",
                 params![subscription_id],
             )?;
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO calendar_events
                  (subscription_id, summary, start_date, end_date, role)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -85,11 +85,15 @@ impl CalendarRepository {
         })
     }
 
-    /// Removes all cached events belonging to `subscription_id`.
+    /// Removes all cached events and sync metadata belonging to `subscription_id`.
     pub fn remove_subscription_events(&self, subscription_id: &str) -> Result<(), StorageError> {
-        self.db.with_connection(|conn| {
-            conn.execute(
+        self.db.with_transaction(|tx| {
+            tx.execute(
                 "DELETE FROM calendar_events WHERE subscription_id = ?1",
+                params![subscription_id],
+            )?;
+            tx.execute(
+                "DELETE FROM calendar_sync_states WHERE subscription_id = ?1",
                 params![subscription_id],
             )?;
             Ok(())
@@ -99,7 +103,7 @@ impl CalendarRepository {
     /// Loads persisted sync states keyed by subscription id.
     pub fn load_sync_states(&self) -> Result<HashMap<String, CalendarSyncState>, StorageError> {
         self.db.with_connection(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT subscription_id, last_synced_at, last_error
                  FROM calendar_sync_states",
             )?;
@@ -159,8 +163,8 @@ impl CalendarRepository {
     /// Loads all manual workday overrides.
     pub fn load_overrides(&self) -> Result<Vec<WorkdayOverride>, StorageError> {
         self.db.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, scope_id, task_id, start_date, end_date, effect, note
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, scope, project_id, task_id, start_date, end_date, effect, note
                  FROM workday_overrides
                  ORDER BY id ASC",
             )?;
@@ -168,7 +172,7 @@ impl CalendarRepository {
                 Ok(RawOverrideRow {
                     id: row.get(0)?,
                     scope: row.get(1)?,
-                    scope_id: row.get(2)?,
+                    project_id: row.get(2)?,
                     task_id: row.get(3)?,
                     start: row.get(4)?,
                     end: row.get(5)?,
@@ -189,15 +193,19 @@ impl CalendarRepository {
         &self,
         project_id: Option<ProjectId>,
         task_id: Option<TaskId>,
-        start: SimpleDate,
-        end: SimpleDate,
+        start: CivilDate,
+        end: CivilDate,
         effect: OverrideEffect,
         note: &str,
     ) -> Result<i64, StorageError> {
         let (scope, scope_id, stored_task_id) = match (project_id, task_id) {
             (Some(project), Some(task)) => ("task", Some(project.as_i64()), Some(task.as_i64())),
             (Some(project), None) => ("project", Some(project.as_i64()), None),
-            (None, Some(task)) => ("task", None, Some(task.as_i64())),
+            (None, Some(_)) => {
+                return Err(StorageError::InvalidData(
+                    "task-level override requires a project".into(),
+                ));
+            }
             (None, None) => ("global", None, None),
         };
         let start = start.min(end);
@@ -205,7 +213,7 @@ impl CalendarRepository {
         self.db.with_transaction(|tx| {
             tx.execute(
                 "INSERT INTO workday_overrides
-                 (scope, scope_id, task_id, start_date, end_date, effect, note)
+                 (scope, project_id, task_id, start_date, end_date, effect, note)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     scope,
@@ -245,7 +253,7 @@ struct RawEventRow {
 struct RawOverrideRow {
     id: i64,
     scope: String,
-    scope_id: Option<i64>,
+    project_id: Option<i64>,
     task_id: Option<i64>,
     start: String,
     end: String,
@@ -254,10 +262,10 @@ struct RawOverrideRow {
 }
 
 fn parse_event_row(row: RawEventRow) -> Result<CalendarEventRange, StorageError> {
-    let start = SimpleDate::parse_iso(&row.start).ok_or_else(|| {
+    let start = CivilDate::parse_iso(&row.start).ok_or_else(|| {
         StorageError::InvalidData(format!("invalid calendar start date: {}", row.start))
     })?;
-    let end = SimpleDate::parse_iso(&row.end).ok_or_else(|| {
+    let end = CivilDate::parse_iso(&row.end).ok_or_else(|| {
         StorageError::InvalidData(format!("invalid calendar end date: {}", row.end))
     })?;
     let role = CalendarEventRole::parse(&row.role).ok_or_else(|| {
@@ -273,10 +281,10 @@ fn parse_event_row(row: RawEventRow) -> Result<CalendarEventRange, StorageError>
 }
 
 fn parse_override_row(row: RawOverrideRow) -> Result<WorkdayOverride, StorageError> {
-    let start = SimpleDate::parse_iso(&row.start).ok_or_else(|| {
+    let start = CivilDate::parse_iso(&row.start).ok_or_else(|| {
         StorageError::InvalidData(format!("invalid override start date: {}", row.start))
     })?;
-    let end = SimpleDate::parse_iso(&row.end).ok_or_else(|| {
+    let end = CivilDate::parse_iso(&row.end).ok_or_else(|| {
         StorageError::InvalidData(format!("invalid override end date: {}", row.end))
     })?;
     let effect = OverrideEffect::parse(&row.effect).ok_or_else(|| {
@@ -284,8 +292,8 @@ fn parse_override_row(row: RawOverrideRow) -> Result<WorkdayOverride, StorageErr
     })?;
     let (project_id, task_id) = match row.scope.as_str() {
         "global" => (None, None),
-        "project" => (row.scope_id.map(ProjectId), None),
-        "task" => (row.scope_id.map(ProjectId), row.task_id.map(TaskId)),
+        "project" => (row.project_id.map(ProjectId), None),
+        "task" => (row.project_id.map(ProjectId), row.task_id.map(TaskId)),
         _ => {
             return Err(StorageError::InvalidData(format!(
                 "invalid override scope: {}",
@@ -308,14 +316,14 @@ fn parse_override_row(row: RawOverrideRow) -> Result<WorkdayOverride, StorageErr
 #[allow(clippy::expect_used)]
 mod tests {
     use flux_core::{
-        CalendarEventRange, CalendarEventRole, OverrideEffect, ProjectId, SimpleDate, TaskId,
+        CalendarEventRange, CalendarEventRole, CivilDate, OverrideEffect, ProjectId, TaskId,
     };
 
     use super::CalendarRepository;
     use crate::Database;
 
-    fn day(iso: &str) -> SimpleDate {
-        SimpleDate::parse_iso(iso).expect("valid date")
+    fn day(iso: &str) -> CivilDate {
+        CivilDate::parse_iso(iso).expect("valid date")
     }
 
     #[test]
@@ -362,12 +370,26 @@ mod tests {
 
         repo.remove_subscription_events("cn")?;
         assert_eq!(repo.load_events()?.len(), 0);
+        assert!(repo.load_sync_states()?.is_empty());
         Ok(())
     }
 
     #[test]
     fn overrides_round_trip_and_delete() -> Result<(), Box<dyn std::error::Error>> {
         let db = Database::open_in_memory()?;
+        db.with_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO projects (id, name, sort_order) VALUES (1, 'P', 0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO gantt_tasks
+                    (id, project_id, title, start_date, end_date, sort_order)
+                 VALUES (5, 1, 'T', '2026-01-01', '2026-01-05', 0)",
+                [],
+            )?;
+            Ok(())
+        })?;
         let repo = CalendarRepository::new(db);
         let project_id = repo.add_override(
             Some(ProjectId(1)),

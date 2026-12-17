@@ -78,6 +78,15 @@ struct TextGeometry {
     scroll_x: f32,
 }
 
+/// Key describing the inputs that determine the shaped text layout.
+#[derive(Clone)]
+struct LayoutCache {
+    value: String,
+    marked_range: Option<Range<usize>>,
+    color: Hsla,
+    font_size: Pixels,
+}
+
 /// Full-featured single-line text input with macOS IME, selection, copy/cut/paste,
 /// undo/redo, `Cmd+A` select-all, right-click context menu, and standard macOS
 /// caret/selection shortcuts.
@@ -105,6 +114,10 @@ pub struct TextInput {
     text_geometry: Rc<Cell<Option<TextGeometry>>>,
     /// Most recent shaped line for the current value, used for painting and hit-testing.
     text_layout: Option<ShapedLine>,
+    /// Cache key for `text_layout` so unchanged content skips reshaping.
+    layout_cache: Option<LayoutCache>,
+    /// Active font size derived from the theme on each render.
+    font_size: Pixels,
     /// Tracks an in-progress mouse drag selection started inside this input.
     selection_drag: SelectionDrag,
     /// Whether dragging extends by character or by word.
@@ -142,6 +155,8 @@ impl TextInput {
             last_viewport_width: Rc::new(Cell::new(0.0)),
             text_geometry: Rc::new(Cell::new(None)),
             text_layout: None,
+            layout_cache: None,
+            font_size: px(13.0),
             selection_drag: SelectionDrag::Idle,
             selection_granularity: SelectionGranularity::Character,
             word_selection_anchor: None,
@@ -199,10 +214,6 @@ impl TextInput {
         } else {
             self.selected_range.end
         }
-    }
-
-    fn font_size() -> Pixels {
-        px(13.0)
     }
 
     fn reset_caret_blink(&mut self) {
@@ -319,7 +330,7 @@ impl TextInput {
         };
         Some(window.text_system().shape_line(
             self.value.clone().into(),
-            Self::font_size(),
+            self.font_size,
             &runs,
             None,
         ))
@@ -336,21 +347,30 @@ impl TextInput {
         };
         window
             .text_system()
-            .shape_line(self.placeholder.clone(), Self::font_size(), &[run], None)
+            .shape_line(self.placeholder.clone(), self.font_size, &[run], None)
     }
 
     fn ensure_layout(&mut self, window: &mut Window) {
         if self.value.is_empty() {
             self.text_layout = None;
+            self.layout_cache = None;
             return;
         }
-        let layout_matches = self
-            .text_layout
-            .as_ref()
-            .is_some_and(|line| line.text.as_ref() == self.value.as_str());
+        let color = window.text_style().color;
+        let layout_matches = self.layout_cache.as_ref().is_some_and(|cache| {
+            cache.value == self.value
+                && cache.marked_range == self.marked_range
+                && cache.color == color
+                && cache.font_size == self.font_size
+        });
         if !layout_matches {
-            let color = window.text_style().color;
             self.text_layout = self.shape_value(window, color);
+            self.layout_cache = Some(LayoutCache {
+                value: self.value.clone(),
+                marked_range: self.marked_range.clone(),
+                color,
+                font_size: self.font_size,
+            });
         }
     }
 
@@ -783,6 +803,7 @@ impl TextInput {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -805,57 +826,30 @@ impl TextInput {
         // While an IME composition is active, let the platform input method own the keys.
         if self.marked_range.is_some() {
             if key == "escape" {
-                self.marked_range = None;
+                if let Some(range) = self.marked_range.take() {
+                    let start = clamp_char_boundary(&self.value, range.start);
+                    let end = clamp_char_boundary(&self.value, range.end.max(start));
+                    if end > start {
+                        self.value.replace_range(start..end, "");
+                    }
+                    self.selected_range = start..start;
+                    self.selection_reversed = false;
+                    self.last_edit_kind = None;
+                }
                 self.reset_caret_blink();
                 window.notify_text_input_changed(&self.focus_handle);
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.notify();
                 cx.stop_propagation();
             }
             return;
         }
 
-        if mods.platform {
+        // Command shortcuts (`cmd-a/z/c/x/v` and custom bindings) are handled through
+        // GPUI actions; only navigation/deletion combos stay here. Non-matching
+        // modifier combinations fall through so they are not swallowed.
+        if mods.platform && !mods.control && !mods.alt {
             match key {
-                "a" => {
-                    self.select_all();
-                    window.notify_text_selection_changed(&self.focus_handle);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                "z" => {
-                    let changed = if mods.shift { self.redo() } else { self.undo() };
-                    if changed {
-                        window.notify_text_input_changed(&self.focus_handle);
-                        window.notify_text_selection_changed(&self.focus_handle);
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "c" => {
-                    let _ = self.copy_selection(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "x" => {
-                    if self.cut_selection(cx) {
-                        window.notify_text_input_changed(&self.focus_handle);
-                        window.notify_text_selection_changed(&self.focus_handle);
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "v" => {
-                    if self.paste_clipboard(cx) {
-                        window.notify_text_input_changed(&self.focus_handle);
-                        window.notify_text_selection_changed(&self.focus_handle);
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
                 "left" | "up" | "home" => {
                     self.move_to(0, extend);
                     window.notify_text_selection_changed(&self.focus_handle);
@@ -886,12 +880,12 @@ impl TextInput {
                     cx.stop_propagation();
                     return;
                 }
-                _ => return,
+                _ => {}
             }
         }
 
         // Emacs-style Control shortcuts that macOS text fields support.
-        if mods.control {
+        if mods.control && !mods.platform && !mods.alt {
             let mut content_changed = false;
             let handled = match key {
                 "a" | "p" => {
@@ -1230,7 +1224,7 @@ impl TextInput {
         enabled: bool,
         theme: Theme,
         cx: &mut Context<'_, Self>,
-        action: fn(&mut Self, &mut Context<'_, Self>),
+        action: fn(&mut Self, &mut Window, &mut Context<'_, Self>),
     ) -> impl IntoElement {
         let entry = div()
             .id(id)
@@ -1239,7 +1233,7 @@ impl TextInput {
             .rounded(px(5.0))
             .flex()
             .items_center()
-            .text_size(px(13.0))
+            .text_size(theme.font_px(13.0))
             .text_color(if enabled {
                 theme.text_primary
             } else {
@@ -1253,10 +1247,10 @@ impl TextInput {
                 .active(move |s| s.bg(theme.surface_active))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| {
+                    cx.listener(move |this, _event, window, cx| {
                         cx.stop_propagation();
                         this.context_menu_position = None;
-                        action(this, cx);
+                        action(this, window, cx);
                         cx.notify();
                     }),
                 )
@@ -1299,8 +1293,11 @@ impl TextInput {
                             has_selection,
                             theme,
                             cx,
-                            |this, cx| {
-                                let _ = this.cut_selection(cx);
+                            |this, window, cx| {
+                                if this.cut_selection(cx) {
+                                    window.notify_text_input_changed(&this.focus_handle);
+                                    window.notify_text_selection_changed(&this.focus_handle);
+                                }
                             },
                         ))
                         .child(Self::context_menu_item(
@@ -1309,7 +1306,7 @@ impl TextInput {
                             has_selection,
                             theme,
                             cx,
-                            |this, cx| {
+                            |this, _window, cx| {
                                 let _ = this.copy_selection(cx);
                             },
                         ))
@@ -1319,8 +1316,11 @@ impl TextInput {
                             true,
                             theme,
                             cx,
-                            |this, cx| {
-                                let _ = this.paste_clipboard(cx);
+                            |this, window, cx| {
+                                if this.paste_clipboard(cx) {
+                                    window.notify_text_input_changed(&this.focus_handle);
+                                    window.notify_text_selection_changed(&this.focus_handle);
+                                }
                             },
                         ))
                         .child(Self::context_menu_item(
@@ -1329,8 +1329,9 @@ impl TextInput {
                             true,
                             theme,
                             cx,
-                            |this, _cx| {
+                            |this, window, _cx| {
                                 this.select_all();
+                                window.notify_text_selection_changed(&this.focus_handle);
                             },
                         )),
                 ),
@@ -1340,6 +1341,7 @@ impl TextInput {
 }
 
 impl Render for TextInput {
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let is_focused = self.focus_handle.is_focused(window);
@@ -1348,9 +1350,9 @@ impl Render for TextInput {
         let is_empty = self.value.is_empty();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
-        let font_size = Self::font_size();
+        self.font_size = theme.font_px(13.0);
 
-        if is_focused {
+        if is_active {
             if self.caret_blink_task.is_none() {
                 self.caret_phase = CaretPhase::Visible;
                 self.caret_blink_task = Some(cx.spawn(async move |this, cx| {
@@ -1389,11 +1391,26 @@ impl Render for TextInput {
         let has_selection = sel_start < sel_end;
         let cursor_idx = clamp_char_boundary(&self.value, self.cursor_offset());
 
-        self.text_layout = if is_empty {
-            None
+        if is_empty {
+            self.text_layout = None;
+            self.layout_cache = None;
         } else {
-            self.shape_value(window, theme.text_primary)
-        };
+            let layout_matches = self.layout_cache.as_ref().is_some_and(|cache| {
+                cache.value == self.value
+                    && cache.marked_range == self.marked_range
+                    && cache.color == theme.text_primary
+                    && cache.font_size == self.font_size
+            });
+            if !layout_matches {
+                self.text_layout = self.shape_value(window, theme.text_primary);
+                self.layout_cache = Some(LayoutCache {
+                    value: self.value.clone(),
+                    marked_range: self.marked_range.clone(),
+                    color: theme.text_primary,
+                    font_size: self.font_size,
+                });
+            }
+        }
         let placeholder_line = if is_empty && !self.placeholder.is_empty() {
             Some(self.shape_placeholder(window, theme.text_muted))
         } else {
@@ -1491,7 +1508,7 @@ impl Render for TextInput {
                     inset: false,
                 }])
             })
-            .text_size(font_size)
+            .text_size(self.font_size)
             .overflow_hidden()
             .child(
                 div()

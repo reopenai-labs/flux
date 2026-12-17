@@ -11,15 +11,23 @@ const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
 /// begins and an end date is the day work finishes, so `[d, d]` is one day and
 /// `days_between(start, end) + 1` is the inclusive day count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SimpleDate {
+pub struct CivilDate {
     year: i32,
     month: u8,
     day: u8,
 }
 
-impl SimpleDate {
+impl CivilDate {
+    /// Smallest supported year (inclusive).
+    pub const MIN_YEAR: i32 = -9999;
+    /// Largest supported year (inclusive).
+    pub const MAX_YEAR: i32 = 9999;
+
     /// Creates a validated calendar date.
     pub fn new(year: i32, month: u8, day: u8) -> Option<Self> {
+        if !(Self::MIN_YEAR..=Self::MAX_YEAR).contains(&year) {
+            return None;
+        }
         if !(1..=12).contains(&month) {
             return None;
         }
@@ -65,10 +73,23 @@ impl SimpleDate {
         era * 146_097 + doe - 719_468
     }
 
-    /// Converts days since Unix epoch (`1970-01-01`) to a `SimpleDate`.
+    /// Converts days since Unix epoch (`1970-01-01`) to a `CivilDate`.
     ///
     /// Uses Howard Hinnant's days-to-civil algorithm.
     pub fn from_epoch_days(days: i64) -> Self {
+        let min_days = Self {
+            year: Self::MIN_YEAR,
+            month: 1,
+            day: 1,
+        }
+        .to_epoch_days();
+        let max_days = Self {
+            year: Self::MAX_YEAR,
+            month: 12,
+            day: 31,
+        }
+        .to_epoch_days();
+        let days = days.clamp(min_days, max_days);
         let z = days + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
         let doe = z - era * 146_097;
@@ -170,8 +191,11 @@ impl SimpleDate {
     /// Shifts this date by `delta_months`, clamping the day to the target month's length.
     #[must_use]
     pub fn add_months(self, delta_months: i32) -> Self {
-        let total = self.year * 12 + i32::from(self.month - 1) + delta_months;
-        let year = total.div_euclid(12);
+        let total = i64::from(self.year) * 12 + i64::from(self.month - 1) + i64::from(delta_months);
+        let clamped_year = total
+            .div_euclid(12)
+            .clamp(i64::from(Self::MIN_YEAR), i64::from(Self::MAX_YEAR));
+        let year = i32::try_from(clamped_year).unwrap_or(1970);
         let month = u8::try_from(total.rem_euclid(12) + 1).unwrap_or(1);
         let max_day = days_in_month(year, month);
         Self {
@@ -182,17 +206,18 @@ impl SimpleDate {
     }
 }
 
-impl fmt::Display for SimpleDate {
+impl fmt::Display for CivilDate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 }
 
-fn simple_date_from_time_date(date: Date) -> SimpleDate {
-    SimpleDate::from_epoch_days(i64::from(date.to_julian_day()) - i64::from(UNIX_EPOCH_JULIAN_DAY))
+fn simple_date_from_time_date(date: Date) -> CivilDate {
+    CivilDate::from_epoch_days(i64::from(date.to_julian_day()) - i64::from(UNIX_EPOCH_JULIAN_DAY))
 }
 
-fn local_offset_seconds(unix_timestamp: i64) -> i64 {
+/// Local UTC offset in seconds at the given Unix timestamp.
+pub fn local_offset_seconds(unix_timestamp: i64) -> i64 {
     OffsetDateTime::from_unix_timestamp(unix_timestamp)
         .ok()
         .and_then(|dt| UtcOffset::local_offset_at(dt).ok())
@@ -200,37 +225,38 @@ fn local_offset_seconds(unix_timestamp: i64) -> i64 {
 }
 
 /// Converts a Unix timestamp (seconds) to the local calendar date containing it.
-pub(crate) fn local_date_from_timestamp(seconds: i64) -> SimpleDate {
+pub(crate) fn local_date_from_timestamp(seconds: i64) -> CivilDate {
     let dt = OffsetDateTime::from_unix_timestamp(seconds).unwrap_or(OffsetDateTime::UNIX_EPOCH);
     let offset = UtcOffset::local_offset_at(dt).unwrap_or(UtcOffset::UTC);
     simple_date_from_time_date(dt.to_offset(offset).date())
 }
 
+/// Converts a Unix timestamp to its local calendar date and seconds-of-day.
+pub fn local_date_time_from_unix(seconds: i64) -> (CivilDate, u32) {
+    let offset = local_offset_seconds(seconds);
+    let local = seconds.saturating_add(offset);
+    let date = CivilDate::from_epoch_days(local.div_euclid(86_400));
+    let seconds_of_day = u32::try_from(local.rem_euclid(86_400)).unwrap_or(0);
+    (date, seconds_of_day)
+}
+
 /// Returns a Unix timestamp at the start of `date` in the local timezone.
-pub(crate) fn local_day_start_timestamp(date: SimpleDate) -> i64 {
+pub(crate) fn local_day_start_timestamp(date: CivilDate) -> i64 {
     let base = date.to_epoch_days().saturating_mul(86_400);
-    let offset = local_offset_seconds(base.saturating_add(43_200));
-    let mut ts = base.saturating_sub(offset);
-    for _ in 0..48 {
-        let local = local_date_from_timestamp(ts);
-        if local == date {
-            break;
-        }
-        if local < date {
-            ts = ts.saturating_add(3_600);
+    // The local date is monotonic in the timestamp; search a two-day margin around
+    // UTC midnight for the first instant whose local date is `date`. Binary search
+    // handles arbitrary offsets including 30-minute DST transitions.
+    let mut lo = base.saturating_sub(2 * 86_400);
+    let mut hi = base.saturating_add(2 * 86_400);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if local_date_from_timestamp(mid) < date {
+            lo = mid.saturating_add(1);
         } else {
-            ts = ts.saturating_sub(3_600);
+            hi = mid;
         }
     }
-    for _ in 0..48 {
-        let prev = ts.saturating_sub(3_600);
-        if local_date_from_timestamp(prev) == date {
-            ts = prev;
-        } else {
-            break;
-        }
-    }
-    ts
+    lo
 }
 
 const fn is_leap_year(year: i32) -> bool {
@@ -254,31 +280,31 @@ const fn days_in_month(year: i32, month: u8) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::SimpleDate;
+    use super::CivilDate;
 
     #[test]
     fn round_trip_epoch_days_and_arithmetic() -> Result<(), Box<dyn std::error::Error>> {
-        let date = SimpleDate::parse_iso("2026-12-14").ok_or("valid date")?;
+        let date = CivilDate::parse_iso("2026-12-14").ok_or("valid date")?;
         assert_eq!(date.format_iso(), "2026-12-14");
         assert_eq!(date.format_short(), "12/14");
-        assert_eq!(SimpleDate::from_epoch_days(date.to_epoch_days()), date);
+        assert_eq!(CivilDate::from_epoch_days(date.to_epoch_days()), date);
         assert_eq!(date.weekday_monday_zero(), 0); // 2026-12-14 is Monday
         assert!(!date.is_weekend());
         assert!(date.add_days(5).is_weekend()); // Saturday
 
-        let leap = SimpleDate::parse_iso("2024-02-28").ok_or("valid leap date")?;
+        let leap = CivilDate::parse_iso("2024-02-28").ok_or("valid leap date")?;
         assert_eq!(leap.add_days(1).format_iso(), "2024-02-29");
         assert_eq!(leap.days_between(leap.add_days(10)), 10);
 
         // 2026-12-18 is Friday, 2026-12-21 is Monday.
-        let friday = SimpleDate::parse_iso("2026-12-18").ok_or("valid friday")?;
-        let monday = SimpleDate::parse_iso("2026-12-21").ok_or("valid monday")?;
+        let friday = CivilDate::parse_iso("2026-12-18").ok_or("valid friday")?;
+        let monday = CivilDate::parse_iso("2026-12-21").ok_or("valid monday")?;
         assert_eq!(friday.workdays_inclusive(monday), 2);
         assert_eq!(friday.add_days(1).workdays_inclusive(friday.add_days(2)), 0);
         assert_eq!(monday.workdays_inclusive(friday), 0);
-        assert!(SimpleDate::parse_iso("2025-02-29").is_none());
+        assert!(CivilDate::parse_iso("2025-02-29").is_none());
 
-        let jan31 = SimpleDate::parse_iso("2026-01-31").ok_or("valid jan31")?;
+        let jan31 = CivilDate::parse_iso("2026-01-31").ok_or("valid jan31")?;
         assert_eq!(jan31.add_months(1).format_iso(), "2026-02-28");
         assert_eq!(jan31.add_months(-1).format_iso(), "2025-12-31");
         assert_eq!(jan31.first_of_month().format_iso(), "2026-01-01");
@@ -289,7 +315,7 @@ mod tests {
     #[test]
     fn local_day_boundaries_cover_the_whole_local_calendar_day()
     -> Result<(), Box<dyn std::error::Error>> {
-        let date = SimpleDate::parse_iso("2026-07-15").ok_or("valid date")?;
+        let date = CivilDate::parse_iso("2026-07-15").ok_or("valid date")?;
         let start = super::local_day_start_timestamp(date);
         let next_start = super::local_day_start_timestamp(date.add_days(1));
         assert!(next_start > start);
@@ -299,6 +325,20 @@ mod tests {
             super::local_date_from_timestamp(next_start),
             date.add_days(1)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_extreme_years_and_clamps_month_arithmetic() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert!(CivilDate::parse_iso("999999999-01-01").is_none());
+        let max = CivilDate::parse_iso("9999-12-31").ok_or("valid max date")?;
+        assert_eq!(max.add_months(i32::MAX).year(), CivilDate::MAX_YEAR);
+        let min = CivilDate::new(CivilDate::MIN_YEAR, 1, 1).ok_or("valid min date")?;
+        assert_eq!(min.add_months(i32::MIN).year(), CivilDate::MIN_YEAR);
+        // from_epoch_days clamps far-out values instead of overflowing.
+        assert!(CivilDate::from_epoch_days(i64::MAX).year() <= CivilDate::MAX_YEAR);
+        assert!(CivilDate::from_epoch_days(i64::MIN).year() >= CivilDate::MIN_YEAR);
         Ok(())
     }
 }

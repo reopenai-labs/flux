@@ -1,14 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use flux_core::{
-    NewProject, PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, SimpleDate, UpdateProject,
-};
+use flux_core::{CivilDate, NewProject, Project, ProjectId, ProjectTaskSummary, UpdateProject};
 use rusqlite::{Row, params};
 
 use crate::{Database, StorageError};
 
-const PROJECT_SELECT_COLUMNS: &str = "id, name, description, color_hex, current_version,
-     next_version, next_release_date, sort_order";
+const PROJECT_LIST_SQL: &str = "SELECT id, name, description, color_hex, current_version, next_version, next_release_date, sort_order FROM projects ORDER BY sort_order ASC, id ASC";
+const PROJECT_BY_ID_SQL: &str = "SELECT id, name, description, color_hex, current_version, next_version, next_release_date, sort_order FROM projects WHERE id = ?1";
 
 /// Repository for managing `Project` records and their display order.
 #[derive(Clone)]
@@ -25,12 +23,7 @@ impl ProjectRepository {
     /// Lists all projects ordered by `sort_order ASC, id ASC`.
     pub fn list(&self) -> Result<Vec<Project>, StorageError> {
         self.db.with_connection(|conn| {
-            let sql = format!(
-                "SELECT {PROJECT_SELECT_COLUMNS}
-                 FROM projects
-                 ORDER BY sort_order ASC, id ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(PROJECT_LIST_SQL)?;
             let rows = stmt.query_map([], map_project_row)?;
             let mut projects = Vec::new();
             for row in rows {
@@ -45,7 +38,7 @@ impl ProjectRepository {
         &self,
     ) -> Result<HashMap<ProjectId, ProjectTaskSummary>, StorageError> {
         self.db.with_connection(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT
                      project_id,
                      COUNT(*) AS total_tasks,
@@ -84,7 +77,7 @@ impl ProjectRepository {
         let color_hex = i64::from(input.color_hex);
         let current_version = input.current_version.trim();
         let next_version = input.next_version.trim();
-        let next_release = input.next_release_date.map(SimpleDate::format_iso);
+        let next_release = input.next_release_date.map(CivilDate::format_iso);
 
         self.db.with_transaction(|tx| {
             let next_order: i64 = tx.query_row(
@@ -109,8 +102,7 @@ impl ProjectRepository {
             )?;
 
             let id = tx.last_insert_rowid();
-            let select_sql = format!("SELECT {PROJECT_SELECT_COLUMNS} FROM projects WHERE id = ?1");
-            let project = tx.query_row(&select_sql, params![id], map_project_row)?;
+            let project = tx.query_row(PROJECT_BY_ID_SQL, params![id], map_project_row)?;
             Ok(project)
         })
     }
@@ -122,7 +114,7 @@ impl ProjectRepository {
         let color_hex = i64::from(input.color_hex);
         let current_version = input.current_version.trim();
         let next_version = input.next_version.trim();
-        let next_release = input.next_release_date.map(SimpleDate::format_iso);
+        let next_release = input.next_release_date.map(CivilDate::format_iso);
 
         self.db.with_transaction(|tx| {
             let affected = tx.execute(
@@ -150,8 +142,7 @@ impl ProjectRepository {
                 return Err(StorageError::NotFound(format!("project {}", id.as_i64())));
             }
 
-            let select_sql = format!("SELECT {PROJECT_SELECT_COLUMNS} FROM projects WHERE id = ?1");
-            let project = tx.query_row(&select_sql, params![id.as_i64()], map_project_row)?;
+            let project = tx.query_row(PROJECT_BY_ID_SQL, params![id.as_i64()], map_project_row)?;
             Ok(project)
         })
     }
@@ -171,12 +162,38 @@ impl ProjectRepository {
     /// Persists the exact display order of projects atomically.
     pub fn reorder(&self, ordered_ids: &[ProjectId]) -> Result<(), StorageError> {
         self.db.with_transaction(|tx| {
-            let mut stmt = tx.prepare(
+            let mut seen: HashSet<ProjectId> = HashSet::with_capacity(ordered_ids.len());
+            for id in ordered_ids {
+                if !seen.insert(*id) {
+                    return Err(StorageError::InvalidData(format!(
+                        "duplicate project id {} in order",
+                        id.as_i64()
+                    )));
+                }
+                let exists: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM projects WHERE id = ?1",
+                    params![id.as_i64()],
+                    |row| row.get(0),
+                )?;
+                if exists == 0 {
+                    return Err(StorageError::NotFound(format!("project {}", id.as_i64())));
+                }
+            }
+            let existing: Vec<ProjectId> = tx
+                .prepare_cached("SELECT id FROM projects ORDER BY sort_order ASC, id ASC")?
+                .query_map([], |row| Ok(ProjectId(row.get(0)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut stmt = tx.prepare_cached(
                 "UPDATE projects
                  SET sort_order = ?1, updated_at = unixepoch()
                  WHERE id = ?2",
             )?;
-            for (index, id) in ordered_ids.iter().enumerate() {
+            for (index, id) in ordered_ids
+                .iter()
+                .copied()
+                .chain(existing.into_iter().filter(|id| !seen.contains(id)))
+                .enumerate()
+            {
                 let order = i64::try_from(index).unwrap_or(i64::MAX);
                 stmt.execute(params![order, id.as_i64()])?;
             }
@@ -187,9 +204,28 @@ impl ProjectRepository {
 
 fn map_project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
     let color_raw: i64 = row.get(3)?;
-    let color_hex = u32::try_from(color_raw).unwrap_or(PROJECT_COLORS[0]);
+    let color_hex = u32::try_from(color_raw).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Integer,
+            Box::new(StorageError::InvalidData(format!(
+                "invalid project color_hex `{color_raw}`"
+            ))),
+        )
+    })?;
     let next_release_raw: Option<String> = row.get(6)?;
-    let next_release_date = next_release_raw.as_deref().and_then(SimpleDate::parse_iso);
+    let next_release_date = match next_release_raw.as_deref() {
+        Some(raw) => Some(CivilDate::parse_iso(raw).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                Box::new(StorageError::InvalidData(format!(
+                    "invalid next_release_date `{raw}`"
+                ))),
+            )
+        })?),
+        None => None,
+    };
 
     Ok(Project {
         id: ProjectId(row.get(0)?),
@@ -205,7 +241,7 @@ fn map_project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
 
 #[cfg(test)]
 mod tests {
-    use flux_core::{NewProject, PROJECT_COLORS, SimpleDate, UpdateProject};
+    use flux_core::{CivilDate, NewProject, PROJECT_COLORS, UpdateProject};
 
     use crate::{Database, ProjectRepository};
 
@@ -213,7 +249,7 @@ mod tests {
     fn crud_and_reorder_projects() -> Result<(), Box<dyn std::error::Error>> {
         let db = Database::open_in_memory()?;
         let repo = ProjectRepository::new(db);
-        let release = SimpleDate::parse_iso("2026-12-30").ok_or("valid release date")?;
+        let release = CivilDate::parse_iso("2026-12-30").ok_or("valid release date")?;
 
         let a = repo.create(&NewProject {
             name: "Alpha".into(),

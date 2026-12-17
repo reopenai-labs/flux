@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::{ProjectId, SimpleDate, TaskId};
+use crate::{CivilDate, ProjectId, TaskId};
 
 /// Resolution scope used when querying a [`WorkCalendar`].
 ///
@@ -68,9 +68,9 @@ impl CalendarEventRole {
 pub struct CalendarEventRange {
     pub subscription_id: String,
     pub summary: String,
-    pub start: SimpleDate,
+    pub start: CivilDate,
     /// Inclusive end date (always `>= start`).
-    pub end: SimpleDate,
+    pub end: CivilDate,
     pub role: CalendarEventRole,
 }
 
@@ -113,9 +113,9 @@ pub struct WorkdayOverride {
     pub id: i64,
     pub project_id: Option<ProjectId>,
     pub task_id: Option<TaskId>,
-    pub start: SimpleDate,
+    pub start: CivilDate,
     /// Inclusive end date (always `>= start`).
-    pub end: SimpleDate,
+    pub end: CivilDate,
     pub effect: OverrideEffect,
     pub note: String,
 }
@@ -132,7 +132,7 @@ impl WorkdayOverride {
         }
     }
 
-    fn covers(&self, date: SimpleDate) -> bool {
+    fn covers(&self, date: CivilDate) -> bool {
         self.start <= date && date <= self.end
     }
 
@@ -167,14 +167,6 @@ pub enum DayKind {
 }
 
 impl DayKind {
-    /// Returns `true` when the day counts toward workday statistics and scheduling.
-    pub fn is_workday(&self) -> bool {
-        matches!(
-            self,
-            Self::Workday | Self::MakeupWorkday { .. } | Self::Overtime { .. }
-        )
-    }
-
     /// Short Chinese label used in tooltips and detail panels.
     pub fn label(&self) -> &'static str {
         match self {
@@ -184,27 +176,6 @@ impl DayKind {
             Self::MakeupWorkday { .. } => "调休补班",
             Self::Overtime { .. } => "加班日",
             Self::ManualRest { .. } => "休息日",
-        }
-    }
-
-    /// Event or override name, when present.
-    pub fn name(&self) -> Option<&str> {
-        match self {
-            Self::Workday | Self::Weekend => None,
-            Self::Holiday { name, .. }
-            | Self::MakeupWorkday { name, .. }
-            | Self::Overtime { name }
-            | Self::ManualRest { name } => Some(name),
-        }
-    }
-
-    /// Subscription id for calendar-sourced kinds.
-    pub fn source(&self) -> Option<&str> {
-        match self {
-            Self::Holiday { source, .. } | Self::MakeupWorkday { source, .. } => {
-                (!source.is_empty()).then_some(source.as_str())
-            }
-            _ => None,
         }
     }
 }
@@ -220,25 +191,12 @@ pub enum CalendarSpanKind {
     Event,
 }
 
-impl CalendarSpanKind {
-    /// Short Chinese label for tooltips / legends.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Holiday => "节假日",
-            Self::MakeupWorkday => "调休补班",
-            Self::Overtime => "加班日",
-            Self::ManualRest => "休息日",
-            Self::Event => "日程",
-        }
-    }
-}
-
 /// A contiguous range of days with the same calendar classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalendarSpan {
-    pub start: SimpleDate,
+    pub start: CivilDate,
     /// Inclusive end date.
-    pub end: SimpleDate,
+    pub end: CivilDate,
     pub kind: CalendarSpanKind,
     pub name: String,
     /// Subscription id when sourced from a calendar subscription.
@@ -261,8 +219,8 @@ struct EventEntry {
 
 #[derive(Debug, Clone, Default)]
 struct DayEntries {
-    events: Vec<EventEntry>,
-    overrides: Vec<WorkdayOverride>,
+    events: Vec<usize>,
+    overrides: Vec<usize>,
 }
 
 enum KindRef<'a> {
@@ -282,6 +240,8 @@ enum KindRef<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct WorkCalendar {
     days: BTreeMap<i64, DayEntries>,
+    events: Vec<EventEntry>,
+    overrides: Vec<WorkdayOverride>,
 }
 
 impl WorkCalendar {
@@ -291,34 +251,42 @@ impl WorkCalendar {
         overrides: impl IntoIterator<Item = WorkdayOverride>,
     ) -> Self {
         let mut days: BTreeMap<i64, DayEntries> = BTreeMap::new();
+        let mut stored_events: Vec<EventEntry> = Vec::new();
         for event in events {
             let start = event.start.min(event.end);
             let end = event.end.max(event.start);
-            let mut day = start.to_epoch_days();
+            let start_day = start.to_epoch_days();
             let end_day = end.to_epoch_days();
-            while day <= end_day {
-                days.entry(day).or_default().events.push(EventEntry {
-                    role: event.role,
-                    summary: event.summary.clone(),
-                    subscription_id: event.subscription_id.clone(),
-                });
-                day = day.saturating_add(1);
+            let event_index = stored_events.len();
+            stored_events.push(EventEntry {
+                role: event.role,
+                summary: event.summary,
+                subscription_id: event.subscription_id,
+            });
+            for day in start_day..=end_day {
+                days.entry(day).or_default().events.push(event_index);
             }
         }
+        let mut stored_overrides: Vec<WorkdayOverride> = Vec::new();
         for override_item in overrides {
             let start = override_item.start.min(override_item.end);
             let end = override_item.end.max(override_item.start);
-            let mut day = start.to_epoch_days();
+            let mut normalized = override_item;
+            normalized.start = start;
+            normalized.end = end;
+            let start_day = start.to_epoch_days();
             let end_day = end.to_epoch_days();
-            while day <= end_day {
-                let mut normalized = override_item.clone();
-                normalized.start = start;
-                normalized.end = end;
-                days.entry(day).or_default().overrides.push(normalized);
-                day = day.saturating_add(1);
+            let override_index = stored_overrides.len();
+            stored_overrides.push(normalized);
+            for day in start_day..=end_day {
+                days.entry(day).or_default().overrides.push(override_index);
             }
         }
-        Self { days }
+        Self {
+            days,
+            events: stored_events,
+            overrides: stored_overrides,
+        }
     }
 
     /// A calendar with only the default Monday–Friday workweek rule.
@@ -326,37 +294,58 @@ impl WorkCalendar {
         Self::default()
     }
 
-    fn effective_override(&self, date: SimpleDate, scope: WorkScope) -> Option<&WorkdayOverride> {
-        let entries = self.days.get(&date.to_epoch_days())?;
+    fn effective_override_in<'a>(
+        entries: &'a DayEntries,
+        overrides: &'a [WorkdayOverride],
+        date: CivilDate,
+        scope: WorkScope,
+    ) -> Option<&'a WorkdayOverride> {
         entries
             .overrides
             .iter()
-            .filter(|item| item.covers(date))
-            .filter_map(|item| item.scope_rank(scope).map(|rank| (rank, item.id, item)))
+            .filter_map(|&index| {
+                let item = overrides.get(index)?;
+                item.covers(date)
+                    .then(|| item.scope_rank(scope).map(|rank| (rank, item.id, item)))
+                    .flatten()
+            })
             .max_by_key(|(rank, id, _)| (*rank, *id))
             .map(|(_, _, item)| item)
     }
 
-    fn resolve(&self, date: SimpleDate, scope: WorkScope) -> KindRef<'_> {
-        if let Some(manual) = self.effective_override(date, scope) {
-            return match manual.effect {
-                OverrideEffect::Work => KindRef::Overtime(manual.display_name()),
-                OverrideEffect::Rest => KindRef::ManualRest(manual.display_name()),
-            };
-        }
-        if let Some(entries) = self.days.get(&date.to_epoch_days()) {
-            if let Some(work) = entries
+    fn effective_override(&self, date: CivilDate, scope: WorkScope) -> Option<&WorkdayOverride> {
+        let entries = self.days.get(&date.to_epoch_days())?;
+        Self::effective_override_in(entries, &self.overrides, date, scope)
+    }
+
+    fn resolve_with_entries<'a>(
+        &'a self,
+        entries: Option<&'a DayEntries>,
+        date: CivilDate,
+        scope: WorkScope,
+    ) -> KindRef<'a> {
+        if let Some(entries) = entries {
+            if let Some(manual) = Self::effective_override_in(entries, &self.overrides, date, scope)
+            {
+                return match manual.effect {
+                    OverrideEffect::Work => KindRef::Overtime(manual.display_name()),
+                    OverrideEffect::Rest => KindRef::ManualRest(manual.display_name()),
+                };
+            }
+            let work = entries
                 .events
                 .iter()
-                .find(|event| event.role == CalendarEventRole::Work)
-            {
+                .filter_map(|&index| self.events.get(index))
+                .find(|event| event.role == CalendarEventRole::Work);
+            if let Some(work) = work {
                 return KindRef::MakeupWorkday(&work.summary, &work.subscription_id);
             }
-            if let Some(rest) = entries
+            let rest = entries
                 .events
                 .iter()
-                .find(|event| event.role == CalendarEventRole::Rest)
-            {
+                .filter_map(|&index| self.events.get(index))
+                .find(|event| event.role == CalendarEventRole::Rest);
+            if let Some(rest) = rest {
                 return KindRef::Holiday(&rest.summary, &rest.subscription_id);
             }
         }
@@ -367,8 +356,25 @@ impl WorkCalendar {
         }
     }
 
+    fn resolve(&self, date: CivilDate, scope: WorkScope) -> KindRef<'_> {
+        let entries = self.days.get(&date.to_epoch_days());
+        self.resolve_with_entries(entries, date, scope)
+    }
+
+    fn resolved_kind_is_workday(
+        &self,
+        entries: &DayEntries,
+        date: CivilDate,
+        scope: WorkScope,
+    ) -> bool {
+        matches!(
+            self.resolve_with_entries(Some(entries), date, scope),
+            KindRef::Workday | KindRef::MakeupWorkday(..) | KindRef::Overtime(_)
+        )
+    }
+
     /// Returns the resolved day classification for `date` within `scope`.
-    pub fn day_kind(&self, date: SimpleDate, scope: WorkScope) -> DayKind {
+    pub fn day_kind(&self, date: CivilDate, scope: WorkScope) -> DayKind {
         match self.resolve(date, scope) {
             KindRef::Workday => DayKind::Workday,
             KindRef::Weekend => DayKind::Weekend,
@@ -390,7 +396,7 @@ impl WorkCalendar {
     }
 
     /// Returns whether `date` is a working day within `scope`.
-    pub fn is_workday(&self, date: SimpleDate, scope: WorkScope) -> bool {
+    pub fn is_workday(&self, date: CivilDate, scope: WorkScope) -> bool {
         matches!(
             self.resolve(date, scope),
             KindRef::Workday | KindRef::MakeupWorkday(..) | KindRef::Overtime(_)
@@ -398,39 +404,37 @@ impl WorkCalendar {
     }
 
     /// Returns the effective manual override covering `date` in `scope`, if any.
-    pub fn override_at(&self, date: SimpleDate, scope: WorkScope) -> Option<&WorkdayOverride> {
+    pub fn override_at(&self, date: CivilDate, scope: WorkScope) -> Option<&WorkdayOverride> {
         self.effective_override(date, scope)
     }
 
     /// Number of working days in the inclusive range `[start, end]`.
-    pub fn workdays_inclusive(&self, start: SimpleDate, end: SimpleDate, scope: WorkScope) -> i64 {
+    pub fn workdays_inclusive(&self, start: CivilDate, end: CivilDate, scope: WorkScope) -> i64 {
         if end < start {
             return 0;
         }
         let lo = start.to_epoch_days();
         let hi = end.to_epoch_days();
-        let has_entries = self
-            .days
-            .range(lo..=hi)
-            .any(|(_, entries)| !entries.events.is_empty() || !entries.overrides.is_empty());
-        if !has_entries {
-            return start.workdays_inclusive(end);
-        }
-        let mut count = 0;
-        let mut day = lo;
-        while day <= hi {
-            if self.is_workday(SimpleDate::from_epoch_days(day), scope) {
-                count += 1;
+        // Start from the O(1) weekday count and adjust only days carrying
+        // calendar events or manual overrides.
+        let mut count = start.workdays_inclusive(end);
+        for (&day, entries) in self.days.range(lo..=hi) {
+            let date = CivilDate::from_epoch_days(day);
+            let actual_workday = self.resolved_kind_is_workday(entries, date, scope);
+            let default_workday = !date.is_weekend();
+            match (default_workday, actual_workday) {
+                (false, true) => count += 1,
+                (true, false) => count -= 1,
+                _ => {}
             }
-            day = day.saturating_add(1);
         }
-        count
+        count.max(0)
     }
 
     /// Number of working days in the half-open interval `(start, end]`.
     ///
     /// Returns `0` when `end <= start`.
-    pub fn workdays_after(&self, start: SimpleDate, end: SimpleDate, scope: WorkScope) -> i64 {
+    pub fn workdays_after(&self, start: CivilDate, end: CivilDate, scope: WorkScope) -> i64 {
         if end <= start {
             return 0;
         }
@@ -438,7 +442,7 @@ impl WorkCalendar {
     }
 
     /// First working day on or after `date`.
-    pub fn next_workday_on_or_after(&self, date: SimpleDate, scope: WorkScope) -> SimpleDate {
+    pub fn next_workday_on_or_after(&self, date: CivilDate, scope: WorkScope) -> CivilDate {
         let mut cursor = date;
         for _ in 0..4000 {
             if self.is_workday(cursor, scope) {
@@ -450,7 +454,7 @@ impl WorkCalendar {
     }
 
     /// Last working day on or before `date`.
-    pub fn prev_workday_on_or_before(&self, date: SimpleDate, scope: WorkScope) -> SimpleDate {
+    pub fn prev_workday_on_or_before(&self, date: CivilDate, scope: WorkScope) -> CivilDate {
         let mut cursor = date;
         for _ in 0..4000 {
             if self.is_workday(cursor, scope) {
@@ -469,10 +473,10 @@ impl WorkCalendar {
     /// holiday or weekend instead of sticking at the original date.
     pub fn snap_near_reference(
         &self,
-        date: SimpleDate,
-        reference: SimpleDate,
+        date: CivilDate,
+        reference: CivilDate,
         scope: WorkScope,
-    ) -> SimpleDate {
+    ) -> CivilDate {
         match date.cmp(&reference) {
             std::cmp::Ordering::Less => self.prev_workday_on_or_before(date, scope),
             std::cmp::Ordering::Greater => self.next_workday_on_or_after(date, scope),
@@ -484,19 +488,42 @@ impl WorkCalendar {
     ///
     /// Positive values advance to the `delta`-th working day strictly after
     /// `date`; negative values move backwards; `0` returns `date` unchanged.
-    pub fn shift_workdays(&self, date: SimpleDate, delta: i64, scope: WorkScope) -> SimpleDate {
+    pub fn shift_workdays(&self, date: CivilDate, delta: i64, scope: WorkScope) -> CivilDate {
+        const MAX_SCAN_DAYS: i64 = 36_600;
         let mut cursor = date;
         let mut remaining = delta;
-        while remaining > 0 {
-            cursor = cursor.add_days(1);
-            if self.is_workday(cursor, scope) {
-                remaining -= 1;
+        let mut scanned = 0_i64;
+        while remaining != 0 && scanned < MAX_SCAN_DAYS {
+            let current_day = cursor.to_epoch_days();
+            if remaining >= 5
+                && self
+                    .days
+                    .range(current_day + 1..=current_day + 7)
+                    .next()
+                    .is_none()
+            {
+                cursor = cursor.add_days(7);
+                remaining -= 5;
+                scanned += 7;
+                continue;
             }
-        }
-        while remaining < 0 {
-            cursor = cursor.add_days(-1);
+            if remaining <= -5
+                && self
+                    .days
+                    .range((current_day - 7)..current_day)
+                    .next()
+                    .is_none()
+            {
+                cursor = cursor.add_days(-7);
+                remaining += 5;
+                scanned += 7;
+                continue;
+            }
+            let step = if remaining > 0 { 1 } else { -1 };
+            cursor = cursor.add_days(step);
+            scanned += 1;
             if self.is_workday(cursor, scope) {
-                remaining += 1;
+                remaining -= step;
             }
         }
         cursor
@@ -505,17 +532,19 @@ impl WorkCalendar {
     /// Merged contiguous holiday / override spans overlapping `[start, end]`.
     pub fn spans_in(
         &self,
-        start: SimpleDate,
-        end: SimpleDate,
+        start: CivilDate,
+        end: CivilDate,
         scope: WorkScope,
     ) -> Vec<CalendarSpan> {
         if end < start {
             return Vec::new();
         }
+        let lo = start.to_epoch_days();
+        let hi = end.to_epoch_days();
         let mut spans: Vec<CalendarSpan> = Vec::new();
-        let mut day = start;
-        while day <= end {
-            let candidate = match self.resolve(day, scope) {
+        for (&epoch_day, entries) in self.days.range(lo..=hi) {
+            let day = CivilDate::from_epoch_days(epoch_day);
+            let candidate = match self.resolve_with_entries(Some(entries), day, scope) {
                 KindRef::Holiday(name, source) => Some((
                     CalendarSpanKind::Holiday,
                     name.to_string(),
@@ -557,7 +586,6 @@ impl WorkCalendar {
                     });
                 }
             }
-            day = day.add_days(1);
         }
         spans
     }
@@ -565,61 +593,57 @@ impl WorkCalendar {
     /// Merged contiguous display-only event spans overlapping `[start, end]`.
     pub fn event_spans_in(
         &self,
-        start: SimpleDate,
-        end: SimpleDate,
+        start: CivilDate,
+        end: CivilDate,
         scope: WorkScope,
     ) -> Vec<CalendarSpan> {
         if end < start {
             return Vec::new();
         }
+        let lo = start.to_epoch_days();
+        let hi = end.to_epoch_days();
         let mut spans: Vec<CalendarSpan> = Vec::new();
-        let mut day = start;
-        while day <= end {
-            if let Some(entries) = self.days.get(&day.to_epoch_days()) {
-                for event in entries
-                    .events
-                    .iter()
-                    .filter(|event| event.role == CalendarEventRole::Display)
-                {
-                    // Skip display events on days where a manual/holiday kind wins
-                    // the footer track to avoid clutter; the day itself is still
-                    // represented by the primary span.
-                    let has_primary = !matches!(
-                        self.resolve(day, scope),
-                        KindRef::Workday | KindRef::Weekend
-                    );
-                    if has_primary {
+        let mut span_index: HashMap<(String, String), usize> = HashMap::new();
+        for (&epoch_day, entries) in self.days.range(lo..=hi) {
+            let day = CivilDate::from_epoch_days(epoch_day);
+            // Skip display events on days where a manual/holiday kind wins
+            // the footer track to avoid clutter; the day itself is still
+            // represented by the primary span.
+            let has_primary = !matches!(
+                self.resolve_with_entries(Some(entries), day, scope),
+                KindRef::Workday | KindRef::Weekend
+            );
+            if has_primary {
+                continue;
+            }
+            for &event_index in &entries.events {
+                let Some(event) = self.events.get(event_index) else {
+                    continue;
+                };
+                if event.role != CalendarEventRole::Display {
+                    continue;
+                }
+                let key = (event.summary.clone(), event.subscription_id.clone());
+                if let Some(&index) = span_index.get(&key) {
+                    let span = &mut spans[index];
+                    if span.end.add_days(1) == day {
+                        span.end = day;
                         continue;
                     }
-                    let can_extend = spans.iter_mut().rev().find(|span| {
-                        span.kind == CalendarSpanKind::Event
-                            && span.name == event.summary
-                            && span.source == event.subscription_id
-                    });
-                    if let Some(last) = can_extend {
-                        if last.end.add_days(1) == day {
-                            last.end = day;
-                        } else if last.end < day {
-                            spans.push(CalendarSpan {
-                                start: day,
-                                end: day,
-                                kind: CalendarSpanKind::Event,
-                                name: event.summary.clone(),
-                                source: event.subscription_id.clone(),
-                            });
-                        }
-                    } else {
-                        spans.push(CalendarSpan {
-                            start: day,
-                            end: day,
-                            kind: CalendarSpanKind::Event,
-                            name: event.summary.clone(),
-                            source: event.subscription_id.clone(),
-                        });
+                    if span.end >= day {
+                        continue;
                     }
                 }
+                let new_index = spans.len();
+                spans.push(CalendarSpan {
+                    start: day,
+                    end: day,
+                    kind: CalendarSpanKind::Event,
+                    name: event.summary.clone(),
+                    source: event.subscription_id.clone(),
+                });
+                span_index.insert(key, new_index);
             }
-            day = day.add_days(1);
         }
         spans
     }
@@ -632,10 +656,10 @@ mod tests {
         CalendarEventRange, CalendarEventRole, CalendarSpanKind, DayKind, OverrideEffect,
         WorkCalendar, WorkScope, WorkdayOverride,
     };
-    use crate::{ProjectId, SimpleDate, TaskId};
+    use crate::{CivilDate, ProjectId, TaskId};
 
-    fn day(iso: &str) -> SimpleDate {
-        SimpleDate::parse_iso(iso).expect("valid date")
+    fn day(iso: &str) -> CivilDate {
+        CivilDate::parse_iso(iso).expect("valid date")
     }
 
     fn scope() -> WorkScope {
@@ -864,6 +888,39 @@ mod tests {
         );
         assert_eq!(
             calendar.workdays_inclusive(day("2026-12-18"), day("2026-12-23"), scope()),
+            2
+        );
+    }
+
+    #[test]
+    fn workdays_inclusive_adjusts_for_partial_holiday_and_overtime() {
+        let events = vec![CalendarEventRange {
+            subscription_id: "cn".into(),
+            summary: "假期".into(),
+            start: day("2026-12-21"),
+            end: day("2026-12-21"),
+            role: CalendarEventRole::Rest,
+        }];
+        let overrides = vec![override_item(
+            1,
+            Some(1),
+            None,
+            "2026-12-19",
+            "2026-12-19",
+            OverrideEffect::Work,
+            "周末加班",
+        )];
+        let calendar = WorkCalendar::new(events, overrides);
+        let project_scope = WorkScope::project(ProjectId(1));
+        // Fri 18th + Mon 21st(holiday) + Sat 19th(overtime) => 2 workdays.
+        assert_eq!(
+            calendar.workdays_inclusive(day("2026-12-18"), day("2026-12-21"), project_scope),
+            2
+        );
+        assert_eq!(
+            calendar
+                .spans_in(day("2026-12-18"), day("2026-12-22"), project_scope)
+                .len(),
             2
         );
     }

@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "crates/flux_app",
     "crates/flux_assets",
-    "crates/flux_calendar",
+    "crates/flux_ics",
     "crates/flux_config",
     "crates/flux_core",
     "crates/flux_macos",
@@ -15,12 +15,12 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 # Internal crates
 flux_assets = { path = "crates/flux_assets" }
-flux_calendar = { path = "crates/flux_calendar" }
+flux_ics = { path = "crates/flux_ics" }
 flux_config = { path = "crates/flux_config" }
 flux_core = { path = "crates/flux_core" }
 flux_macos = { path = "crates/flux_macos" }
@@ -79,7 +79,6 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
-too_many_lines = "allow"
 
 [profile.release]
 lto = "thin"

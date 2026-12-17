@@ -3,13 +3,18 @@
 //! All `unsafe` in this crate is confined to bridging `raw-window-handle`
 //! pointers into typed `objc2` objects on the `AppKit` main thread.
 
+use raw_window_handle::HasWindowHandle;
+
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAutoresizingMaskOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(target_os = "macos")]
+use raw_window_handle::RawWindowHandle;
 
 /// Installs or updates the native macOS sidebar material behind the window.
 ///
@@ -23,6 +28,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 /// The first call creates and attaches the effect view; later calls only sync
 /// its light/dark appearance when `dark` changes, so it is safe to invoke on
 /// every render pass.
+#[cfg(target_os = "macos")]
 pub fn sync_sidebar_material(window: &impl HasWindowHandle, dark: bool) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -60,16 +66,15 @@ pub fn sync_sidebar_material(window: &impl HasWindowHandle, dark: bool) {
             NSAppearanceNameAqua
         }
     };
-    if let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
-        let already_matches = effect_view
-            .appearance()
-            .is_some_and(|current| current.name().isEqualToString(desired_name));
-        if !already_matches {
-            effect_view.setAppearance(Some(&desired));
-        }
+    let already_matches = effect_view
+        .appearance()
+        .is_some_and(|current| current.name().isEqualToString(desired_name));
+    if !already_matches && let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
+        effect_view.setAppearance(Some(&desired));
     }
 }
 
+#[cfg(target_os = "macos")]
 fn find_sidebar_material(container: &NSView) -> Option<objc2::rc::Retained<NSVisualEffectView>> {
     container.subviews().iter().find_map(|subview| {
         subview
@@ -79,6 +84,7 @@ fn find_sidebar_material(container: &NSView) -> Option<objc2::rc::Retained<NSVis
     })
 }
 
+#[cfg(target_os = "macos")]
 fn install_sidebar_material(
     container: &NSView,
     mtm: MainThreadMarker,
@@ -95,3 +101,7 @@ fn install_sidebar_material(
     container.addSubview_positioned_relativeTo(effect_as_view, NSWindowOrderingMode::Below, None);
     effect_view
 }
+
+/// Non-macOS stub so the workspace can still be checked and tested.
+#[cfg(not(target_os = "macos"))]
+pub fn sync_sidebar_material(_window: &impl HasWindowHandle, _dark: bool) {}

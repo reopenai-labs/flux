@@ -13,8 +13,8 @@ pub use actions::{
     AutoFitColumns, CopyAction, CutAction, FocusSearch, JumpToToday, MinimizeWindow,
     NewProjectAction, NewTaskAction, OpenSettings, PasteAction, Quit, RedoAction, SelectAllAction,
     TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly,
-    ToggleColAssignee, ToggleColDependencies, ToggleColEndDate, ToggleColExpectedLaunch,
-    ToggleColPriority, ToggleColStage, ToggleColStartDate, ToggleSidebar, UndoAction, ZoomWindow,
+    ToggleColAssignee, ToggleColEndDate, ToggleColExpectedLaunch, ToggleColPriority,
+    ToggleColRemarks, ToggleColStage, ToggleColStartDate, ToggleSidebar, UndoAction, ZoomWindow,
     register_app_menus, register_keybindings,
 };
 pub use theme::{ColorPair, Theme};

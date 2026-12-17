@@ -1,0 +1,429 @@
+use super::WorkspaceView;
+use flux_config::AppConfig;
+use flux_config::CalendarSubscription;
+use flux_config::CalendarSubscriptionRole;
+use flux_core::CivilDate;
+use flux_core::OverrideEffect;
+use flux_core::ProjectId;
+use flux_core::Task;
+use flux_core::TaskId;
+use flux_core::WorkCalendar;
+use flux_core::WorkScope;
+use flux_core::now_unix_seconds;
+use flux_core::unix_day_start;
+use flux_ics::sync_subscription;
+use flux_storage::CalendarSyncState;
+use gpui::Context;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+use tracing::error;
+
+impl WorkspaceView {
+    /// Returns the calendar scope used for a task (project + task overrides).
+    pub(crate) fn scope_for_task(task: &Task) -> WorkScope {
+        WorkScope::task(task.project_id, task.id)
+    }
+
+    /// Returns the calendar scope for a task id, falling back to the selected project.
+    pub(crate) fn scope_for_task_id(&self, task_id: TaskId) -> WorkScope {
+        self.tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .map_or_else(
+                || WorkScope::project(self.selected_project_id.unwrap_or(ProjectId(0))),
+                |task| WorkScope::task(task.project_id, task.id),
+            )
+    }
+
+    /// Reloads cached calendar events, overrides, and sync states from SQLite.
+    pub(crate) fn reload_calendar(&mut self, cx: &mut Context<'_, Self>) {
+        let repo = self.calendar_repo.clone();
+        let config = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let events = repo.load_events()?;
+                    let overrides = repo.load_overrides()?;
+                    let sync_states = repo.load_sync_states()?;
+                    let filtered = filter_calendar_events(events, &config);
+                    let calendar = WorkCalendar::new(filtered, overrides.clone());
+                    Ok::<_, flux_storage::StorageError>((calendar, overrides, sync_states))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match loaded {
+                    Ok((calendar, overrides, sync_states)) => {
+                        this.calendar = Arc::new(calendar);
+                        this.calendar_overrides = overrides;
+                        this.calendar_sync_states =
+                            filter_calendar_sync_states(sync_states, &this.config);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to reload calendar data");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn subscription_needs_sync(&self, subscription_id: &str, now: i64) -> bool {
+        match self.calendar_sync_states.get(subscription_id) {
+            None => true,
+            Some(state) => {
+                state.last_synced_at <= 0 || now.saturating_sub(state.last_synced_at) >= 86_400
+            }
+        }
+    }
+
+    /// Synchronizes enabled calendar subscriptions in the background.
+    ///
+    /// When `force` is `false`, only subscriptions that have never synced or
+    /// whose cache is older than 24 hours are refreshed.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn sync_calendars(&mut self, force: bool, cx: &mut Context<'_, Self>) {
+        if self.config.calendar_subscriptions.is_empty() {
+            return;
+        }
+        if self.calendar_syncing {
+            self.calendar_resync_pending = true;
+            return;
+        }
+        let now = now_unix_seconds();
+        let subscriptions: Vec<CalendarSubscription> = self
+            .config
+            .calendar_subscriptions
+            .iter()
+            .filter(|subscription| subscription.enabled)
+            .filter(|subscription| force || self.subscription_needs_sync(&subscription.id, now))
+            .cloned()
+            .collect();
+        if subscriptions.is_empty() {
+            return;
+        }
+        self.calendar_syncing = true;
+        cx.notify();
+        let repo = self.calendar_repo.clone();
+        let today = CivilDate::today();
+        let window_start =
+            CivilDate::new(today.year() - 1, 1, 1).unwrap_or_else(|| today.add_days(-366));
+        let window_end =
+            CivilDate::new(today.year() + 2, 12, 31).unwrap_or_else(|| today.add_days(730));
+
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    subscriptions
+                        .into_iter()
+                        .map(|subscription| {
+                            let result = sync_subscription(&subscription, window_start, window_end);
+                            (subscription.id, result)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+            let Ok(active_ids) = this.update(cx, |this, _| {
+                this.config
+                    .calendar_subscriptions
+                    .iter()
+                    .map(|subscription| subscription.id.clone())
+                    .collect::<HashSet<String>>()
+            }) else {
+                return;
+            };
+
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    for (subscription_id, outcome) in fetched {
+                        if !active_ids.contains(&subscription_id) {
+                            // Subscription was removed while syncing; discard results
+                            // and clean up any cached rows for it.
+                            if let Err(err) = repo.remove_subscription_events(&subscription_id) {
+                                error!(error = %err, subscription = %subscription_id, "failed to clean removed calendar subscription");
+                            }
+                            continue;
+                        }
+                        match outcome {
+                            Ok(events) => {
+                                if let Err(err) =
+                                    repo.replace_subscription_events(&subscription_id, &events)
+                                {
+                                    error!(error = %err, subscription = %subscription_id, "failed to cache calendar events");
+                                    let _ = repo.record_sync_error(&subscription_id, &err.to_string());
+                                } else if let Err(err) =
+                                    repo.record_sync_success(&subscription_id, now)
+                                {
+                                    error!(error = %err, subscription = %subscription_id, "failed to record calendar sync state");
+                                }
+                            }
+                            Err(err) => {
+                                let message = err.to_string();
+                                error!(error = %message, subscription = %subscription_id, "calendar subscription sync failed");
+                                let _ = repo.record_sync_error(&subscription_id, &message);
+                            }
+                        }
+                    }
+                    let events = repo.load_events()?;
+                    let overrides = repo.load_overrides()?;
+                    let sync_states = repo.load_sync_states()?;
+                    Ok::<_, flux_storage::StorageError>((events, overrides, sync_states))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.calendar_syncing = false;
+                match result {
+                    Ok((events, overrides, sync_states)) => {
+                        let filtered = filter_calendar_events(events, &this.config);
+                        let filtered_states =
+                            filter_calendar_sync_states(sync_states, &this.config);
+                        this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
+                        this.calendar_overrides = overrides;
+                        this.calendar_sync_states = filtered_states;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to reload calendar after sync");
+                    }
+                }
+                let pending = std::mem::take(&mut this.calendar_resync_pending);
+                if pending {
+                    this.sync_calendars(true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Adds a calendar subscription from the Settings form.
+    pub(crate) fn add_calendar_subscription(&mut self, cx: &mut Context<'_, Self>) {
+        let name = self.calendar_name_input.read(cx).value().trim().to_string();
+        let url = self.calendar_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.calendar_form_error = Some("请填写日历地址".into());
+            cx.notify();
+            return;
+        }
+        let name = if name.is_empty() {
+            "未命名日历".to_string()
+        } else {
+            name
+        };
+        let mut suffix = 0_u32;
+        let mut id = format!("sub-{}", now_unix_seconds());
+        while self
+            .config
+            .calendar_subscriptions
+            .iter()
+            .any(|subscription| subscription.id == id)
+        {
+            suffix = suffix.saturating_add(1);
+            id = format!("sub-{}-{suffix}", now_unix_seconds());
+        }
+        self.config
+            .calendar_subscriptions
+            .push(CalendarSubscription::new(id, name, url));
+        self.calendar_name_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.calendar_url_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.calendar_form_error = None;
+        self.persist_config(cx);
+        self.sync_calendars(true, cx);
+        cx.notify();
+    }
+
+    /// Removes a calendar subscription and its cached events.
+    pub(crate) fn remove_calendar_subscription(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let id = id.to_string();
+        self.config
+            .calendar_subscriptions
+            .retain(|subscription| subscription.id != id);
+        self.calendar_sync_states.remove(&id);
+        self.persist_config(cx);
+        let repo = self.calendar_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    repo.remove_subscription_events(&id)?;
+                    let events = repo.load_events()?;
+                    let overrides = repo.load_overrides()?;
+                    let sync_states = repo.load_sync_states()?;
+                    Ok::<_, flux_storage::StorageError>((events, overrides, sync_states))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((events, overrides, sync_states)) => {
+                        let filtered = filter_calendar_events(events, &this.config);
+                        let filtered_states =
+                            filter_calendar_sync_states(sync_states, &this.config);
+                        this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
+                        this.calendar_overrides = overrides;
+                        this.calendar_sync_states = filtered_states;
+                        this.status_message = None;
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to remove calendar subscription");
+                        this.status_message = Some("删除日历订阅失败，请重试".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Enables or disables a calendar subscription.
+    pub(crate) fn toggle_calendar_subscription(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        if let Some(subscription) = self
+            .config
+            .calendar_subscriptions
+            .iter_mut()
+            .find(|subscription| subscription.id == id)
+        {
+            subscription.enabled = !subscription.enabled;
+            let enabled = subscription.enabled;
+            self.persist_config(cx);
+            self.reload_calendar(cx);
+            if enabled {
+                self.sync_calendars(false, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Cycles the default event role of a subscription (rest → work → display).
+    pub(crate) fn cycle_calendar_subscription_role(
+        &mut self,
+        id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(subscription) = self
+            .config
+            .calendar_subscriptions
+            .iter_mut()
+            .find(|subscription| subscription.id == id)
+        {
+            subscription.role = match subscription.role {
+                CalendarSubscriptionRole::Rest => CalendarSubscriptionRole::Work,
+                CalendarSubscriptionRole::Work => CalendarSubscriptionRole::Display,
+                CalendarSubscriptionRole::Display => CalendarSubscriptionRole::Rest,
+            };
+            self.persist_config(cx);
+            self.sync_calendars(true, cx);
+            cx.notify();
+        }
+    }
+
+    /// Saves a task-level manual workday override and refreshes the calendar.
+    pub(crate) fn add_task_override(
+        &mut self,
+        task_id: TaskId,
+        effect: OverrideEffect,
+        start: CivilDate,
+        end: CivilDate,
+        note: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .map(|task| task.project_id)
+            .or(self.selected_project_id)
+        else {
+            return;
+        };
+        self.set_date_cell_menu(None);
+        let repo = self.calendar_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    repo.add_override(Some(project_id), Some(task_id), start, end, effect, &note)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.status_message = None;
+                        this.reload_calendar(cx);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to add workday override");
+                        this.status_message = Some("保存工作日覆盖失败，请重试".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Deletes a manual workday override and refreshes the calendar.
+    pub(crate) fn delete_workday_override(&mut self, id: i64, cx: &mut Context<'_, Self>) {
+        let repo = self.calendar_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { repo.delete_override(id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = result {
+                    error!(error = %err, "failed to delete workday override");
+                    this.status_message = Some("删除工作日覆盖失败，请重试".into());
+                } else {
+                    this.reload_calendar(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+pub(super) fn filter_calendar_events(
+    events: Vec<flux_core::CalendarEventRange>,
+    config: &AppConfig,
+) -> Vec<flux_core::CalendarEventRange> {
+    let enabled: Vec<&str> = config
+        .calendar_subscriptions
+        .iter()
+        .filter(|subscription| subscription.enabled)
+        .map(|subscription| subscription.id.as_str())
+        .collect();
+    events
+        .into_iter()
+        .filter(|event| enabled.contains(&event.subscription_id.as_str()))
+        .collect()
+}
+
+pub(super) fn filter_calendar_sync_states(
+    states: HashMap<String, CalendarSyncState>,
+    config: &AppConfig,
+) -> HashMap<String, CalendarSyncState> {
+    let ids: HashSet<&str> = config
+        .calendar_subscriptions
+        .iter()
+        .map(|subscription| subscription.id.as_str())
+        .collect();
+    states
+        .into_iter()
+        .filter(|(subscription_id, _)| ids.contains(subscription_id.as_str()))
+        .collect()
+}
+
+pub(super) fn noon_timestamp(date: CivilDate) -> i64 {
+    unix_day_start(date).saturating_add(43_200)
+}

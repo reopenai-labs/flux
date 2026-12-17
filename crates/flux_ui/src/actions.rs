@@ -32,7 +32,7 @@ actions!(
         ToggleColExpectedLaunch,
         ToggleColStartDate,
         ToggleColEndDate,
-        ToggleColDependencies,
+        ToggleColRemarks,
     ]
 );
 
@@ -96,6 +96,34 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         label: "重做",
         default_key: "cmd-shift-z",
         editable: true,
+    },
+    ShortcutSpec {
+        id: "cut",
+        category: "编辑",
+        label: "剪切",
+        default_key: "cmd-x",
+        editable: false,
+    },
+    ShortcutSpec {
+        id: "copy",
+        category: "编辑",
+        label: "复制",
+        default_key: "cmd-c",
+        editable: false,
+    },
+    ShortcutSpec {
+        id: "paste",
+        category: "编辑",
+        label: "粘贴",
+        default_key: "cmd-v",
+        editable: false,
+    },
+    ShortcutSpec {
+        id: "select_all",
+        category: "编辑",
+        label: "全选",
+        default_key: "cmd-a",
+        editable: false,
     },
     ShortcutSpec {
         id: "toggle_sidebar",
@@ -289,7 +317,7 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
                         MenuItem::action(col_label(4, "预计上线"), ToggleColExpectedLaunch),
                         MenuItem::action(col_label(5, "开始日期"), ToggleColStartDate),
                         MenuItem::action(col_label(6, "结束日期"), ToggleColEndDate),
-                        MenuItem::action(col_label(7, "备注"), ToggleColDependencies),
+                        MenuItem::action(col_label(7, "备注"), ToggleColRemarks),
                     ],
                     disabled: false,
                 }),
@@ -352,32 +380,31 @@ pub fn format_keystroke_macos(spec: &str) -> String {
     let mut alt = false;
     let mut shift = false;
     let mut cmd = false;
-    let mut main_key = String::new();
-
-    for token in spec.split('-') {
-        match token.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => ctrl = true,
-            "alt" | "option" => alt = true,
-            "shift" => shift = true,
-            "cmd" | "platform" | "super" => cmd = true,
-            "" => {}
-            other => {
-                main_key = match other {
-                    "space" => "Space".to_string(),
-                    "enter" | "return" => "↩".to_string(),
-                    "escape" => "⎋".to_string(),
-                    "backspace" => "⌫".to_string(),
-                    "delete" => "⌦".to_string(),
-                    "tab" => "⇥".to_string(),
-                    "up" => "↑".to_string(),
-                    "down" => "↓".to_string(),
-                    "left" => "←".to_string(),
-                    "right" => "→".to_string(),
-                    _ => other.to_ascii_uppercase(),
-                };
+    let mut remaining = spec;
+    let main_key = loop {
+        let Some((head, tail)) = remaining.split_once('-') else {
+            break format_main_key(remaining);
+        };
+        match head.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => {
+                ctrl = true;
+                remaining = tail;
             }
+            "alt" | "option" => {
+                alt = true;
+                remaining = tail;
+            }
+            "shift" => {
+                shift = true;
+                remaining = tail;
+            }
+            "cmd" | "platform" | "super" => {
+                cmd = true;
+                remaining = tail;
+            }
+            _ => break format_main_key(remaining),
         }
-    }
+    };
 
     let mut out = String::new();
     if ctrl {
@@ -396,6 +423,22 @@ pub fn format_keystroke_macos(spec: &str) -> String {
     out
 }
 
+fn format_main_key(key: &str) -> String {
+    match key.to_ascii_lowercase().as_str() {
+        "space" => "Space".to_string(),
+        "enter" | "return" => "↩".to_string(),
+        "escape" => "⎋".to_string(),
+        "backspace" => "⌫".to_string(),
+        "delete" => "⌦".to_string(),
+        "tab" => "⇥".to_string(),
+        "up" => "↑".to_string(),
+        "down" => "↓".to_string(),
+        "left" => "←".to_string(),
+        "right" => "→".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::format_keystroke_macos;
@@ -405,5 +448,6 @@ mod tests {
         assert_eq!(format_keystroke_macos("cmd-,"), "⌘,");
         assert_eq!(format_keystroke_macos("cmd-shift-n"), "⇧⌘N");
         assert_eq!(format_keystroke_macos("cmd-ctrl-s"), "⌃⌘S");
+        assert_eq!(format_keystroke_macos("cmd--"), "⌘-");
     }
 }

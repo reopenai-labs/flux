@@ -6,10 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+raw-window-handle.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
-raw-window-handle.workspace = true
 
 # This crate is the single sanctioned AppKit FFI boundary; every unsafe block
 # carries a SAFETY comment. It deliberately opts out of the workspace
@@ -30,4 +32,3 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
-too_many_lines = "allow"

@@ -1,11 +1,14 @@
 use flux_config::{AppConfig, DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
-use flux_core::{CalendarSpanKind, DayKind, GanttTask, StageKey, TaskPriority, TaskStatus};
+use flux_core::{CalendarSpanKind, DayKind, StageKey, Task, TaskPriority, TaskStatus};
 use gpui::{Global, Hsla, Pixels, WindowAppearance, px, rgb};
 
 /// A semantic color pair distinguishing decorative fills from accessible text colors.
 #[derive(Debug, Clone, Copy)]
 pub struct ColorPair {
-    /// Saturated fill color for bars, blocks, and flags (used with white foreground text).
+    /// Saturated accent color for dots, borders, and translucent tints.
+    ///
+    /// Pair with [`Self::text`] for readable text; use `on_accent` only where
+    /// the fill's contrast against white has been verified.
     pub fill: Hsla,
     /// Foreground text color guaranteed to meet WCAG AA (>= 4.5:1) on the theme surface.
     pub text: Hsla,
@@ -187,7 +190,7 @@ impl Theme {
             text_muted: rgb(0x0098_989F).into(),
             accent: rgb(0x000A_84FF).into(),
             accent_fill: rgb(0x0009_74DF).into(),
-            accent_fill_hover: rgb(0x001A_84EC).into(),
+            accent_fill_hover: rgb(0x000B_6FD6).into(),
             accent_fill_active: rgb(0x0007_5EB6).into(),
             accent_text: rgb(0x005A_B0FF).into(),
             on_accent: rgb(0x00FF_FFFF).into(),
@@ -213,16 +216,6 @@ impl Theme {
                 rgb(0x0081_8CF8).into(), // Indigo
             ],
         }
-    }
-
-    /// Resolves the active theme from user preference and macOS system appearance.
-    pub fn resolve(mode: ThemeMode, appearance: WindowAppearance) -> Self {
-        Self::resolve_with_options(
-            mode,
-            FontSizePreset::Medium,
-            DEFAULT_SIDEBAR_TRANSPARENCY,
-            appearance,
-        )
     }
 
     /// Resolves the active theme from the full `AppConfig` and macOS window appearance.
@@ -282,7 +275,7 @@ impl Theme {
     }
 
     /// Returns the stage color pair representing a task's current display stage.
-    pub fn task_stage_pair(&self, task: &GanttTask) -> ColorPair {
+    pub fn task_stage_pair(&self, task: &Task) -> ColorPair {
         if task.stages.is_empty() {
             match task.status {
                 TaskStatus::Pending => self.priority_p2,
@@ -336,16 +329,6 @@ impl Theme {
         bar_color.opacity(opacity)
     }
 
-    /// Returns the semantic fill/text color pair for a calendar day kind.
-    pub fn day_kind_pair(&self, kind: &DayKind) -> ColorPair {
-        match kind {
-            DayKind::Holiday { .. } | DayKind::ManualRest { .. } => self.holiday,
-            DayKind::MakeupWorkday { .. } => self.makeup,
-            DayKind::Overtime { .. } => self.overtime,
-            DayKind::Workday | DayKind::Weekend => self.priority_p2,
-        }
-    }
-
     /// Returns the subtle column background tint for a calendar day kind.
     pub fn day_kind_bg(&self, kind: &DayKind) -> Option<Hsla> {
         match kind {
@@ -383,6 +366,120 @@ impl Theme {
                     .opacity(if self.is_dark { 0.15 } else { 0.11 })
             }
             TaskPriority::P2 => self.sidebar,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColorPair, Theme};
+    use gpui::Hsla;
+
+    fn relative_luminance(color: Hsla) -> f32 {
+        let rgb = color.to_rgb();
+        let linear = |channel: f32| {
+            if channel <= 0.039_28 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    }
+
+    fn contrast_ratio(foreground: Hsla, background: Hsla) -> f32 {
+        let fg = relative_luminance(foreground);
+        let bg = relative_luminance(background);
+        (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+    }
+
+    fn assert_aa(label: &str, foreground: Hsla, background: Hsla) {
+        let ratio = contrast_ratio(foreground, background);
+        assert!(
+            ratio >= 4.5,
+            "{label} contrast {ratio:.2}:1 is below WCAG AA 4.5:1"
+        );
+    }
+
+    fn semantic_pairs(theme: &Theme) -> Vec<(&'static str, ColorPair)> {
+        vec![
+            ("holiday", theme.holiday),
+            ("makeup", theme.makeup),
+            ("overtime", theme.overtime),
+            ("calendar_event", theme.calendar_event),
+            ("stage_design", theme.stage_design),
+            ("stage_dev", theme.stage_dev),
+            ("stage_integration", theme.stage_integration),
+            ("stage_test", theme.stage_test),
+            ("stage_uat", theme.stage_uat),
+            ("stage_release", theme.stage_release),
+            ("priority_p0", theme.priority_p0),
+            ("priority_p1", theme.priority_p1),
+            ("priority_p2", theme.priority_p2),
+            ("warning", theme.warning),
+            ("release", theme.release),
+        ]
+    }
+
+    #[test]
+    fn semantic_color_pairs_meet_wcag_aa() {
+        for (mode, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            for (name, pair) in semantic_pairs(&theme) {
+                assert_aa(
+                    &format!("{mode} {name}.text on surface"),
+                    pair.text,
+                    theme.surface,
+                );
+                assert_aa(
+                    &format!("{mode} {name}.text on background"),
+                    pair.text,
+                    theme.background,
+                );
+            }
+            for (name, fill) in [
+                ("stage_design", theme.stage_design.fill),
+                ("stage_dev", theme.stage_dev.fill),
+                ("stage_integration", theme.stage_integration.fill),
+                ("stage_test", theme.stage_test.fill),
+                ("stage_uat", theme.stage_uat.fill),
+                ("stage_release", theme.stage_release.fill),
+            ] {
+                assert_aa(
+                    &format!("{mode} on_accent on {name}.fill"),
+                    theme.on_accent,
+                    fill,
+                );
+            }
+            for (name, foreground) in [
+                ("text_primary", theme.text_primary),
+                ("text_secondary", theme.text_secondary),
+                ("text_muted", theme.text_muted),
+                ("accent_text", theme.accent_text),
+                ("danger", theme.danger),
+                ("success", theme.success),
+            ] {
+                assert_aa(
+                    &format!("{mode} {name} on surface"),
+                    foreground,
+                    theme.surface,
+                );
+                assert_aa(
+                    &format!("{mode} {name} on background"),
+                    foreground,
+                    theme.background,
+                );
+            }
+            for (name, fill) in [
+                ("accent_fill", theme.accent_fill),
+                ("accent_fill_hover", theme.accent_fill_hover),
+                ("accent_fill_active", theme.accent_fill_active),
+            ] {
+                assert_aa(
+                    &format!("{mode} on_accent on {name}"),
+                    theme.on_accent,
+                    fill,
+                );
+            }
         }
     }
 }

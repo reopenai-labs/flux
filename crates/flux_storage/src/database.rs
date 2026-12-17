@@ -59,6 +59,18 @@ impl Database {
         Ok(result)
     }
 
+    /// Executes a multi-statement read inside a consistent `DEFERRED` snapshot.
+    pub fn with_read_transaction<T, F>(&self, op: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, StorageError>,
+    {
+        let mut guard = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let result = op(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Runs `PRAGMA optimize;` prior to graceful application shutdown.
     pub fn optimize(&self) -> Result<(), StorageError> {
         self.with_connection(|conn| {
@@ -95,22 +107,22 @@ mod tests {
 
         db.with_transaction(|tx| {
             tx.execute(
-                "INSERT INTO app_metadata (key, value) VALUES (?1, ?2)",
-                params!["schema_owner", "flux"],
+                "INSERT INTO projects (name, sort_order) VALUES (?1, ?2)",
+                params!["schema_owner", 0],
             )?;
             Ok(())
         })?;
 
         let value: String = db.with_connection(|conn| {
             let v = conn.query_row(
-                "SELECT value FROM app_metadata WHERE key = ?1",
-                params!["schema_owner"],
+                "SELECT name FROM projects WHERE sort_order = ?1",
+                params![0],
                 |row| row.get(0),
             )?;
             Ok(v)
         })?;
 
-        assert_eq!(value, "flux");
+        assert_eq!(value, "schema_owner");
         db.optimize()?;
         Ok(())
     }

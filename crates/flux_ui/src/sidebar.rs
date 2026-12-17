@@ -1,25 +1,58 @@
 use flux_core::{
-    PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, SimpleDate, WorkCalendar, WorkScope,
+    CivilDate, PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, WorkCalendar, WorkScope,
 };
 use gpui::{
-    Context, Div, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString, Stateful,
-    Window, WindowControlArea, div, img, prelude::*, px, relative, rgb, svg,
+    Context, Div, Entity, FontWeight, Hsla, IntoElement, MouseButton, Render, SharedString,
+    Stateful, Subscription, WeakEntity, Window, WindowControlArea, div, img, prelude::*, px,
+    relative, rgb, svg,
 };
 
 use crate::Theme;
-use crate::workspace::{DraggedProject, ProjectFormMode, SIDEBAR_RESIZABLE, WorkspaceView};
+use crate::workspace::{
+    DraggedProject, ProjectFormMode, SIDEBAR_RESIZABLE, ViewActions, WorkspaceView,
+};
 
 const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
+
+/// Independent GPUI entity rendering the project list sidebar.
+pub(crate) struct SidebarView {
+    workspace: WeakEntity<WorkspaceView>,
+    _subscription: Subscription,
+}
+
+impl SidebarView {
+    pub(crate) fn new(workspace: &Entity<WorkspaceView>, cx: &mut Context<'_, Self>) -> Self {
+        let subscription = cx.observe(workspace, |_, _, cx| cx.notify());
+        Self {
+            workspace: workspace.downgrade(),
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return div().into_any_element();
+        };
+        let theme = *cx.global::<Theme>();
+        let is_fullscreen = window.is_fullscreen();
+        let actions = ViewActions::new(self.workspace.clone());
+        workspace.read_with(cx, |view, _app| {
+            render_sidebar(view, is_fullscreen, theme, &actions).into_any_element()
+        })
+    }
+}
 
 /// Renders the left project list sidebar panel following macOS HIG conventions.
 pub(crate) fn render_sidebar(
     view: &WorkspaceView,
     is_fullscreen: bool,
-    cx: &mut Context<'_, WorkspaceView>,
+    theme: Theme,
+    cx: &ViewActions,
 ) -> Div {
-    let theme = *cx.global::<Theme>();
     let is_creating = matches!(
-        view.project_form.as_ref().map(|f| &f.mode),
+        view.project_form().map(|f| &f.mode),
         Some(ProjectFormMode::Create)
     );
 
@@ -90,11 +123,7 @@ pub(crate) fn render_sidebar(
         })
 }
 
-fn render_sidebar_header(
-    is_fullscreen: bool,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
+fn render_sidebar_header(is_fullscreen: bool, theme: Theme, cx: &ViewActions) -> Div {
     div()
         .h(px(52.0))
         .pl(px(if is_fullscreen { 12.0 } else { 80.0 }))
@@ -221,15 +250,16 @@ impl Render for DragProjectPreview {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_project_row(
     view: &WorkspaceView,
     project: &Project,
     theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
+    cx: &ViewActions,
 ) -> Stateful<Div> {
     let project_id = project.id;
     let is_editing = matches!(
-        view.project_form.as_ref().map(|f| &f.mode),
+        view.project_form().map(|f| &f.mode),
         Some(ProjectFormMode::Edit(id)) if *id == project_id
     );
     if is_editing {
@@ -451,11 +481,11 @@ fn format_version_badge(current: &str, next: &str) -> Option<String> {
 }
 
 fn format_release_countdown(
-    release_date: SimpleDate,
+    release_date: CivilDate,
     calendar: &WorkCalendar,
     project_id: ProjectId,
 ) -> (String, ReleaseTone) {
-    let today = SimpleDate::today();
+    let today = CivilDate::today();
     let scope = WorkScope::project(project_id);
     let date_str = if release_date.year() == today.year() {
         format!("{:02}-{:02}", release_date.month(), release_date.day())
@@ -492,7 +522,7 @@ fn render_project_row_actions(
     project_id: ProjectId,
     group_name: SharedString,
     theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
+    cx: &ViewActions,
 ) -> Stateful<Div> {
     let raw_id = u64::try_from(project_id.as_i64()).unwrap_or(0);
 
@@ -521,12 +551,13 @@ fn render_project_row_actions(
         .child("···")
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_expanded_project_card(
     view: &WorkspaceView,
     theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
+    cx: &ViewActions,
 ) -> Stateful<Div> {
-    let Some(form) = &view.project_form else {
+    let Some(form) = view.project_form() else {
         return div().id("project-card-empty");
     };
 
@@ -678,7 +709,7 @@ fn render_expanded_project_card(
                                 })
                                 .child(release_date.map_or_else(
                                     || "选择发布日期…".to_string(),
-                                    SimpleDate::format_iso,
+                                    CivilDate::format_iso,
                                 )),
                         )
                         .child(
@@ -828,16 +859,17 @@ fn render_form_field(
         .child(input)
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_inline_release_calendar(
-    view_month: SimpleDate,
-    selected: Option<SimpleDate>,
+    view_month: CivilDate,
+    selected: Option<CivilDate>,
     theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
+    cx: &ViewActions,
 ) -> Div {
     let first = view_month.first_of_month();
     let offset = i64::from(first.weekday_monday_zero());
     let grid_start = first.add_days(-offset);
-    let today = SimpleDate::today();
+    let today = CivilDate::today();
 
     div()
         .w_full()

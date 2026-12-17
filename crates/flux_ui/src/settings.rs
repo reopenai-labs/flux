@@ -1,13 +1,13 @@
 use flux_config::{DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
-use flux_core::{OverrideEffect, SimpleDate};
+use flux_core::date_from_unix;
 use gpui::{
-    Context, Div, FontWeight, IntoElement, MouseButton, WindowControlArea, canvas, div, prelude::*,
-    px, relative,
+    Context, Div, Entity, FontWeight, IntoElement, MouseButton, Render, Subscription, WeakEntity,
+    Window, WindowControlArea, canvas, div, prelude::*, px, relative,
 };
 
 use crate::Theme;
 use crate::actions::{SHORTCUT_SPECS, effective_key_for, format_keystroke_macos};
-use crate::workspace::WorkspaceView;
+use crate::workspace::{ViewActions, WorkspaceView};
 
 /// Active section inside the dedicated Settings page.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -18,12 +18,43 @@ pub(crate) enum SettingsTab {
     Calendar,
 }
 
+/// Independent GPUI entity rendering the dedicated Settings page.
+pub(crate) struct SettingsView {
+    workspace: WeakEntity<WorkspaceView>,
+    _subscription: Subscription,
+}
+
+impl SettingsView {
+    pub(crate) fn new(workspace: &Entity<WorkspaceView>, cx: &mut Context<'_, Self>) -> Self {
+        let subscription = cx.observe(workspace, |_, _, cx| cx.notify());
+        Self {
+            workspace: workspace.downgrade(),
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return div().into_any_element();
+        };
+        let theme = *cx.global::<Theme>();
+        let is_fullscreen = window.is_fullscreen();
+        let actions = ViewActions::new(self.workspace.clone());
+        workspace.read_with(cx, |view, _app| {
+            render_settings_page(view, is_fullscreen, theme, &actions).into_any_element()
+        })
+    }
+}
+
 /// Renders the dedicated full-page macOS Settings view (`⌘,`).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn render_settings_page(
     view: &WorkspaceView,
     is_fullscreen: bool,
     theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
+    cx: &ViewActions,
 ) -> impl IntoElement {
     let tab = view.settings_tab;
     let nav_item = |target: SettingsTab, id: &'static str, label: &'static str| {
@@ -77,6 +108,7 @@ pub(crate) fn render_settings_page(
         )
         .child(
             div()
+                .relative()
                 .w(px(232.0))
                 .h_full()
                 .flex_shrink_0()
@@ -207,11 +239,8 @@ pub(crate) fn render_settings_page(
         )
 }
 
-fn render_appearance_pane(
-    view: &WorkspaceView,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
+#[allow(clippy::too_many_lines)]
+fn render_appearance_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) -> Div {
     let current_mode = view.config.theme;
     let current_font = view.config.font_size;
     let current_transparency = view.config.sidebar_transparency.min(100);
@@ -733,10 +762,15 @@ fn render_appearance_pane(
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(font_option(FontSizePreset::Small, "settings-font-small"))
-                        .child(font_option(FontSizePreset::Medium, "settings-font-medium"))
-                        .child(font_option(FontSizePreset::Large, "settings-font-large"))
-                        .child(font_option(FontSizePreset::ExtraLarge, "settings-font-xl")),
+                        .children(FontSizePreset::ALL.into_iter().map(|preset| {
+                            let id = match preset {
+                                FontSizePreset::Small => "settings-font-small",
+                                FontSizePreset::Medium => "settings-font-medium",
+                                FontSizePreset::Large => "settings-font-large",
+                                FontSizePreset::ExtraLarge => "settings-font-xl",
+                            };
+                            font_option(preset, id)
+                        })),
                 )
                 .child(
                     div()
@@ -793,11 +827,8 @@ fn render_settings_field(
         .child(input)
 }
 
-fn render_calendar_pane(
-    view: &WorkspaceView,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
+#[allow(clippy::too_many_lines)]
+fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) -> Div {
     let syncing = view.calendar_syncing;
     let has_subscriptions = !view.config.calendar_subscriptions.is_empty();
 
@@ -817,13 +848,13 @@ fn render_calendar_pane(
                             .text_size(theme.font_px(18.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
-                            .child("节假日与工作日历"),
+                            .child("日历"),
                     )
                     .child(
                         div()
                             .text_size(theme.font_px(12.5))
                             .text_color(theme.text_muted)
-                            .child("订阅 iCalendar (.ics) 日历，让节假日、调休补班与手动加班进入甘特图和排期计算。"),
+                            .child("管理日历订阅，将相关日期信息同步到工作区。"),
                     ),
             )
             .child(
@@ -862,7 +893,11 @@ fn render_calendar_pane(
                                 }),
                             )
                     })
-                    .child(if syncing { "同步中…" } else { "立即同步" }),
+                    .child(if syncing {
+                        "同步中…"
+                    } else {
+                        "立即同步"
+                    }),
             ),
     );
 
@@ -901,54 +936,50 @@ fn render_calendar_pane(
                             .text_size(theme.font_px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
-                            .child("添加订阅"),
+                            .child("添加日历"),
                     )
                     .child(
                         div()
                             .text_size(theme.font_px(12.0))
                             .text_color(theme.text_muted)
-                            .child("支持 https://、webcal:// 地址或本地 .ics 文件路径；标题含「班 / 上班 / 补班」的事件会自动识别为补班工作日。"),
+                            .child("填写名称与地址，添加后将同步到工作区。"),
                     ),
             )
             .child(render_settings_field(
-                "日历名称",
+                "名称",
                 view.calendar_name_input.clone(),
                 theme,
             ))
             .child(render_settings_field(
-                "日历地址 / 路径",
+                "地址或路径",
                 view.calendar_url_input.clone(),
                 theme,
             ))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("settings-calendar-add-btn")
-                            .h(px(30.0))
-                            .px_3p5()
-                            .rounded(px(7.0))
-                            .bg(theme.accent_fill)
-                            .flex()
-                            .items_center()
-                            .text_size(theme.font_px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.on_accent)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.accent_fill_hover))
-                            .active(move |s| s.bg(theme.accent_fill_active))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.add_calendar_subscription(cx);
-                                }),
-                            )
-                            .child("添加订阅"),
-                    ),
+                div().flex().items_center().justify_end().child(
+                    div()
+                        .id("settings-calendar-add-btn")
+                        .h(px(30.0))
+                        .px_3p5()
+                        .rounded(px(7.0))
+                        .bg(theme.accent_fill)
+                        .flex()
+                        .items_center()
+                        .text_size(theme.font_px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.on_accent)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.accent_fill_hover))
+                        .active(move |s| s.bg(theme.accent_fill_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.add_calendar_subscription(cx);
+                            }),
+                        )
+                        .child("添加日历"),
+                ),
             ),
     );
 
@@ -958,7 +989,7 @@ fn render_calendar_pane(
             .text_size(theme.font_px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.text_muted)
-            .child("已订阅日历"),
+            .child("已添加的日历"),
     );
     if view.config.calendar_subscriptions.is_empty() {
         list_section = list_section.child(
@@ -971,7 +1002,7 @@ fn render_calendar_pane(
                 .border_color(theme.border)
                 .text_size(theme.font_px(12.5))
                 .text_color(theme.text_muted)
-                .child("尚未订阅任何日历。添加节假日日历后，甘特图底部会显示节假日轨道，排期与等待也会自动跳过节假日。"),
+                .child("尚未添加日历订阅。"),
         );
     } else {
         let rows = view
@@ -981,7 +1012,7 @@ fn render_calendar_pane(
             .enumerate()
             .map(|(idx, subscription)| {
                 let id = subscription.id.clone();
-                let role_label = format!("角色：{}", subscription.role.label());
+                let role_label = format!("类型：{}", subscription.role.label());
                 let enabled = subscription.enabled;
                 let sync_state = view.calendar_sync_states.get(&subscription.id);
                 let status_text = match sync_state {
@@ -991,8 +1022,7 @@ fn render_calendar_pane(
                     Some(state) if state.last_synced_at > 0 => (
                         format!(
                             "上次同步 {}",
-                            SimpleDate::from_epoch_days(state.last_synced_at.div_euclid(86_400))
-                                .format_iso()
+                            date_from_unix(state.last_synced_at).format_iso()
                         ),
                         theme.text_muted,
                     ),
@@ -1138,141 +1168,12 @@ fn render_calendar_pane(
     }
     content = content.child(list_section);
 
-    let mut overrides_section = div().flex().flex_col().gap_1p5().child(
-        div()
-            .px_1()
-            .text_size(theme.font_px(11.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_muted)
-            .child("手动工作日覆盖（加班 / 休息）"),
-    );
-    if view.calendar_overrides.is_empty() {
-        overrides_section = overrides_section.child(
-            div()
-                .px_3p5()
-                .py_4()
-                .rounded(px(10.0))
-                .bg(theme.surface)
-                .border_1()
-                .border_color(theme.border)
-                .text_size(theme.font_px(12.5))
-                .text_color(theme.text_muted)
-                .child("暂无手动覆盖。在甘特图任务行的时间轴单元格上右键，可将某天、整个周末或整个节假日设为加班日 / 休息日。"),
-        );
-    } else {
-        let rows = view
-            .calendar_overrides
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let (effect_label, dot) = match item.effect {
-                    OverrideEffect::Work => ("加班日", theme.overtime.fill),
-                    OverrideEffect::Rest => ("休息日", theme.holiday.fill),
-                };
-                let range = if item.start == item.end {
-                    item.start.format_iso()
-                } else {
-                    format!("{} ~ {}", item.start.format_iso(), item.end.format_iso())
-                };
-                let scope_label = if let Some(task_id) = item.task_id {
-                    view.tasks
-                        .iter()
-                        .find(|task| task.id == task_id)
-                        .map_or_else(
-                            || format!("任务 #{}", task_id.as_i64()),
-                            |task| format!("任务 · {}", task.title),
-                        )
-                } else if let Some(project_id) = item.project_id {
-                    view.projects
-                        .iter()
-                        .find(|project| project.id == project_id)
-                        .map_or_else(
-                            || format!("项目 #{}", project_id.as_i64()),
-                            |project| format!("项目 · {}", project.name),
-                        )
-                } else {
-                    "全局".to_string()
-                };
-                let note = if item.note.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", item.note.trim())
-                };
-                let id = item.id;
-                div()
-                    .px_3p5()
-                    .py_2p5()
-                    .when(idx > 0, |el| el.border_t_1().border_color(theme.grid_line))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(7.0)).rounded_full().flex_shrink_0().bg(dot))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(theme.font_px(12.5))
-                                    .text_color(theme.text_primary)
-                                    .child(format!("{effect_label} · {range}")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.font_px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .truncate()
-                                    .child(format!("{scope_label}{note}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("settings-override-delete", idx))
-                            .h(px(24.0))
-                            .px_2()
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .text_size(theme.font_px(11.5))
-                            .text_color(theme.danger)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.danger.opacity(0.10)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.delete_workday_override(id, cx);
-                                }),
-                            )
-                            .child("删除"),
-                    )
-            })
-            .collect::<Vec<_>>();
-        overrides_section = overrides_section.child(
-            div()
-                .rounded(px(10.0))
-                .bg(theme.surface)
-                .border_1()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .children(rows),
-        );
-    }
-    content = content.child(overrides_section);
     content
 }
 
-fn render_shortcuts_pane(
-    view: &WorkspaceView,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    let categories = ["通用", "文件", "编辑", "视图", "窗口"];
+#[allow(clippy::too_many_lines)]
+fn render_shortcuts_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) -> Div {
+    let categories = ["通用", "文件", "编辑", "视图"];
     let has_custom_shortcuts = !view.config.keybindings.is_empty();
 
     let mut content = div().flex().flex_col().gap_4().child(
@@ -1388,7 +1289,7 @@ fn render_shortcuts_pane(
             let spec_id = spec.id;
             let is_recording = view.recording_shortcut_id == Some(spec_id);
             let effective = effective_key_for(spec, &view.config.keybindings);
-            let is_customized = spec.editable && effective != spec.default_key;
+            let is_customized = effective != spec.default_key;
             let key_display = if is_recording {
                 "按下快捷键…".to_string()
             } else {
@@ -1420,28 +1321,24 @@ fn render_shortcuts_pane(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if is_recording {
                     theme.accent_text
-                } else if spec.editable {
-                    theme.text_primary
                 } else {
-                    theme.text_muted
+                    theme.text_primary
                 })
-                .when(spec.editable, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| {
-                            s.bg(if is_recording {
-                                theme.surface_selected
-                            } else {
-                                theme.surface_hover
-                            })
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.begin_shortcut_recording(spec_id, cx);
-                            }),
-                        )
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if is_recording {
+                        theme.surface_selected
+                    } else {
+                        theme.surface_hover
+                    })
                 })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.begin_shortcut_recording(spec_id, cx);
+                    }),
+                )
                 .child(key_display);
 
             rows = rows.child(

@@ -1,13 +1,15 @@
 mod ics;
 
-use std::io::Read as _;
+use std::io::Read;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use flux_config::{CalendarSubscription, CalendarSubscriptionRole};
-use flux_core::{CalendarEventRange, CalendarEventRole, SimpleDate};
+use flux_core::{CalendarEventRange, CalendarEventRole, CivilDate};
 use thiserror::Error;
 
-pub use ics::{CalendarOccurrence, parse_ics};
+pub use ics::CalendarOccurrence;
+pub(crate) use ics::parse_ics;
 
 /// Errors raised while fetching or parsing calendar subscriptions.
 #[derive(Debug, Error)]
@@ -20,35 +22,88 @@ pub enum CalendarError {
     Parse(String),
 }
 
+const MAX_ICS_BYTES: usize = 4 * 1024 * 1024;
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .user_agent("Flux Calendar/0.1")
+            .build()
+    })
+}
+
+fn read_limited(reader: impl Read) -> Result<Vec<u8>, CalendarError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(u64::try_from(MAX_ICS_BYTES + 1).unwrap_or(u64::MAX))
+        .read_to_end(&mut bytes)
+        .map_err(|err| CalendarError::Fetch(err.to_string()))?;
+    if bytes.len() > MAX_ICS_BYTES {
+        return Err(CalendarError::Fetch("日历内容超过 4 MiB 上限".to_string()));
+    }
+    Ok(bytes)
+}
+
+fn percent_decode(input: &str) -> Result<String, CalendarError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (
+                (bytes[index + 1] as char).to_digit(16),
+                (bytes[index + 2] as char).to_digit(16),
+            )
+        {
+            let decoded = u8::try_from(high * 16 + low).unwrap_or(0);
+            out.push(decoded);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|err| CalendarError::Fetch(format!("invalid file URI encoding: {err}")))
+}
+
+fn decode_file_uri(rest: &str) -> Result<String, CalendarError> {
+    let path_part = rest
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("localhost"))
+        .and_then(|_| rest.get(9..))
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or(rest);
+    percent_decode(path_part)
+}
+
 /// Fetches an `.ics` document from an HTTP(S)/webcal URL or a local file path.
-pub fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
+pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err(CalendarError::Fetch("日历地址为空".into()));
     }
-    let normalized = if let Some(rest) = trimmed.strip_prefix("webcal://") {
-        format!("https://{rest}")
+    let lowered = trimmed.to_ascii_lowercase();
+    let normalized = if lowered.starts_with("webcal://") {
+        format!("https://{}", trimmed.get(9..).unwrap_or(""))
     } else {
         trimmed.to_string()
     };
-    if normalized.starts_with("http://") || normalized.starts_with("https://") {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(20))
-            .user_agent("Flux Calendar/0.1")
-            .build();
-        let response = agent
+    let normalized_lower = normalized.to_ascii_lowercase();
+    if normalized_lower.starts_with("http://") || normalized_lower.starts_with("https://") {
+        let response = http_agent()
             .get(&normalized)
             .call()
             .map_err(|err| CalendarError::Fetch(err.to_string()))?;
-        let mut body = String::new();
-        let mut reader = response.into_reader().take(4 * 1024 * 1024);
-        reader
-            .read_to_string(&mut body)
-            .map_err(|err| CalendarError::Fetch(err.to_string()))?;
-        return Ok(body);
+        let bytes = read_limited(response.into_reader())?;
+        return String::from_utf8(bytes)
+            .map_err(|err| CalendarError::Fetch(format!("invalid UTF-8 calendar body: {err}")));
     }
-    let path = if let Some(rest) = trimmed.strip_prefix("file://") {
-        rest.to_string()
+    let path = if lowered.starts_with("file://") {
+        decode_file_uri(trimmed.get(7..).unwrap_or(""))?
     } else if let Some(rest) = trimmed.strip_prefix("~/") {
         match std::env::var("HOME") {
             Ok(home) => format!("{home}/{rest}"),
@@ -57,23 +112,27 @@ pub fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     } else {
         trimmed.to_string()
     };
-    std::fs::read_to_string(&path).map_err(|err| CalendarError::Fetch(format!("{path}: {err}")))
+    let file =
+        std::fs::File::open(&path).map_err(|err| CalendarError::Fetch(format!("{path}: {err}")))?;
+    let bytes = read_limited(file)?;
+    String::from_utf8(bytes)
+        .map_err(|err| CalendarError::Fetch(format!("{path}: invalid UTF-8: {err}")))
 }
 
 /// Parses a subscription's `.ics` content, expands recurrences inside the
 /// window, and classifies each occurrence into a calendar event range.
-pub fn parse_subscription(
+pub(crate) fn parse_subscription(
     subscription: &CalendarSubscription,
     ics_text: &str,
-    window_start: SimpleDate,
-    window_end: SimpleDate,
+    window_start: CivilDate,
+    window_end: CivilDate,
 ) -> Result<Vec<CalendarEventRange>, CalendarError> {
     let occurrences = parse_ics(ics_text, window_start, window_end)?;
     Ok(classify_occurrences(subscription, &occurrences))
 }
 
 /// Classifies raw occurrences using the subscription role and keyword rules.
-pub fn classify_occurrences(
+pub(crate) fn classify_occurrences(
     subscription: &CalendarSubscription,
     occurrences: &[CalendarOccurrence],
 ) -> Vec<CalendarEventRange> {
@@ -144,8 +203,8 @@ fn clean_summary(summary: &str) -> String {
 /// Fetches, parses, and classifies a subscription within the given date window.
 pub fn sync_subscription(
     subscription: &CalendarSubscription,
-    window_start: SimpleDate,
-    window_end: SimpleDate,
+    window_start: CivilDate,
+    window_end: CivilDate,
 ) -> Result<Vec<CalendarEventRange>, CalendarError> {
     let text = fetch_ics_text(&subscription.url)?;
     parse_subscription(subscription, &text, window_start, window_end)
@@ -155,13 +214,13 @@ pub fn sync_subscription(
 #[allow(clippy::expect_used)]
 mod tests {
     use flux_config::{CalendarSubscription, CalendarSubscriptionRole};
-    use flux_core::{CalendarEventRole, SimpleDate};
+    use flux_core::{CalendarEventRole, CivilDate};
 
     use super::{classify_occurrences, fetch_ics_text, parse_subscription};
     use crate::ics::parse_ics;
 
-    fn day(iso: &str) -> SimpleDate {
-        SimpleDate::parse_iso(iso).expect("valid date")
+    fn day(iso: &str) -> CivilDate {
+        CivilDate::parse_iso(iso).expect("valid date")
     }
 
     #[test]

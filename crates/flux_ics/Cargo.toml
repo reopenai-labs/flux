@@ -1,5 +1,5 @@
 [package]
-name = "flux_calendar"
+name = "flux_ics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

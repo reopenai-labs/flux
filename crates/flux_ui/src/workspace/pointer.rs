@@ -1,0 +1,612 @@
+use super::BarDragMode;
+use super::BarDragState;
+use super::MAX_COL_WIDTH;
+use super::MAX_SIDEBAR_WIDTH;
+use super::MAX_TABLE_PANE_WIDTH;
+use super::MIN_COL_WIDTHS;
+use super::MIN_SIDEBAR_WIDTH;
+use super::MIN_TABLE_PANE_WIDTH;
+use super::SIDEBAR_RESIZABLE;
+use super::StageDragState;
+use super::WorkspaceView;
+use super::calendar::noon_timestamp;
+use super::compute_default_left_date;
+use super::update_payload_from;
+use flux_core::CivilDate;
+use flux_core::StageId;
+use flux_core::StageState;
+use flux_core::TaskId;
+use flux_core::TaskStatus;
+use flux_core::UpdateStage;
+use gpui::Context;
+use gpui::MouseMoveEvent;
+use gpui::MouseUpEvent;
+use gpui::Window;
+use gpui::point;
+use gpui::px;
+use std::sync::Arc;
+use std::time::Duration;
+
+impl WorkspaceView {
+    pub(crate) fn start_sidebar_resize(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        if !SIDEBAR_RESIZABLE {
+            return;
+        }
+        self.set_resizing_sidebar(Some((start_x, self.sidebar_width)));
+        cx.notify();
+    }
+
+    pub(crate) fn start_split_resize(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        self.set_resizing_split(Some((start_x, self.table_pane_width)));
+        cx.notify();
+    }
+
+    pub(crate) fn start_table_scrollbar_drag(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        let current_scroll: f32 = (-f32::from(self.table_h_scroll.offset().x)).max(0.0);
+        self.set_dragging_table_scrollbar(Some((start_x, current_scroll)));
+        cx.notify();
+    }
+
+    pub(crate) fn set_hovered_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            if self.hovered_stage != Some((task_id, stage_id)) {
+                self.hovered_stage = Some((task_id, stage_id));
+                self.hover_anchor = window.mouse_position();
+                cx.notify();
+            }
+        } else if self.hovered_stage == Some((task_id, stage_id)) {
+            self.hovered_stage = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_hovered_wait_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            if self.hovered_wait_stage != Some((task_id, stage_id)) {
+                self.hovered_wait_stage = Some((task_id, stage_id));
+                self.hover_anchor = window.mouse_position();
+                cx.notify();
+            }
+        } else if self.hovered_wait_stage == Some((task_id, stage_id)) {
+            self.hovered_wait_stage = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_hovered_expected_stage(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            self.hovered_expected_stage = Some((task_id, stage_id));
+            self.hover_pending_task = None;
+            self.hover_task_timer = None;
+            self.hovered_timeline_task = Some(task_id);
+            self.hover_anchor = window.mouse_position();
+            cx.notify();
+        } else if self.hovered_expected_stage == Some((task_id, stage_id)) {
+            self.hovered_expected_stage = None;
+            if self.bar_hovered_task == Some(task_id) {
+                self.hovered_timeline_task = Some(task_id);
+                self.hover_anchor = window.mouse_position();
+            } else if self.hovered_timeline_task == Some(task_id) {
+                self.hovered_timeline_task = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_hovered_timeline_task(
+        &mut self,
+        task_id: TaskId,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            self.bar_hovered_task = Some(task_id);
+            if self.hovered_timeline_task == Some(task_id)
+                || self.hover_pending_task == Some(task_id)
+            {
+                return;
+            }
+            self.hover_pending_task = Some(task_id);
+            self.hovered_timeline_task = None;
+            self.hover_anchor = window.mouse_position();
+            self.hover_task_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.hover_pending_task == Some(task_id) {
+                        this.hover_pending_task = None;
+                        this.hovered_timeline_task = Some(task_id);
+                        cx.notify();
+                    }
+                });
+            }));
+            cx.notify();
+        } else {
+            if self.bar_hovered_task == Some(task_id) {
+                self.bar_hovered_task = None;
+            }
+            let mut changed = false;
+            if self.hover_pending_task == Some(task_id) {
+                self.hover_pending_task = None;
+                self.hover_task_timer = None;
+                changed = true;
+            }
+            if self.hovered_timeline_task == Some(task_id)
+                && self
+                    .hovered_expected_stage
+                    .is_none_or(|(expected_task, _)| expected_task != task_id)
+            {
+                self.hovered_timeline_task = None;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Positions the timeline viewport at the adaptive default left date.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn scroll_timeline_to_default(&self) {
+        let today = CivilDate::today();
+        let earliest_start = self.tasks.iter().map(|t| t.start_date).min();
+        let default_left = compute_default_left_date(today, earliest_start);
+        let (timeline_start, _) = self.compute_timeline_window();
+        let offset_days = timeline_start.days_between(default_left).max(0);
+        let scroll_x = (offset_days as f32) * self.day_width();
+        self.set_timeline_horizontal_scroll(scroll_x);
+    }
+
+    pub(crate) fn start_timeline_pan(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        let current_scroll = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
+        self.set_panning_timeline(Some((start_x, current_scroll)));
+        cx.notify();
+    }
+
+    pub(crate) fn start_timeline_scrollbar_drag(
+        &mut self,
+        start_x: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let current_scroll = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
+        self.set_dragging_timeline_scrollbar(Some((start_x, current_scroll)));
+        cx.notify();
+    }
+
+    pub(crate) fn jump_timeline_to_today(&mut self, cx: &mut Context<'_, Self>) {
+        self.scroll_timeline_to_default();
+        cx.notify();
+    }
+
+    pub(super) fn set_timeline_horizontal_scroll(&self, next_scroll: f32) {
+        self.timeline_h_scroll
+            .set_offset(point(px(-next_scroll), px(0.0)));
+    }
+
+    /// Handles horizontal scrolling in the left task table so the sticky header
+    /// and custom horizontal scrollbar stay in sync.
+    pub(crate) fn on_task_table_scroll(&mut self, cx: &mut Context<'_, Self>) {
+        let total_w = self.total_table_columns_width();
+        let pane_w = self.table_pane_width.min(total_w);
+        let max_h = (total_w - pane_w).max(0.0);
+        let cur_h = self.table_h_scroll.offset();
+        let clamped_x = f32::from(cur_h.x).clamp(-max_h, 0.0);
+        if (f32::from(cur_h.x) - clamped_x).abs() > 0.5 || f32::from(cur_h.y).abs() > 0.5 {
+            self.table_h_scroll
+                .set_offset(point(px(clamped_x), px(0.0)));
+        }
+        cx.notify();
+    }
+
+    /// Handles horizontal scrolling in the timeline pane so the sticky header
+    /// and custom horizontal scrollbar stay in sync.
+    pub(crate) fn on_timeline_scroll(&mut self, cx: &mut Context<'_, Self>) {
+        let max_h = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
+        let offset = self.timeline_h_scroll.offset();
+        let clamped_x = f32::from(offset.x).clamp(-max_h, 0.0);
+        if (f32::from(offset.x) - clamped_x).abs() > 0.5 || f32::from(offset.y).abs() > 0.5 {
+            self.timeline_h_scroll
+                .set_offset(point(px(clamped_x), px(0.0)));
+        }
+        cx.notify();
+    }
+
+    /// Starts dragging a task bar (move body, or resize from an edge handle).
+    pub(crate) fn start_bar_drag(
+        &mut self,
+        task_id: TaskId,
+        mode: BarDragMode,
+        start_x: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
+            return;
+        };
+        if task.status == TaskStatus::Done {
+            return;
+        }
+        let original_start = task.start_date;
+        let original_end = task.end_date.max(task.start_date);
+        let original_workdays = self.calendar.workdays_inclusive(
+            original_start,
+            original_end,
+            Self::scope_for_task(task),
+        );
+        let original_calendar_days = original_start.days_between(original_end) + 1;
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
+        self.set_bar_drag(Some(BarDragState {
+            task_id,
+            mode,
+            start_x,
+            original_start,
+            original_end,
+            original_workdays,
+            original_calendar_days,
+            current_start: original_start,
+            current_end: original_end,
+        }));
+        cx.notify();
+    }
+
+    /// Starts dragging an in-progress pipeline stage block to adjust its start date.
+    pub(crate) fn start_stage_drag(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        start_x: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
+            return;
+        };
+        let Some(stage_idx) = task.stages.iter().position(|stage| stage.id == stage_id) else {
+            return;
+        };
+        let stage = &task.stages[stage_idx];
+        if stage.state() != StageState::InProgress {
+            return;
+        }
+        let Some(original_start) = stage.started_date() else {
+            return;
+        };
+        let prev_completed = task.stages[..stage_idx]
+            .iter()
+            .rev()
+            .find_map(|prev| (!prev.skipped).then(|| prev.completed_date()).flatten());
+        let min_start = stage.ready_date().or(prev_completed);
+        let max_start = CivilDate::today().max(original_start);
+
+        self.clear_all_popovers();
+        self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
+        self.set_stage_drag(Some(StageDragState {
+            task_id,
+            stage_id,
+            start_x,
+            original_start,
+            current_start: original_start,
+            min_start,
+            max_start,
+        }));
+        cx.notify();
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.hover_pending_task.is_some() {
+            self.hover_anchor = event.position;
+        }
+        let current_x: f32 = event.position.x.into();
+        if self.dragging_transparency_slider() {
+            self.update_transparency_from_x(current_x, window, cx);
+            return;
+        }
+        let viewport_width = f32::from(window.viewport_size().width);
+        if let Some(mut drag) = self.stage_drag() {
+            let delta_days = ((current_x - drag.start_x) / self.day_width()).round() as i64;
+            let mut next = drag.original_start.add_days(delta_days).min(drag.max_start);
+            if let Some(min_start) = drag.min_start {
+                next = next.max(min_start);
+            }
+            if next != drag.current_start {
+                drag.current_start = next;
+                self.set_stage_drag(Some(drag));
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(mut drag) = self.bar_drag() {
+            let day_width = self.day_width();
+            let delta_days = ((current_x - drag.start_x) / day_width).round() as i64;
+            let calendar = Arc::clone(&self.calendar);
+            let scope = self.scope_for_task_id(drag.task_id);
+            let (start, end) = match drag.mode {
+                BarDragMode::Move => {
+                    if delta_days == 0 {
+                        (drag.original_start, drag.original_end)
+                    } else {
+                        let raw_start = drag.original_start.add_days(delta_days);
+                        let snapped_start =
+                            calendar.snap_near_reference(raw_start, drag.original_start, scope);
+                        let snapped_end = if drag.original_workdays <= 0 {
+                            snapped_start.add_days((drag.original_calendar_days - 1).max(0))
+                        } else {
+                            calendar.shift_workdays(
+                                snapped_start,
+                                drag.original_workdays - 1,
+                                scope,
+                            )
+                        };
+                        (snapped_start, snapped_end.max(snapped_start))
+                    }
+                }
+                BarDragMode::ResizeStart => {
+                    if delta_days == 0 {
+                        (drag.original_start, drag.original_end)
+                    } else {
+                        let raw = drag
+                            .original_start
+                            .add_days(delta_days)
+                            .min(drag.original_end);
+                        let mut snapped =
+                            calendar.snap_near_reference(raw, drag.original_start, scope);
+                        if snapped > drag.original_end {
+                            snapped = drag.original_end;
+                        }
+                        (snapped, drag.original_end)
+                    }
+                }
+                BarDragMode::ResizeEnd => {
+                    if delta_days == 0 {
+                        (drag.original_start, drag.original_end)
+                    } else {
+                        let raw = drag
+                            .original_end
+                            .add_days(delta_days)
+                            .max(drag.original_start);
+                        let mut snapped =
+                            calendar.snap_near_reference(raw, drag.original_end, scope);
+                        if snapped < drag.original_start {
+                            snapped = drag.original_start;
+                        }
+                        (drag.original_start, snapped)
+                    }
+                }
+            };
+            if start != drag.current_start || end != drag.current_end {
+                drag.current_start = start;
+                drag.current_end = end;
+                self.set_bar_drag(Some(drag));
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(mut drag) = self.expected_marker_drag() {
+            let delta_days = ((current_x - drag.start_x) / self.day_width()).round() as i64;
+            let timeline_start = drag.timeline_start;
+            let max_date = drag.max_date;
+            let raw_date = drag
+                .original_date
+                .add_days(delta_days)
+                .clamp(timeline_start, max_date);
+            let scope = self.scope_for_task_id(drag.task_id);
+            let mut next_date = if raw_date == drag.original_date {
+                drag.original_date
+            } else {
+                self.calendar
+                    .snap_near_reference(raw_date, drag.original_date, scope)
+            };
+            if next_date > max_date {
+                next_date = self
+                    .calendar
+                    .prev_workday_on_or_before(max_date, scope)
+                    .max(timeline_start);
+            } else if next_date < timeline_start {
+                next_date = self
+                    .calendar
+                    .next_workday_on_or_after(timeline_start, scope)
+                    .min(max_date);
+            }
+            if next_date != drag.current_date {
+                drag.current_date = next_date;
+                self.set_expected_marker_drag(Some(drag));
+                cx.notify();
+            }
+            return;
+        }
+        if let Some((start_x, start_width)) = self.resizing_sidebar() {
+            let available_max = (viewport_width - MIN_TABLE_PANE_WIDTH - 240.0)
+                .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+            self.sidebar_width =
+                (start_width + (current_x - start_x)).clamp(MIN_SIDEBAR_WIDTH, available_max);
+            cx.notify();
+            return;
+        }
+        if let Some((start_x, start_width)) = self.resizing_split() {
+            let sidebar_reserved = if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+            let available_max = (viewport_width - sidebar_reserved - 240.0)
+                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            let max_w = self
+                .total_table_columns_width()
+                .clamp(MIN_TABLE_PANE_WIDTH, available_max);
+            self.table_pane_width =
+                (start_width + (current_x - start_x)).clamp(MIN_TABLE_PANE_WIDTH, max_w);
+            let max_scroll = (self.total_table_columns_width() - self.table_pane_width).max(0.0);
+            let cur_scroll = (-f32::from(self.table_h_scroll.offset().x)).clamp(0.0, max_scroll);
+            self.table_h_scroll
+                .set_offset(point(px(-cur_scroll), px(0.0)));
+            cx.notify();
+            return;
+        }
+        if let Some((start_x, start_scroll)) = self.dragging_table_scrollbar() {
+            let total_w = self.total_table_columns_width();
+            let pane_w = self.table_pane_width.min(total_w);
+            let max_scroll = (total_w - pane_w).max(0.0);
+            if max_scroll > 0.0 {
+                let track_w = (pane_w - 8.0).max(40.0);
+                let thumb_w = ((pane_w / total_w) * track_w).clamp(32.0, track_w);
+                let movable = (track_w - thumb_w).max(1.0);
+                let delta_scroll = ((current_x - start_x) / movable) * max_scroll;
+                let next_scroll = (start_scroll + delta_scroll).clamp(0.0, max_scroll);
+                self.table_h_scroll
+                    .set_offset(point(px(-next_scroll), px(0.0)));
+                cx.notify();
+            }
+            return;
+        }
+        if let Some((start_x, start_scroll)) = self.panning_timeline() {
+            let max_scroll = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
+            let next_scroll = (start_scroll - (current_x - start_x)).clamp(0.0, max_scroll);
+            self.set_timeline_horizontal_scroll(next_scroll);
+            cx.notify();
+            return;
+        }
+        if let Some((start_x, start_scroll)) = self.dragging_timeline_scrollbar() {
+            let max_scroll = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
+            if max_scroll > 0.0 {
+                let (_, total_days) = self.compute_timeline_window();
+                #[allow(clippy::cast_precision_loss)]
+                let total_w = (total_days as f32) * self.day_width();
+                let viewport_w = (total_w - max_scroll).max(120.0);
+                let track_w = (viewport_w - 64.0).max(80.0);
+                let thumb_w = ((viewport_w / total_w) * track_w).clamp(36.0, track_w);
+                let movable = (track_w - thumb_w).max(1.0);
+                let delta_scroll = ((current_x - start_x) / movable) * max_scroll;
+                let next_scroll = (start_scroll + delta_scroll).clamp(0.0, max_scroll);
+                self.set_timeline_horizontal_scroll(next_scroll);
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(resize) = self.resizing_col() {
+            let delta = current_x - resize.start_x;
+            let min_w = MIN_COL_WIDTHS[resize.col_index];
+            self.col_widths[resize.col_index] =
+                (resize.start_width + delta).clamp(min_w, MAX_COL_WIDTH);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut changed = false;
+        let mut layout_changed = false;
+        if let Some(drag) = self.take_stage_drag() {
+            if drag.current_start != drag.original_start
+                && let Some(stage) = self
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == drag.task_id)
+                    .and_then(|task| task.stages.iter().find(|s| s.id == drag.stage_id))
+                    .cloned()
+            {
+                let payload = UpdateStage {
+                    started_at: Some(noon_timestamp(drag.current_start)),
+                    completed_at: None,
+                    note: stage.note,
+                    assignees: stage.assignees,
+                };
+                self.update_stage_async(drag.task_id, drag.stage_id, payload, None, cx);
+            }
+            changed = true;
+        }
+        if let Some(drag) = self.take_bar_drag() {
+            if (drag.current_start != drag.original_start || drag.current_end != drag.original_end)
+                && let Some(task) = self
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == drag.task_id)
+                    .cloned()
+            {
+                let mut payload = update_payload_from(&task);
+                payload.start_date = drag.current_start;
+                payload.end_date = drag.current_end;
+                self.update_task_async(drag.task_id, payload, cx);
+            }
+            changed = true;
+        }
+        if let Some(drag) = self.take_expected_marker_drag() {
+            if drag.current_date != drag.original_date {
+                self.selected_task_id = Some(drag.task_id);
+                self.update_stage_plan_async(
+                    drag.task_id,
+                    drag.stage_id,
+                    Some(drag.current_date),
+                    cx,
+                );
+            }
+            changed = true;
+        }
+        if self.dragging_transparency_slider() {
+            self.set_dragging_transparency_slider(false);
+            self.persist_config(cx);
+            changed = true;
+        }
+        if self.take_resizing_sidebar().is_some() {
+            changed = true;
+            layout_changed = true;
+        }
+        if self.take_resizing_split().is_some() {
+            changed = true;
+            layout_changed = true;
+        }
+        if self.take_dragging_table_scrollbar().is_some() {
+            changed = true;
+        }
+        if self.take_panning_timeline().is_some() {
+            changed = true;
+        }
+        if self.take_dragging_timeline_scrollbar().is_some() {
+            changed = true;
+        }
+        if self.take_resizing_col().is_some() {
+            changed = true;
+            layout_changed = true;
+        }
+        if layout_changed {
+            self.persist_ui_state(cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+}

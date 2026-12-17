@@ -1444,17 +1444,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "flux_calendar"
-version = "0.1.0"
-dependencies = [
- "flux_config",
- "flux_core",
- "tempfile",
- "thiserror 2.0.21",
- "ureq",
-]
-
-[[package]]
 name = "flux_config"
 version = "0.1.0"
 dependencies = [
@@ -1472,6 +1461,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
+]
+
+[[package]]
+name = "flux_ics"
+version = "0.1.0"
+dependencies = [
+ "flux_config",
+ "flux_core",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
 ]
 
 [[package]]
@@ -1501,9 +1501,9 @@ dependencies = [
 name = "flux_ui"
 version = "0.1.0"
 dependencies = [
- "flux_calendar",
  "flux_config",
  "flux_core",
+ "flux_ics",
  "flux_macos",
  "flux_storage",
  "gpui",
