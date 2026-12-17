@@ -86,7 +86,6 @@ impl WorkspaceView {
             return;
         }
         if self.active_dropdown().is_some()
-            || self.wait_reason_prompt().is_some()
             || self.stage_adjust_prompt().is_some()
             || self.active_date_picker().is_some()
             || self.context_menu().is_some()

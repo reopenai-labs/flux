@@ -48,7 +48,7 @@ serde_json = "1"
 toml = "0.8"
 
 # Date & time
-time = { version = "0.3", default-features = false, features = ["std", "local-offset"] }
+jiff = "0.2"
 
 # Calendar subscriptions
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }

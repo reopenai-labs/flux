@@ -495,7 +495,7 @@ impl WorkCalendar {
         let mut scanned = 0_i64;
         while remaining != 0 && scanned < MAX_SCAN_DAYS {
             let current_day = cursor.to_epoch_days();
-            if remaining >= 5
+            if (remaining > 5 || (remaining == 5 && !cursor.is_weekend()))
                 && self
                     .days
                     .range(current_day + 1..=current_day + 7)
@@ -507,7 +507,7 @@ impl WorkCalendar {
                 scanned += 7;
                 continue;
             }
-            if remaining <= -5
+            if (remaining < -5 || (remaining == -5 && !cursor.is_weekend()))
                 && self
                     .days
                     .range((current_day - 7)..current_day)
@@ -923,5 +923,20 @@ mod tests {
                 .len(),
             2
         );
+    }
+    #[test]
+    fn shift_workdays_from_weekend_lands_on_workday_for_multiples_of_five() {
+        let calendar = WorkCalendar::weekday_only();
+        let scope = scope();
+        for (start, delta, expected) in [
+            ("2026-05-02", 5, "2026-05-08"),
+            ("2026-05-03", -5, "2026-04-27"),
+            ("2026-05-02", 10, "2026-05-15"),
+            ("2026-05-03", -10, "2026-04-20"),
+        ] {
+            let result = calendar.shift_workdays(day(start), delta, scope);
+            assert_eq!(result, day(expected), "{start} {delta}");
+            assert!(calendar.is_workday(result, scope), "{start} {delta}");
+        }
     }
 }

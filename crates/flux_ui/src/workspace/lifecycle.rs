@@ -165,6 +165,7 @@ impl WorkspaceView {
             hover_anchor: Point::default(),
             hover_pending_task: None,
             hover_task_timer: None,
+            stage_menu_flyout_timer: None,
             focus_handle: cx.focus_handle(),
             _search_subscriptions: search_subscriptions,
             appearance_subscription: None,
@@ -452,6 +453,7 @@ impl WorkspaceView {
         self.status_message = None;
         self.hover_pending_task = None;
         self.hover_task_timer = None;
+        self.stage_menu_flyout_timer = None;
     }
 
     pub(crate) fn select_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {

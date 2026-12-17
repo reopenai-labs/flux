@@ -1513,7 +1513,7 @@ pub(super) fn render_calendar_span(
     let x = f32_from_i64(clipped_start) * day_width;
     let width = (f32_from_i64(visible_days) * day_width).max(day_width);
     let pair = theme.calendar_span_pair(span.kind);
-    let is_single = span.calendar_days() == 1;
+    let is_single = span.calendar_days() == 1 || visible_days == 1;
     let is_event = span.kind == CalendarSpanKind::Event;
     let key = u64::try_from(index).unwrap_or(0);
 

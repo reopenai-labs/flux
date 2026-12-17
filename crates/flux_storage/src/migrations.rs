@@ -20,6 +20,9 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/011_calendar.sql")),
         M::up(include_str!("migrations/012_indexes_and_integrity.sql")),
         M::up(include_str!("migrations/013_rename_columns.sql")),
+        M::up(include_str!(
+            "migrations/014_drop_unused_calendar_index.sql"
+        )),
     ])
 }
 
@@ -273,6 +276,13 @@ mod tests {
             .collect::<Result<_, _>>()?;
         assert!(override_columns.iter().any(|name| name == "project_id"));
         assert!(!override_columns.iter().any(|name| name == "scope_id"));
+        let stale_index: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'idx_calendar_events_range'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stale_index, 0);
         Ok(())
     }
 }

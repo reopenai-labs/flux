@@ -256,6 +256,8 @@ impl WorkspaceView {
                 task_id,
                 kind,
                 position,
+                stage_target: None,
+                stage_position: Point::default(),
             }));
         }
         cx.notify();

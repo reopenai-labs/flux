@@ -208,8 +208,11 @@ impl CalendarRepository {
             }
             (None, None) => ("global", None, None),
         };
-        let start = start.min(end);
-        let end = end.max(start);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         self.db.with_transaction(|tx| {
             tx.execute(
                 "INSERT INTO workday_overrides
@@ -432,6 +435,27 @@ mod tests {
         repo.delete_override(project_id)?;
         assert_eq!(repo.load_overrides()?.len(), 2);
         assert!(repo.delete_override(project_id).is_err());
+        Ok(())
+    }
+    #[test]
+    fn add_override_normalizes_reversed_date_range() -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let repo = CalendarRepository::new(db);
+        let id = repo.add_override(
+            None,
+            None,
+            day("2026-05-10"),
+            day("2026-05-01"),
+            OverrideEffect::Rest,
+            "倒序范围",
+        )?;
+        let loaded = repo.load_overrides()?;
+        let saved = loaded
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or("saved override")?;
+        assert_eq!(saved.start, day("2026-05-01"));
+        assert_eq!(saved.end, day("2026-05-10"));
         Ok(())
     }
 }

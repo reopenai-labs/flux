@@ -1,7 +1,7 @@
 use flux_core::{
-    CivilDate, MilestoneKey, NewProject, NewTask, PROJECT_COLORS, ProjectId, StageAction, StageKey,
-    StageState, TaskPriority, TaskStatus, UpdateStage, UpdateStageWait, UpdateTask, WorkCalendar,
-    unix_day_start,
+    CivilDate, MilestoneKey, NewProject, NewTask, PROJECT_COLORS, ProjectId, StageAction, StageId,
+    StageKey, StageState, TaskPriority, TaskStatus, UpdateStage, UpdateStageWait, UpdateTask,
+    WorkCalendar, unix_day_start,
 };
 
 use crate::{Database, ProjectRepository, TaskRepository};
@@ -1253,5 +1253,333 @@ fn group_requires_two_project_tasks_and_skipped_stages_are_locked()
             .is_err()
     );
     let _ = started;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn set_stage_state_transitions_any_current_or_future_stage()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+    let project = project_repo.create(&NewProject {
+        name: "Pipeline".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let make_task = |title: &str| -> Result<flux_core::Task, Box<dyn std::error::Error>> {
+        Ok(task_repo.create(&NewTask {
+            project_id: project.id,
+            title: title.into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            remarks: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(1),
+            end_date: day(5),
+            status: TaskStatus::Pending,
+        })?)
+    };
+    let find_stage = |task: &flux_core::Task, key: StageKey| -> Option<StageId> {
+        task.stages
+            .iter()
+            .find(|stage| stage.stage_key == key)
+            .map(|stage| stage.id)
+    };
+
+    // Jump straight from a fresh pipeline to a later stage in progress.
+    let task = make_task("Jump")?;
+    let test = find_stage(&task, StageKey::Test).ok_or("test stage")?;
+    let release = find_stage(&task, StageKey::Release).ok_or("release stage")?;
+    let task = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::SetStageState {
+            stage_id: test,
+            state: StageState::InProgress,
+        },
+        100,
+    )?;
+    for key in [StageKey::Design, StageKey::Dev, StageKey::Integration] {
+        let stage = task
+            .stages
+            .iter()
+            .find(|stage| stage.stage_key == key)
+            .ok_or("stage")?;
+        assert_eq!(stage.state(), StageState::Skipped);
+    }
+    let test_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Test)
+        .ok_or("test stage")?;
+    assert_eq!(test_stage.state(), StageState::InProgress);
+    assert_eq!(test_stage.started_at, Some(100));
+    assert_eq!(
+        task.current_stage().map(|stage| stage.stage_key),
+        Some(StageKey::Test)
+    );
+
+    // Complete the in-progress stage and park the next stage in Waiting.
+    let task = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::SetStageState {
+            stage_id: release,
+            state: StageState::Waiting,
+        },
+        200,
+    )?;
+    let test_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Test)
+        .ok_or("test stage")?;
+    assert_eq!(test_stage.state(), StageState::Done);
+    assert_eq!(test_stage.completed_at, Some(200));
+    let release_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Release)
+        .ok_or("release stage")?;
+    assert_eq!(release_stage.state(), StageState::Waiting);
+    assert_eq!(release_stage.ready_at, Some(200));
+    assert_eq!(release_stage.started_at, None);
+
+    // Finish the waiting release stage directly.
+    let task = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::SetStageState {
+            stage_id: release,
+            state: StageState::Done,
+        },
+        300,
+    )?;
+    assert!(task.is_pipeline_done());
+    assert!(task.current_stage().is_none());
+    assert!(
+        task_repo
+            .apply_stage_action(
+                task.id,
+                &StageAction::SetStageState {
+                    stage_id: test,
+                    state: StageState::NotStarted,
+                },
+                400,
+            )
+            .is_err()
+    );
+
+    // Complete the current stage and mark a later stage Done in one action.
+    let task = make_task("Skip to done")?;
+    let design = find_stage(&task, StageKey::Design).ok_or("design stage")?;
+    let test = find_stage(&task, StageKey::Test).ok_or("test stage")?;
+    let task =
+        task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 10)?;
+    let task = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::SetStageState {
+            stage_id: test,
+            state: StageState::Done,
+        },
+        20,
+    )?;
+    let design_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Design)
+        .ok_or("design stage")?;
+    assert_eq!(design_stage.state(), StageState::Done);
+    assert_eq!(design_stage.completed_at, Some(20));
+    for key in [StageKey::Dev, StageKey::Integration] {
+        let stage = task
+            .stages
+            .iter()
+            .find(|stage| stage.stage_key == key)
+            .ok_or("stage")?;
+        assert_eq!(stage.state(), StageState::Skipped);
+    }
+    let test_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Test)
+        .ok_or("test stage")?;
+    assert_eq!(test_stage.state(), StageState::Done);
+    assert_eq!(test_stage.completed_at, Some(20));
+    assert_eq!(
+        task.milestone(MilestoneKey::UatDelivery)
+            .and_then(|milestone| milestone.actual_at),
+        Some(20)
+    );
+    assert_eq!(
+        task.current_stage().map(|stage| stage.stage_key),
+        Some(StageKey::Uat)
+    );
+    Ok(())
+}
+
+#[test]
+fn set_stage_state_supports_all_current_stage_states() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+    let project = project_repo.create(&NewProject {
+        name: "States".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "States".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        remarks: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(1),
+        end_date: day(5),
+        status: TaskStatus::Pending,
+    })?;
+    let design = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Design)
+        .map(|stage| stage.id)
+        .ok_or("design stage")?;
+    let dev = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Dev)
+        .map(|stage| stage.id)
+        .ok_or("dev stage")?;
+    let set_state = |state: StageState, now: i64| {
+        task_repo.apply_stage_action(
+            task.id,
+            &StageAction::SetStageState {
+                stage_id: design,
+                state,
+            },
+            now,
+        )
+    };
+
+    let task = set_state(StageState::Waiting, 10)?;
+    let design_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.id == design)
+        .ok_or("design stage")?;
+    assert_eq!(design_stage.state(), StageState::Waiting);
+    assert_eq!(design_stage.ready_at, Some(10));
+    assert_eq!(design_stage.started_at, None);
+
+    let task = set_state(StageState::InProgress, 20)?;
+    let design_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.id == design)
+        .ok_or("design stage")?;
+    assert_eq!(design_stage.state(), StageState::InProgress);
+    assert_eq!(design_stage.started_at, Some(20));
+    assert_eq!(design_stage.ready_at, Some(10));
+
+    let task = set_state(StageState::Done, 30)?;
+    let design_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.id == design)
+        .ok_or("design stage")?;
+    assert_eq!(design_stage.state(), StageState::Done);
+    assert_eq!(design_stage.completed_at, Some(30));
+    assert_eq!(task.current_stage().map(|stage| stage.id), Some(dev));
+
+    let task = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::SetStageState {
+            stage_id: dev,
+            state: StageState::Waiting,
+        },
+        40,
+    )?;
+    let dev_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.id == dev)
+        .ok_or("dev stage")?;
+    assert_eq!(dev_stage.state(), StageState::Waiting);
+    assert_eq!(dev_stage.ready_at, Some(40));
+    assert_eq!(dev_stage.started_at, None);
+    Ok(())
+}
+
+#[test]
+fn set_stage_state_not_started_after_completion_enters_waiting()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+    let project = project_repo.create(&NewProject {
+        name: "Merged pre-start".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "Merged pre-start".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        remarks: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(1),
+        end_date: day(5),
+        status: TaskStatus::Pending,
+    })?;
+    let find_stage = |task: &flux_core::Task, key: StageKey| -> Option<StageId> {
+        task.stages
+            .iter()
+            .find(|stage| stage.stage_key == key)
+            .map(|stage| stage.id)
+    };
+    let design = find_stage(&task, StageKey::Design).ok_or("design stage")?;
+    let test = find_stage(&task, StageKey::Test).ok_or("test stage")?;
+    let task =
+        task_repo.apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 10)?;
+    let task = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::SetStageState {
+            stage_id: test,
+            state: StageState::NotStarted,
+        },
+        20,
+    )?;
+    let design_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Design)
+        .ok_or("design stage")?;
+    assert_eq!(design_stage.state(), StageState::Done);
+    for key in [StageKey::Dev, StageKey::Integration] {
+        let stage = task
+            .stages
+            .iter()
+            .find(|stage| stage.stage_key == key)
+            .ok_or("stage")?;
+        assert_eq!(stage.state(), StageState::Skipped);
+    }
+    let test_stage = task
+        .stages
+        .iter()
+        .find(|stage| stage.stage_key == StageKey::Test)
+        .ok_or("test stage")?;
+    assert_eq!(test_stage.state(), StageState::Waiting);
+    assert_eq!(test_stage.ready_at, Some(20));
+    assert_eq!(test_stage.started_at, None);
     Ok(())
 }

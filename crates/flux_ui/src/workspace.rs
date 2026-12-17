@@ -107,6 +107,7 @@ impl TimelineScale {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProjectFormMode {
     Create,
     Edit(ProjectId),
@@ -164,6 +165,10 @@ pub(crate) struct ActiveDropdown {
     pub task_id: TaskId,
     pub kind: DropdownKind,
     pub position: Point<Pixels>,
+    /// Stage whose state flyout is currently shown next to the stage menu.
+    pub stage_target: Option<StageId>,
+    /// Screen position of that state flyout.
+    pub stage_position: Point<Pixels>,
 }
 
 /// Which date picker inside the stage editor modal is currently open.
@@ -220,16 +225,6 @@ pub(crate) struct StageWaitEditState {
 pub(crate) struct StageAdjustPrompt {
     pub task_id: TaskId,
     pub position: Point<Pixels>,
-}
-
-/// Popover asking for the optional wait reason text before starting the next stage.
-pub(crate) struct WaitReasonPrompt {
-    pub task_id: TaskId,
-    pub stage_id: StageId,
-    pub next_stage_id: StageId,
-    pub position: Point<Pixels>,
-    pub input: Entity<TextInput>,
-    _subscription: Subscription,
 }
 
 /// Date columns edited via the visual calendar picker.
@@ -346,7 +341,6 @@ pub(crate) enum ActiveOverlay {
     GroupContextMenu(GroupContextMenu),
     HeaderContextMenu(ColumnHeaderContextMenu),
     Dropdown(ActiveDropdown),
-    WaitReasonPrompt(WaitReasonPrompt),
     StageAdjustPrompt(StageAdjustPrompt),
     StageEditor(StageEditState),
     StageWaitEditor(StageWaitEditState),
@@ -507,6 +501,7 @@ pub struct WorkspaceView {
     pub(crate) hover_anchor: Point<Pixels>,
     pub(crate) hover_pending_task: Option<TaskId>,
     pub(crate) hover_task_timer: Option<gpui::Task<()>>,
+    stage_menu_flyout_timer: Option<gpui::Task<()>>,
     pub(crate) focus_handle: FocusHandle,
     _search_subscriptions: Vec<Subscription>,
     appearance_subscription: Option<Subscription>,

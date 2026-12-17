@@ -1,10 +1,5 @@
 use std::fmt;
 
-use time::{Date, OffsetDateTime, UtcOffset};
-
-/// Julian day number of the Unix epoch (`1970-01-01`).
-const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
-
 /// Lightweight calendar date (`YYYY-MM-DD`) in the system's local timezone.
 ///
 /// Date ranges in Flux are inclusive on both ends: a start date is the day work
@@ -40,8 +35,7 @@ impl CivilDate {
 
     /// Returns today's date in the system's local timezone.
     pub fn today() -> Self {
-        let local = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-        simple_date_from_time_date(local.date())
+        civil_from_jiff(jiff::Zoned::now().date())
     }
 
     /// Year component (e.g. `2026`).
@@ -192,10 +186,10 @@ impl CivilDate {
     #[must_use]
     pub fn add_months(self, delta_months: i32) -> Self {
         let total = i64::from(self.year) * 12 + i64::from(self.month - 1) + i64::from(delta_months);
-        let clamped_year = total
-            .div_euclid(12)
-            .clamp(i64::from(Self::MIN_YEAR), i64::from(Self::MAX_YEAR));
-        let year = i32::try_from(clamped_year).unwrap_or(1970);
+        let min_total = i64::from(Self::MIN_YEAR) * 12;
+        let max_total = i64::from(Self::MAX_YEAR) * 12 + 11;
+        let total = total.clamp(min_total, max_total);
+        let year = i32::try_from(total.div_euclid(12)).unwrap_or(1970);
         let month = u8::try_from(total.rem_euclid(12) + 1).unwrap_or(1);
         let max_day = days_in_month(year, month);
         Self {
@@ -212,23 +206,31 @@ impl fmt::Display for CivilDate {
     }
 }
 
-fn simple_date_from_time_date(date: Date) -> CivilDate {
-    CivilDate::from_epoch_days(i64::from(date.to_julian_day()) - i64::from(UNIX_EPOCH_JULIAN_DAY))
+fn civil_from_jiff(date: jiff::civil::Date) -> CivilDate {
+    let year = i32::from(date.year());
+    let month = u8::try_from(date.month()).unwrap_or(1);
+    let day = u8::try_from(date.day()).unwrap_or(1);
+    CivilDate::new(year, month, day).unwrap_or_else(|| CivilDate::from_epoch_days(0))
 }
 
 /// Local UTC offset in seconds at the given Unix timestamp.
 pub fn local_offset_seconds(unix_timestamp: i64) -> i64 {
-    OffsetDateTime::from_unix_timestamp(unix_timestamp)
-        .ok()
-        .and_then(|dt| UtcOffset::local_offset_at(dt).ok())
-        .map_or(0, |offset| i64::from(offset.whole_seconds()))
+    jiff::Timestamp::from_second(unix_timestamp).map_or(0, |timestamp| {
+        i64::from(
+            timestamp
+                .to_zoned(jiff::tz::TimeZone::system())
+                .offset()
+                .seconds(),
+        )
+    })
 }
 
 /// Converts a Unix timestamp (seconds) to the local calendar date containing it.
 pub(crate) fn local_date_from_timestamp(seconds: i64) -> CivilDate {
-    let dt = OffsetDateTime::from_unix_timestamp(seconds).unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    let offset = UtcOffset::local_offset_at(dt).unwrap_or(UtcOffset::UTC);
-    simple_date_from_time_date(dt.to_offset(offset).date())
+    jiff::Timestamp::from_second(seconds).map_or_else(
+        |_| CivilDate::from_epoch_days(0),
+        |timestamp| civil_from_jiff(timestamp.to_zoned(jiff::tz::TimeZone::system()).date()),
+    )
 }
 
 /// Converts a Unix timestamp to its local calendar date and seconds-of-day.
@@ -334,8 +336,13 @@ mod tests {
         assert!(CivilDate::parse_iso("999999999-01-01").is_none());
         let max = CivilDate::parse_iso("9999-12-31").ok_or("valid max date")?;
         assert_eq!(max.add_months(i32::MAX).year(), CivilDate::MAX_YEAR);
+        assert_eq!(max.add_months(i32::MAX).month(), 12);
+        assert_eq!(max.add_months(1).format_iso(), "9999-12-31");
         let min = CivilDate::new(CivilDate::MIN_YEAR, 1, 1).ok_or("valid min date")?;
         assert_eq!(min.add_months(i32::MIN).year(), CivilDate::MIN_YEAR);
+        assert_eq!(min.add_months(i32::MIN).month(), 1);
+        assert_eq!(min.add_months(-1).year(), CivilDate::MIN_YEAR);
+        assert_eq!(min.add_months(-1).month(), 1);
         // from_epoch_days clamps far-out values instead of overflowing.
         assert!(CivilDate::from_epoch_days(i64::MAX).year() <= CivilDate::MAX_YEAR);
         assert!(CivilDate::from_epoch_days(i64::MIN).year() >= CivilDate::MIN_YEAR);

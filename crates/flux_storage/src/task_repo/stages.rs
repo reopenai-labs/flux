@@ -219,6 +219,10 @@ impl TaskRepository {
                     apply_jump_to(tx, task_id, *stage_id, *target_stage_id, now)?;
                     None
                 }
+                StageAction::SetStageState { stage_id, state } => {
+                    apply_set_stage_state(tx, task_id, *stage_id, *state, now)?;
+                    None
+                }
                 StageAction::RollbackTo { target_stage_id } => {
                     Some(apply_rollback_to(tx, task_id, *target_stage_id)?)
                 }
@@ -484,6 +488,157 @@ fn apply_jump_to(
         "UPDATE task_stages SET started_at = ?1
          WHERE id = ?2 AND task_id = ?3",
         params![now, target.id.as_i64(), task_id.as_i64()],
+    )?;
+    Ok(())
+}
+
+fn apply_set_stage_state(
+    conn: &Connection,
+    task_id: TaskId,
+    target_stage_id: StageId,
+    target_state: StageState,
+    now: i64,
+) -> Result<(), StorageError> {
+    let stages = query_stages_for_task(conn, task_id)?;
+    let target = stages
+        .iter()
+        .find(|stage| stage.id == target_stage_id)
+        .cloned()
+        .ok_or_else(|| StorageError::NotFound(format!("stage {}", target_stage_id.as_i64())))?;
+    let current = stages
+        .iter()
+        .filter(|stage| !matches!(stage.state(), StageState::Done | StageState::Skipped))
+        .min_by_key(|stage| (stage.sort_order, stage.id.as_i64()));
+    let Some(current) = current else {
+        return Err(StorageError::InvalidData(
+            "all stages are already finished".into(),
+        ));
+    };
+    let current_key = (current.sort_order, current.id.as_i64());
+    let target_key = (target.sort_order, target.id.as_i64());
+    if target_key < current_key {
+        return Err(StorageError::InvalidData(
+            "target stage must not precede current stage".into(),
+        ));
+    }
+    let mut predecessor_completed = false;
+    if current.id != target.id {
+        if current.state() == StageState::InProgress {
+            complete_stage(conn, task_id, current, now)?;
+            predecessor_completed = true;
+        } else {
+            skip_stage(conn, task_id, current, now)?;
+        }
+        for stage in &stages {
+            let stage_key = (stage.sort_order, stage.id.as_i64());
+            if stage_key > current_key
+                && stage_key < target_key
+                && !matches!(stage.state(), StageState::Done | StageState::Skipped)
+            {
+                skip_stage(conn, task_id, stage, now)?;
+            }
+        }
+    }
+    // A stage reached directly after completing its predecessor is ready but
+    // waiting to start, which the UI presents as a single "未开始" state.
+    let effective_state = if target_state == StageState::NotStarted && predecessor_completed {
+        StageState::Waiting
+    } else {
+        target_state
+    };
+    apply_target_stage_state(conn, task_id, &target, effective_state, now)
+}
+
+fn apply_target_stage_state(
+    conn: &Connection,
+    task_id: TaskId,
+    stage: &TaskStage,
+    target_state: StageState,
+    now: i64,
+) -> Result<(), StorageError> {
+    if stage.state() == target_state {
+        return Ok(());
+    }
+    match target_state {
+        StageState::NotStarted => {
+            conn.execute(
+                "UPDATE task_stages
+                 SET ready_at = NULL,
+                     started_at = NULL,
+                     completed_at = NULL,
+                     skipped = 0,
+                     wait_reason = NULL
+                 WHERE id = ?1 AND task_id = ?2",
+                params![stage.id.as_i64(), task_id.as_i64()],
+            )?;
+            clear_stage_milestone_actual(conn, task_id, stage)?;
+        }
+        StageState::Waiting => {
+            conn.execute(
+                "UPDATE task_stages
+                 SET ready_at = ?1,
+                     started_at = NULL,
+                     completed_at = NULL,
+                     skipped = 0,
+                     wait_reason = NULL
+                 WHERE id = ?2 AND task_id = ?3",
+                params![now, stage.id.as_i64(), task_id.as_i64()],
+            )?;
+            clear_stage_milestone_actual(conn, task_id, stage)?;
+        }
+        StageState::InProgress => {
+            conn.execute(
+                "UPDATE task_stages
+                 SET started_at = COALESCE(started_at, ?1),
+                     completed_at = NULL,
+                     skipped = 0
+                 WHERE id = ?2 AND task_id = ?3",
+                params![now, stage.id.as_i64(), task_id.as_i64()],
+            )?;
+            clear_stage_milestone_actual(conn, task_id, stage)?;
+        }
+        StageState::Done => {
+            conn.execute(
+                "UPDATE task_stages
+                 SET skipped = 0,
+                     started_at = COALESCE(started_at, ?1),
+                     completed_at = ?1
+                 WHERE id = ?2 AND task_id = ?3",
+                params![now, stage.id.as_i64(), task_id.as_i64()],
+            )?;
+            if let Some(key) = stage.stage_key.milestone() {
+                upsert_milestone_actual(conn, task_id, key, now)?;
+            }
+        }
+        StageState::Skipped => {
+            conn.execute(
+                "UPDATE task_stages
+                 SET skipped = 1,
+                     ready_at = NULL,
+                     started_at = NULL,
+                     completed_at = NULL,
+                     wait_reason = NULL
+                 WHERE id = ?1 AND task_id = ?2",
+                params![stage.id.as_i64(), task_id.as_i64()],
+            )?;
+            clear_stage_milestone_actual(conn, task_id, stage)?;
+        }
+    }
+    Ok(())
+}
+
+fn clear_stage_milestone_actual(
+    conn: &Connection,
+    task_id: TaskId,
+    stage: &TaskStage,
+) -> Result<(), StorageError> {
+    let Some(key) = stage.stage_key.milestone() else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE task_milestones SET actual_at = NULL
+         WHERE task_id = ?1 AND key = ?2",
+        params![task_id.as_i64(), key.as_str()],
     )?;
     Ok(())
 }

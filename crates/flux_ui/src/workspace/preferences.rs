@@ -29,6 +29,9 @@ impl WorkspaceView {
 
     /// Opens the macOS Settings modal (`⌘,`).
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.confirm_dialog().is_some() {
+            return;
+        }
         self.clear_all_popovers();
         self.settings_open = true;
         self.settings_error = None;

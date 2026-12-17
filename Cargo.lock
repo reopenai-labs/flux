@@ -1458,9 +1458,9 @@ dependencies = [
 name = "flux_core"
 version = "0.1.0"
 dependencies = [
+ "jiff",
  "tempfile",
  "thiserror 2.0.21",
- "time",
 ]
 
 [[package]]
@@ -1469,6 +1469,7 @@ version = "0.1.0"
 dependencies = [
  "flux_config",
  "flux_core",
+ "jiff",
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
@@ -3355,15 +3356,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
 dependencies = [
  "hermit-abi",
- "libc",
-]
-
-[[package]]
-name = "num_threads"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
-dependencies = [
  "libc",
 ]
 
@@ -5293,9 +5285,7 @@ checksum = "f9e442fc33d7fdb45aa9bfeb312c095964abdf596f7567261062b2a7107aaabd"
 dependencies = [
  "deranged",
  "itoa",
- "libc",
  "num-conv",
- "num_threads",
  "powerfmt",
  "serde_core",
  "time-core",

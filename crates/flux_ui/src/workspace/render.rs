@@ -171,16 +171,10 @@ impl Render for WorkspaceView {
                 }
                 this.toggle_column_visibility(7, cx);
             }))
-            .on_action(cx.listener(|this, _: &MinimizeWindow, window, _cx| {
-                if !this.can_handle_workspace_action() {
-                    return;
-                }
+            .on_action(cx.listener(|_this, _: &MinimizeWindow, window, _cx| {
                 window.minimize_window();
             }))
-            .on_action(cx.listener(|this, _: &ZoomWindow, window, _cx| {
-                if !this.can_handle_workspace_action() {
-                    return;
-                }
+            .on_action(cx.listener(|_this, _: &ZoomWindow, window, _cx| {
                 window.zoom_window();
             }))
             .when(self.settings_open, |el| {
@@ -217,6 +211,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[gpui::test]
+    #[allow(clippy::too_many_lines)]
     fn workspace_view_constructs_and_draws_child_views(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_global(Theme::light()));
         let db = Database::open_in_memory().expect("in-memory database");
@@ -275,6 +270,8 @@ mod tests {
                 view.request_delete_project(project.id, window, cx);
                 assert!(view.project_form().is_some());
                 assert!(view.confirm_dialog().is_some());
+                view.open_settings(window, cx);
+                assert!(!view.settings_open);
                 view.cancel_confirm_dialog(cx);
                 assert!(view.project_form().is_some());
                 assert!(view.confirm_dialog().is_none());
@@ -290,6 +287,26 @@ mod tests {
                 assert!(view.stage_editor().is_some());
                 assert!(view.confirm_dialog().is_none());
                 view.close_stage_editor(cx);
+
+                view.toggle_dropdown(
+                    task.id,
+                    crate::workspace::DropdownKind::Stage,
+                    point(px(240.0), px(120.0)),
+                    cx,
+                );
+            });
+        });
+        draw_root(&mut visual);
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                let future_stage = task.stages.last().expect("future stage").id;
+                view.open_stage_state_menu(task.id, future_stage, point(px(260.0), px(120.0)), cx);
+            });
+        });
+        draw_root(&mut visual);
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                view.set_active_dropdown(None);
             });
         });
         visual.update(|_window, cx| {

@@ -515,6 +515,13 @@ pub enum StageAction {
         stage_id: StageId,
         target_stage_id: StageId,
     },
+    /// Directly sets a stage at or after the current stage to the requested
+    /// lifecycle state. When targeting a later stage, the current stage is
+    /// completed (if in progress) or skipped, and intervening stages are skipped.
+    SetStageState {
+        stage_id: StageId,
+        state: StageState,
+    },
     /// Rolls the task back to an earlier stage: reopens the target stage (completed
     /// stages reopen as in-progress, skipped stages are restored) and clears every
     /// later stage plus milestone actuals that are no longer valid.

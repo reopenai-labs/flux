@@ -21,7 +21,7 @@ mod timeline;
 pub(crate) use dialogs::render_confirm_dialog;
 use dialogs::{
     render_duplicate_task_dialog, render_stage_adjust_prompt, render_stage_editor,
-    render_stage_wait_editor, render_status_banner, render_wait_reason_prompt,
+    render_stage_wait_editor, render_status_banner,
 };
 use layout::{
     CALENDAR_TRACK_HEIGHT, GanttBodyProps, ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx,
@@ -232,9 +232,6 @@ pub(crate) fn render_gantt(
         })
         .when_some(view.stage_wait_editor(), |el, editor| {
             el.child(render_stage_wait_editor(editor, theme, cx))
-        })
-        .when_some(view.wait_reason_prompt(), |el, prompt| {
-            el.child(render_wait_reason_prompt(view, prompt, theme, cx))
         })
         .when_some(view.stage_adjust_prompt(), |el, prompt| {
             el.child(render_stage_adjust_prompt(view, prompt, theme, cx))

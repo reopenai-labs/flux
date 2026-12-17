@@ -1,9 +1,11 @@
-use flux_config::{DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
+use flux_config::{AppConfig, DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
 use flux_core::date_from_unix;
+use flux_storage::CalendarSyncState;
 use gpui::{
     Context, Div, Entity, FontWeight, IntoElement, MouseButton, Render, Subscription, WeakEntity,
     Window, WindowControlArea, canvas, div, prelude::*, px, relative,
 };
+use std::collections::HashMap;
 
 use crate::Theme;
 use crate::actions::{SHORTCUT_SPECS, effective_key_for, format_keystroke_macos};
@@ -21,14 +23,59 @@ pub(crate) enum SettingsTab {
 /// Independent GPUI entity rendering the dedicated Settings page.
 pub(crate) struct SettingsView {
     workspace: WeakEntity<WorkspaceView>,
+    last_key: Option<SettingsKey>,
     _subscription: Subscription,
+}
+
+#[derive(PartialEq)]
+struct SettingsKey {
+    open: bool,
+    tab: SettingsTab,
+    config: AppConfig,
+    sync_states: HashMap<String, CalendarSyncState>,
+    syncing: bool,
+    form_error: Option<String>,
+    settings_error: Option<String>,
+    recording_shortcut_id: Option<&'static str>,
+    is_dark: bool,
+}
+
+impl SettingsKey {
+    fn capture(view: &WorkspaceView, theme: Theme, open: bool) -> Self {
+        Self {
+            open,
+            tab: view.settings_tab,
+            config: view.config.clone(),
+            sync_states: view.calendar_sync_states.clone(),
+            syncing: view.calendar_syncing,
+            form_error: view.calendar_form_error.clone(),
+            settings_error: view.settings_error.clone(),
+            recording_shortcut_id: view.recording_shortcut_id,
+            is_dark: theme.is_dark,
+        }
+    }
 }
 
 impl SettingsView {
     pub(crate) fn new(workspace: &Entity<WorkspaceView>, cx: &mut Context<'_, Self>) -> Self {
-        let subscription = cx.observe(workspace, |_, _, cx| cx.notify());
+        let subscription = cx.observe(workspace, |this, entity, cx| {
+            let theme = *cx.global::<Theme>();
+            let open = entity.read_with(cx, |view, _app| view.settings_open);
+            if !open && !this.last_key.as_ref().is_some_and(|key| key.open) {
+                return;
+            }
+            let key = entity.read_with(cx, |view, _app| SettingsKey::capture(view, theme, open));
+            if this.last_key.as_ref() == Some(&key) {
+                return;
+            }
+            this.last_key = Some(key);
+            if open {
+                cx.notify();
+            }
+        });
         Self {
             workspace: workspace.downgrade(),
+            last_key: None,
             _subscription: subscription,
         }
     }

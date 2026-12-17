@@ -18,7 +18,6 @@ use super::StageDragState;
 use super::StageEditState;
 use super::StageWaitEditState;
 use super::TaskContextMenu;
-use super::WaitReasonPrompt;
 use super::WorkspaceView;
 use gpui::Context;
 use gpui::Pixels;
@@ -52,6 +51,7 @@ impl WorkspaceView {
             Some(ActiveOverlay::GroupContextMenu(_))
         ) {
             self.active_overlay = None;
+            self.stage_menu_flyout_timer = None;
         }
     }
 
@@ -105,41 +105,10 @@ impl WorkspaceView {
     }
 
     pub(crate) fn set_active_dropdown(&mut self, value: Option<ActiveDropdown>) {
+        self.stage_menu_flyout_timer = None;
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::Dropdown(value));
         } else if matches!(self.active_overlay, Some(ActiveOverlay::Dropdown(_))) {
-            self.active_overlay = None;
-        }
-    }
-
-    pub(crate) fn wait_reason_prompt(&self) -> Option<&WaitReasonPrompt> {
-        match &self.active_overlay {
-            Some(ActiveOverlay::WaitReasonPrompt(value)) => Some(value),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn take_wait_reason_prompt(&mut self) -> Option<WaitReasonPrompt> {
-        if matches!(
-            self.active_overlay,
-            Some(ActiveOverlay::WaitReasonPrompt(_))
-        ) {
-            match self.active_overlay.take() {
-                Some(ActiveOverlay::WaitReasonPrompt(value)) => Some(value),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn set_wait_reason_prompt(&mut self, value: Option<WaitReasonPrompt>) {
-        if let Some(value) = value {
-            self.active_overlay = Some(ActiveOverlay::WaitReasonPrompt(value));
-        } else if matches!(
-            self.active_overlay,
-            Some(ActiveOverlay::WaitReasonPrompt(_))
-        ) {
             self.active_overlay = None;
         }
     }
@@ -658,7 +627,6 @@ impl WorkspaceView {
             self.active_overlay,
             Some(
                 ActiveOverlay::Dropdown(_)
-                    | ActiveOverlay::WaitReasonPrompt(_)
                     | ActiveOverlay::StageAdjustPrompt(_)
                     | ActiveOverlay::DatePicker(_)
                     | ActiveOverlay::TaskContextMenu(_)
@@ -675,7 +643,6 @@ impl WorkspaceView {
     pub(crate) fn dismiss_overlays(&mut self, cx: &mut Context<'_, Self>) {
         let mut changed = false;
         if self.active_dropdown().is_some()
-            || self.wait_reason_prompt().is_some()
             || self.stage_adjust_prompt().is_some()
             || self.active_date_picker().is_some()
             || self.context_menu().is_some()

@@ -1,9 +1,9 @@
+use super::DropdownKind;
 use super::StageAdjustPrompt;
 use super::StageEditState;
 use super::StageEditorDateField;
 use super::StageEditorField;
 use super::StageWaitEditState;
-use super::WaitReasonPrompt;
 use super::WorkspaceView;
 use super::calendar::noon_timestamp;
 use crate::text_input::TextInput;
@@ -11,6 +11,7 @@ use crate::text_input::TextInputEvent;
 use flux_core::CivilDate;
 use flux_core::StageAction;
 use flux_core::StageId;
+use flux_core::StageState;
 use flux_core::TaskId;
 use flux_core::UpdateStage;
 use flux_core::UpdateStagePlan;
@@ -24,6 +25,7 @@ use gpui::Pixels;
 use gpui::Point;
 use gpui::Window;
 use gpui::prelude::*;
+use std::time::Duration;
 use tracing::error;
 
 impl WorkspaceView {
@@ -654,6 +656,81 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn open_stage_state_menu(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(mut dropdown) = self.active_dropdown().copied()
+            && dropdown.task_id == task_id
+            && dropdown.kind == DropdownKind::Stage
+        {
+            if dropdown.stage_target == Some(stage_id) {
+                self.stage_menu_flyout_timer = None;
+                return;
+            }
+            dropdown.stage_target = Some(stage_id);
+            dropdown.stage_position = position;
+            self.set_active_dropdown(Some(dropdown));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn keep_stage_state_menu_open(&mut self, task_id: TaskId, stage_id: StageId) {
+        if self.active_dropdown().is_some_and(|dropdown| {
+            dropdown.task_id == task_id
+                && dropdown.kind == DropdownKind::Stage
+                && dropdown.stage_target == Some(stage_id)
+        }) {
+            self.stage_menu_flyout_timer = None;
+        }
+    }
+
+    pub(crate) fn schedule_close_stage_state_menu(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.active_dropdown().is_some_and(|dropdown| {
+            dropdown.task_id == task_id
+                && dropdown.kind == DropdownKind::Stage
+                && dropdown.stage_target == Some(stage_id)
+        }) {
+            return;
+        }
+        self.stage_menu_flyout_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(mut dropdown) = this.active_dropdown().copied()
+                    && dropdown.task_id == task_id
+                    && dropdown.kind == DropdownKind::Stage
+                    && dropdown.stage_target == Some(stage_id)
+                {
+                    dropdown.stage_target = None;
+                    this.set_active_dropdown(Some(dropdown));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(crate) fn set_task_stage_state(
+        &mut self,
+        task_id: TaskId,
+        stage_id: StageId,
+        state: StageState,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.set_active_dropdown(None);
+        self.set_stage_adjust_prompt(None);
+        self.apply_stage_action_async(task_id, StageAction::SetStageState { stage_id, state }, cx);
+    }
+
     pub(crate) fn open_stage_adjust_prompt(
         &mut self,
         task_id: TaskId,
@@ -661,7 +738,6 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.set_active_dropdown(None);
-        self.set_wait_reason_prompt(None);
         self.set_stage_adjust_prompt(Some(StageAdjustPrompt { task_id, position }));
         cx.notify();
     }
@@ -673,7 +749,6 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.set_stage_adjust_prompt(None);
-        self.set_wait_reason_prompt(None);
         self.set_active_dropdown(None);
         self.apply_stage_action_async(task_id, StageAction::RollbackTo { target_stage_id }, cx);
     }
@@ -685,140 +760,8 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.set_stage_adjust_prompt(None);
-        self.set_wait_reason_prompt(None);
         self.set_active_dropdown(None);
         self.apply_stage_action_async(task_id, StageAction::ResetStage { stage_id }, cx);
-    }
-
-    pub(crate) fn start_task_stage(
-        &mut self,
-        task_id: TaskId,
-        stage_id: StageId,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.set_active_dropdown(None);
-        self.set_wait_reason_prompt(None);
-        self.set_stage_adjust_prompt(None);
-        self.apply_stage_action_async(task_id, StageAction::Start { stage_id }, cx);
-    }
-
-    pub(crate) fn complete_task_stage_and_start_next(
-        &mut self,
-        task_id: TaskId,
-        stage_id: StageId,
-        next_stage_id: StageId,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.set_active_dropdown(None);
-        self.set_wait_reason_prompt(None);
-        self.set_stage_adjust_prompt(None);
-        self.apply_stage_action_async(
-            task_id,
-            StageAction::CompleteAndStart {
-                stage_id,
-                next_stage_id,
-            },
-            cx,
-        );
-    }
-
-    pub(crate) fn complete_final_task_stage(
-        &mut self,
-        task_id: TaskId,
-        stage_id: StageId,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.set_active_dropdown(None);
-        self.set_wait_reason_prompt(None);
-        self.set_stage_adjust_prompt(None);
-        self.apply_stage_action_async(task_id, StageAction::CompleteFinal { stage_id }, cx);
-    }
-
-    pub(crate) fn skip_task_stage(
-        &mut self,
-        task_id: TaskId,
-        stage_id: StageId,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.set_active_dropdown(None);
-        self.set_wait_reason_prompt(None);
-        self.set_stage_adjust_prompt(None);
-        self.apply_stage_action_async(task_id, StageAction::Skip { stage_id }, cx);
-    }
-
-    pub(crate) fn jump_to_task_stage(
-        &mut self,
-        task_id: TaskId,
-        stage_id: StageId,
-        target_stage_id: StageId,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.set_active_dropdown(None);
-        self.set_wait_reason_prompt(None);
-        self.set_stage_adjust_prompt(None);
-        self.apply_stage_action_async(
-            task_id,
-            StageAction::JumpTo {
-                stage_id,
-                target_stage_id,
-            },
-            cx,
-        );
-    }
-
-    pub(crate) fn open_wait_reason_prompt(
-        &mut self,
-        task_id: TaskId,
-        stage_id: StageId,
-        next_stage_id: StageId,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.set_active_dropdown(None);
-        self.set_stage_adjust_prompt(None);
-        self.set_wait_reason_prompt(None);
-        let input = cx.new(|cx| TextInput::new("等待原因（可选）", cx));
-        let subscription =
-            cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
-                TextInputEvent::Submit => this.confirm_wait_reason(cx),
-                TextInputEvent::Cancel => this.cancel_wait_reason_prompt(cx),
-                TextInputEvent::NextField | TextInputEvent::PrevField => {
-                    this.confirm_wait_reason(cx);
-                }
-            });
-        let focus_handle = input.read(cx).focus_handle(cx);
-        window.focus(&focus_handle, cx);
-        self.set_wait_reason_prompt(Some(WaitReasonPrompt {
-            task_id,
-            stage_id,
-            next_stage_id,
-            position,
-            input,
-            _subscription: subscription,
-        }));
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_wait_reason_prompt(&mut self, cx: &mut Context<'_, Self>) {
-        self.set_wait_reason_prompt(None);
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_wait_reason(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(prompt) = self.take_wait_reason_prompt() else {
-            return;
-        };
-        let text = prompt.input.read(cx).value().trim().to_string();
-        self.apply_stage_action_async(
-            prompt.task_id,
-            StageAction::CompleteAndWait {
-                stage_id: prompt.stage_id,
-                next_stage_id: prompt.next_stage_id,
-                reason: (!text.is_empty()).then_some(text),
-            },
-            cx,
-        );
     }
 
     pub(super) fn apply_stage_action_async(

@@ -1131,221 +1131,67 @@ pub(super) fn render_stage_menu(
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
+    let mut layers = div();
+    let panel = render_stage_overview_panel(task, dropdown, theme, cx);
+    layers = layers.child(
+        deferred(
+            anchored()
+                .position(dropdown.position)
+                .snap_to_window_with_margin(px(8.0))
+                .child(
+                    div()
+                        .w(px(252.0))
+                        .p_1()
+                        .rounded(px(10.0))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _event, _window, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(panel),
+                ),
+        )
+        .with_priority(1),
+    );
+    if let Some(target_id) = dropdown.stage_target {
+        layers = layers.child(render_stage_state_flyout(
+            task,
+            target_id,
+            dropdown.stage_position,
+            theme,
+            cx,
+        ));
+    }
+    layers
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_stage_overview_panel(
+    task: &Task,
+    dropdown: ActiveDropdown,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
     let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
-    let mut menu = div()
-        .w(px(188.0))
-        .p_1()
-        .rounded(px(10.0))
-        .bg(theme.surface_elevated)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_this, _event, _window, cx| {
-                cx.stop_propagation();
-            }),
-        );
+    let menu_position = dropdown.position;
+    let mut panel = div().flex().flex_col().gap_0p5().child(
+        div()
+            .px_2()
+            .py_1()
+            .text_size(theme.font_px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_muted)
+            .child("阶段进度"),
+    );
 
-    if let Some(current) = task.current_stage() {
-        let stage_id = current.id;
-        let stage_label = current.stage_key.label();
-        let stage_color: Hsla = theme.stage_pair(current.stage_key).text;
-        let state = current.state();
-        let is_in_progress = state == StageState::InProgress;
-        let next_stage = task.next_stage_after(current);
-
-        match state {
-            StageState::NotStarted | StageState::Waiting => {
-                let item_label: SharedString = format!("开始{stage_label}").into();
-                menu = menu.child(
-                    stage_menu_item("stage-menu-start", raw_id, item_label, stage_color, theme)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.start_task_stage(task_id, stage_id, cx);
-                            }),
-                        ),
-                );
-            }
-            StageState::InProgress => {
-                if let Some(next) = next_stage {
-                    let next_stage_id = next.id;
-                    let next_label = next.stage_key.label();
-                    let next_color: Hsla = theme.stage_pair(next.stage_key).text;
-                    menu = menu.child(
-                        stage_menu_item(
-                            "stage-menu-complete-start",
-                            raw_id,
-                            format!("完成并开始{next_label}").into(),
-                            next_color,
-                            theme,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.complete_task_stage_and_start_next(
-                                    task_id,
-                                    stage_id,
-                                    next_stage_id,
-                                    cx,
-                                );
-                            }),
-                        ),
-                    );
-                    let prompt_pos = point(dropdown.position.x + px(160.0), dropdown.position.y);
-                    menu = menu.child(
-                        stage_menu_item(
-                            "stage-menu-complete-wait",
-                            raw_id,
-                            format!("完成，等待{next_label}就绪 →").into(),
-                            next_color,
-                            theme,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.open_wait_reason_prompt(
-                                    task_id,
-                                    stage_id,
-                                    next_stage_id,
-                                    prompt_pos,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ),
-                    );
-                } else {
-                    let item_label: SharedString = format!("完成{stage_label}").into();
-                    menu = menu.child(
-                        stage_menu_item(
-                            "stage-menu-complete-final",
-                            raw_id,
-                            item_label,
-                            stage_color,
-                            theme,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.complete_final_task_stage(task_id, stage_id, cx);
-                            }),
-                        ),
-                    );
-                }
-            }
-            StageState::Done | StageState::Skipped => {}
-        }
-
-        let skip_label: SharedString = format!("跳过{stage_label}").into();
-        menu = menu.child(
-            stage_menu_item(
-                "stage-menu-skip",
-                raw_id,
-                skip_label,
-                theme.text_muted,
-                theme,
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.skip_task_stage(task_id, stage_id, cx);
-                }),
-            ),
-        );
-
-        let min_target_order = if is_in_progress {
-            next_stage.map_or(i64::MAX, |next| next.sort_order)
-        } else {
-            current.sort_order
-        };
-        if current.ready_date().is_some() {
-            menu = menu.child(
-                stage_menu_item(
-                    "stage-menu-edit-wait",
-                    raw_id,
-                    "编辑等待信息…".into(),
-                    theme.accent_text,
-                    theme,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.open_stage_wait_editor(task_id, stage_id, window, cx);
-                    }),
-                ),
-            );
-        }
-        let jump_targets: Vec<(flux_core::StageId, &'static str, Hsla)> = task
-            .stages
-            .iter()
-            .filter(|candidate| {
-                candidate.sort_order > min_target_order
-                    && !matches!(candidate.state(), StageState::Done | StageState::Skipped)
-            })
-            .map(|candidate| {
-                (
-                    candidate.id,
-                    candidate.stage_key.label(),
-                    theme.stage_pair(candidate.stage_key).text,
-                )
-            })
-            .collect();
-        if !jump_targets.is_empty() {
-            menu = menu.child(stage_menu_section("跳到后续阶段", theme));
-            for (idx, (target_id, target_label, target_color)) in
-                jump_targets.into_iter().enumerate()
-            {
-                let item_label: SharedString = if is_in_progress {
-                    format!("完成并跳到{target_label}").into()
-                } else {
-                    format!("跳到{target_label}").into()
-                };
-                let jump_key = raw_id
-                    .saturating_mul(100)
-                    .saturating_add(u64::try_from(idx).unwrap_or(0));
-                menu = menu.child(
-                    stage_menu_item("stage-menu-jump", jump_key, item_label, target_color, theme)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.jump_to_task_stage(task_id, stage_id, target_id, cx);
-                            }),
-                        ),
-                );
-            }
-        }
-        let adjust_pos = point(dropdown.position.x + px(160.0), dropdown.position.y);
-        menu = menu.child(
-            stage_menu_item(
-                "stage-menu-adjust",
-                raw_id,
-                "调整状态…".into(),
-                theme.accent_text,
-                theme,
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.open_stage_adjust_prompt(task_id, adjust_pos, cx);
-                }),
-            ),
-        );
-    } else if task.stages.is_empty() {
-        menu = menu.child(
+    if task.stages.is_empty() {
+        return panel.child(
             stage_menu_item(
                 "stage-menu-init",
                 raw_id,
@@ -1361,42 +1207,324 @@ pub(super) fn render_stage_menu(
                 }),
             ),
         );
-    } else {
-        let adjust_pos = point(dropdown.position.x + px(160.0), dropdown.position.y);
-        menu = menu
-            .child(
-                div()
-                    .px_2()
-                    .py_1p5()
-                    .text_size(theme.font_px(12.0))
-                    .text_color(theme.text_muted)
-                    .child("全部阶段已完成"),
+    }
+
+    let current = task.current_stage();
+    let mut stages: Vec<&flux_core::TaskStage> = task
+        .stages
+        .iter()
+        .filter(|stage| !matches!(stage.state(), StageState::Done | StageState::Skipped))
+        .collect();
+    stages.sort_by_key(|stage| (stage.sort_order, stage.id.as_i64()));
+
+    for (idx, stage) in stages.into_iter().enumerate() {
+        let stage_id = stage.id;
+        let state = stage.state();
+        let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
+        let is_current = current.is_some_and(|active| active.id == stage.id);
+        let status_color: Hsla = match state {
+            StageState::InProgress => stage_color,
+            StageState::Done => theme.success,
+            StageState::Waiting | StageState::NotStarted | StageState::Skipped => theme.text_muted,
+        };
+        let row_key = raw_id
+            .saturating_mul(100)
+            .saturating_add(u64::try_from(idx).unwrap_or(0));
+        let row = div()
+            .id(("stage-menu-row", row_key))
+            .h(px(30.0))
+            .px_2()
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .when(is_current, |el| el.bg(theme.surface_hover))
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.set_task_stage_state(task_id, stage_id, StageState::InProgress, cx);
+                }),
             )
             .child(
-                stage_menu_item(
-                    "stage-menu-adjust-done",
-                    raw_id,
-                    "调整状态…".into(),
-                    theme.accent_text,
-                    theme,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.open_stage_adjust_prompt(task_id, adjust_pos, cx);
+                div()
+                    .size(px(7.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(stage_color),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme.font_px(13.0))
+                    .font_weight(if is_current {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(theme.text_primary)
+                    .child(stage.stage_key.label()),
+            )
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(theme.font_px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(status_color)
+                    .child(match state {
+                        StageState::Waiting => StageState::NotStarted.label(),
+                        other => other.label(),
                     }),
-                ),
+            )
+            .child(
+                div()
+                    .id(("stage-menu-arrow", row_key))
+                    .w(px(24.0))
+                    .h(px(26.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_active))
+                    .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                        if *hovered {
+                            let flyout_pos = point(
+                                menu_position.x + px(258.0),
+                                window.mouse_position().y - px(14.0),
+                            );
+                            this.open_stage_state_menu(task_id, stage_id, flyout_pos, cx);
+                        } else {
+                            this.schedule_close_stage_state_menu(task_id, stage_id, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            let flyout_pos =
+                                point(menu_position.x + px(258.0), event.position.y - px(14.0));
+                            this.open_stage_state_menu(task_id, stage_id, flyout_pos, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("›"),
+                    ),
             );
+        panel = panel.child(row);
+    }
+
+    if let Some(current) = current
+        && current.ready_date().is_some()
+    {
+        let stage_id = current.id;
+        panel = panel.child(
+            stage_menu_item(
+                "stage-menu-edit-wait",
+                raw_id,
+                "编辑等待信息…".into(),
+                theme.accent_text,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.open_stage_wait_editor(task_id, stage_id, window, cx);
+                }),
+            ),
+        );
+    }
+    let adjust_pos = point(dropdown.position.x + px(160.0), dropdown.position.y);
+    panel.child(stage_menu_section("更多", theme)).child(
+        stage_menu_item(
+            "stage-menu-adjust",
+            raw_id,
+            "回退 / 重置…".into(),
+            theme.accent_text,
+            theme,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                this.open_stage_adjust_prompt(task_id, adjust_pos, cx);
+            }),
+        ),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_stage_state_flyout(
+    task: &Task,
+    target_id: flux_core::StageId,
+    position: gpui::Point<gpui::Pixels>,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    let task_id = task.id;
+    let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
+    let target_raw_id = u64::try_from(target_id.as_i64()).unwrap_or(0);
+    let mut panel = div()
+        .id(("stage-state-flyout", target_raw_id))
+        .w(px(178.0))
+        .p_1()
+        .rounded(px(10.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+            if *hovered {
+                this.keep_stage_state_menu_open(task_id, target_id);
+            } else {
+                this.schedule_close_stage_state_menu(task_id, target_id, cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }),
+        );
+
+    if let Some(stage) = task
+        .stages
+        .iter()
+        .find(|stage| stage.id == target_id)
+        .cloned()
+    {
+        let stage_id = stage.id;
+        let current = task.current_stage();
+        let is_current = current.is_some_and(|active| active.id == stage.id);
+        let current_state = stage.state();
+
+        panel = panel.child(
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child(stage.stage_key.label()),
+                )
+                .when(!is_current, |el| {
+                    el.child(
+                        div()
+                            .text_size(theme.font_px(10.0))
+                            .text_color(theme.text_muted)
+                            .child("自动处理前置阶段"),
+                    )
+                }),
+        );
+
+        for (idx, state) in [
+            StageState::NotStarted,
+            StageState::InProgress,
+            StageState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let is_same = is_current
+                && match (current_state, state) {
+                    (StageState::Waiting, StageState::NotStarted) => true,
+                    (current, option) => current == option,
+                };
+            let option_key = raw_id
+                .saturating_mul(100)
+                .saturating_add(u64::try_from(idx).unwrap_or(0));
+            let status_color: Hsla = match state {
+                StageState::InProgress => theme.accent_text,
+                StageState::Waiting => theme.warning.text,
+                StageState::Done => theme.success,
+                StageState::NotStarted | StageState::Skipped => theme.text_muted,
+            };
+            let row = div()
+                .id(("stage-state-option", option_key))
+                .h(px(30.0))
+                .px_2()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(is_same, |el| el.bg(theme.surface_hover))
+                .when(!is_same, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.set_task_stage_state(task_id, stage_id, state, cx);
+                            }),
+                        )
+                })
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(status_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.font_px(12.5))
+                        .text_color(if is_same {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(state.label()),
+                )
+                .when(is_same, |el| {
+                    el.child(
+                        div()
+                            .text_size(theme.font_px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("当前"),
+                    )
+                });
+            panel = panel.child(row);
+        }
+    } else {
+        panel = panel.child(
+            div()
+                .px_2()
+                .py_2()
+                .text_size(theme.font_px(12.0))
+                .text_color(theme.text_muted)
+                .child("阶段不存在"),
+        );
     }
 
     deferred(
         anchored()
-            .position(dropdown.position)
+            .position(position)
             .snap_to_window_with_margin(px(8.0))
-            .child(menu),
+            .child(panel),
     )
-    .with_priority(1)
+    .with_priority(2)
 }
 
 pub(super) fn stage_menu_section(title: &'static str, theme: Theme) -> Div {

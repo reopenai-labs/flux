@@ -1,9 +1,10 @@
 use super::layout::{EXPECTED_NEAR_DAYS, timeline_date_at_x};
 use crate::Theme;
-use crate::workspace::WorkspaceView;
+use crate::workspace::{TimelineScale, WorkspaceView};
+use flux_config::{FontSizePreset, ThemeMode};
 use flux_core::{
-    CivilDate, DayKind, ExpectedDeliveryStatus, ProjectId, StageState, Task, WorkCalendar,
-    WorkScope, format_assignees,
+    CivilDate, DayKind, ExpectedDeliveryStatus, ProjectId, StageId, StageState, Task, TaskId,
+    WorkCalendar, WorkScope, format_assignees,
 };
 use gpui::{
     BoxShadow, Context, Div, Entity, FontWeight, Hsla, IntoElement, Render, SharedString,
@@ -1288,14 +1289,86 @@ pub(super) fn format_share_percent(days: i64, total: i64) -> Option<String> {
 /// Independent GPUI entity rendering the timeline task hover card.
 pub(crate) struct HoverCardView {
     workspace: WeakEntity<WorkspaceView>,
+    last_key: Option<HoverCardKey>,
     _subscription: Subscription,
+}
+
+#[derive(PartialEq)]
+enum HoverCardKey {
+    Hidden,
+    Visible(Box<HoverCardVisibleKey>),
+}
+
+#[derive(PartialEq)]
+struct HoverCardVisibleKey {
+    task: Task,
+    hovered_stage: Option<(TaskId, StageId)>,
+    hovered_wait_stage: Option<(TaskId, StageId)>,
+    hovered_expected_stage: Option<(TaskId, StageId)>,
+    anchor_x_bits: u32,
+    anchor_y_bits: u32,
+    origin_x_bits: u32,
+    timeline_start: CivilDate,
+    total_days: usize,
+    timeline_scale: TimelineScale,
+    calendar: *const WorkCalendar,
+    is_dark: bool,
+    theme_mode: ThemeMode,
+    font_size: FontSizePreset,
+    sidebar_transparency: u8,
+}
+
+impl HoverCardKey {
+    fn capture(view: &WorkspaceView, theme: Theme) -> Self {
+        if view.settings_open
+            || view.active_overlay.is_some()
+            || view.active_drag.is_some()
+            || view.confirm_dialog().is_some()
+            || view.group_name_edit().is_some()
+        {
+            return Self::Hidden;
+        }
+        let Some(hovered_id) = view.hovered_timeline_task else {
+            return Self::Hidden;
+        };
+        let Some(task) = view.tasks.iter().find(|task| task.id == hovered_id) else {
+            return Self::Hidden;
+        };
+        let (timeline_start, total_days) = view.compute_timeline_window();
+        Self::Visible(Box::new(HoverCardVisibleKey {
+            task: task.clone(),
+            hovered_stage: view.hovered_stage,
+            hovered_wait_stage: view.hovered_wait_stage,
+            hovered_expected_stage: view.hovered_expected_stage,
+            anchor_x_bits: f32::from(view.hover_anchor.x).to_bits(),
+            anchor_y_bits: f32::from(view.hover_anchor.y).to_bits(),
+            origin_x_bits: view.timeline_origin_x.get().to_bits(),
+            timeline_start,
+            total_days,
+            timeline_scale: view.timeline_scale,
+            calendar: std::sync::Arc::as_ptr(&view.calendar),
+            is_dark: theme.is_dark,
+            theme_mode: view.config.theme,
+            font_size: view.config.font_size,
+            sidebar_transparency: view.config.sidebar_transparency,
+        }))
+    }
 }
 
 impl HoverCardView {
     pub(crate) fn new(workspace: &Entity<WorkspaceView>, cx: &mut Context<'_, Self>) -> Self {
-        let subscription = cx.observe(workspace, |_, _, cx| cx.notify());
+        let subscription = cx.observe(workspace, |this, entity, cx| {
+            let theme = *cx.global::<Theme>();
+            let key = entity.read_with(cx, |view, _app| HoverCardKey::capture(view, theme));
+            if this.last_key.as_ref() == Some(&key) {
+                return;
+            }
+            this.last_key = Some(key);
+            cx.notify();
+        });
         Self {
             workspace: workspace.downgrade(),
+            last_key: None,
             _subscription: subscription,
         }
     }

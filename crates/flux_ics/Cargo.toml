@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 flux_config.workspace = true
 flux_core.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 

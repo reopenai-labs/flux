@@ -3,7 +3,7 @@ use super::table::stage_menu_item;
 use crate::Theme;
 use crate::workspace::{
     ConfirmDialog, DuplicateTaskPrompt, StageAdjustPrompt, StageEditState, StageEditorDateField,
-    StageWaitEditState, WaitReasonPrompt, WorkspaceView,
+    StageWaitEditState, WorkspaceView,
 };
 use flux_core::{CivilDate, ProjectId, StageState, Task, WorkCalendar, WorkScope};
 use gpui::{
@@ -190,117 +190,6 @@ pub(super) fn render_stage_adjust_prompt(
                     )
                     .child(content)
                     .children(rows),
-            ),
-    )
-    .with_priority(2)
-}
-
-#[allow(clippy::too_many_lines)]
-pub(super) fn render_wait_reason_prompt(
-    view: &WorkspaceView,
-    prompt: &WaitReasonPrompt,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
-    let task = view.tasks.iter().find(|task| task.id == prompt.task_id);
-    let next_label = task
-        .and_then(|task| {
-            task.stages
-                .iter()
-                .find(|stage| stage.id == prompt.next_stage_id)
-                .map(|stage| stage.stage_key.label())
-        })
-        .unwrap_or("下一阶段");
-
-    deferred(
-        anchored()
-            .position(prompt.position)
-            .snap_to_window_with_margin(px(8.0))
-            .child(
-                div()
-                    .w(px(270.0))
-                    .p_2p5()
-                    .rounded(px(10.0))
-                    .bg(theme.surface_elevated)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _event, _window, cx| {
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.font_px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .child(format!("等待「{next_label}」开始的原因")),
-                    )
-                    .child(prompt.input.clone())
-                    .child(
-                        div()
-                            .text_size(theme.font_px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("可选，用一句话说明等待原因"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("wait-prompt-cancel-btn")
-                                    .h(px(26.0))
-                                    .px_2p5()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .text_size(theme.font_px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.surface_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.cancel_wait_reason_prompt(cx);
-                                        }),
-                                    )
-                                    .child("取消"),
-                            )
-                            .child(
-                                div()
-                                    .id("wait-prompt-confirm-btn")
-                                    .h(px(26.0))
-                                    .px_2p5()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.0))
-                                    .bg(theme.accent_fill)
-                                    .text_size(theme.font_px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.on_accent)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.accent_fill_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.confirm_wait_reason(cx);
-                                        }),
-                                    )
-                                    .child("确认等待"),
-                            ),
-                    ),
             ),
     )
     .with_priority(2)

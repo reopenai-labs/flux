@@ -225,23 +225,25 @@ fn parse_property(line: &str) -> Prop {
         None => (line, ""),
     };
     let raw_value = raw_value.strip_prefix(':').unwrap_or(raw_value);
-    let mut segments = Vec::new();
-    let mut remaining = left;
-    while let Some(index) = find_unquoted(remaining, ';') {
-        segments.push(&remaining[..index]);
-        remaining = &remaining[index + 1..];
-    }
-    segments.push(remaining);
-    let mut parts = segments.into_iter();
-    let name = parts.next().unwrap_or("").trim().to_ascii_uppercase();
+    let (name_part, params_part) = match find_unquoted(left, ';') {
+        Some(index) => (&left[..index], Some(&left[index + 1..])),
+        None => (left, None),
+    };
+    let name = name_part.trim().to_ascii_uppercase();
     let mut params = HashMap::new();
-    for part in parts {
+    let mut remaining = params_part;
+    while let Some(segment) = remaining {
+        let (part, next) = match find_unquoted(segment, ';') {
+            Some(index) => (&segment[..index], Some(&segment[index + 1..])),
+            None => (segment, None),
+        };
         if let Some((key, value)) = part.split_once('=') {
             params.insert(
                 key.trim().to_ascii_uppercase(),
                 value.trim().trim_matches('"').to_ascii_uppercase(),
             );
         }
+        remaining = next;
     }
     (name, params, unescape_text(raw_value.trim()))
 }
@@ -330,19 +332,23 @@ fn parse_event_time(value: &str, params: &HashMap<String, String>) -> Option<Par
 }
 
 fn parse_hms(digits: &str) -> Option<(u8, u8, u8)> {
-    match digits.len() {
-        6 => Some((
+    let (hour, minute, second): (u8, u8, u8) = match digits.len() {
+        6 => (
             digits.get(0..2)?.parse().ok()?,
             digits.get(2..4)?.parse().ok()?,
             digits.get(4..6)?.parse().ok()?,
-        )),
-        4 => Some((
+        ),
+        4 => (
             digits.get(0..2)?.parse().ok()?,
             digits.get(2..4)?.parse().ok()?,
             0,
-        )),
-        _ => None,
+        ),
+        _ => return None,
+    };
+    if hour >= 24 || minute >= 60 || second > 60 {
+        return None;
     }
+    Some((hour, minute, second))
 }
 
 fn convert_utc_to_local(date: CivilDate, seconds_of_day: u32) -> (CivilDate, u32) {
@@ -354,7 +360,14 @@ fn convert_utc_to_local(date: CivilDate, seconds_of_day: u32) -> (CivilDate, u32
 }
 
 fn convert_tz_to_local(date: CivilDate, seconds_of_day: u32, tzid: &str) -> (CivilDate, u32) {
-    let Some(offset) = tzid_offset_seconds(tzid) else {
+    let trimmed = tzid.trim().trim_matches('"');
+    if let Some(datetime) = civil_datetime_from_parts(date, seconds_of_day)
+        && let Ok(time_zone) = jiff::tz::TimeZone::get(trimmed)
+        && let Ok(zoned) = time_zone.to_zoned(datetime)
+    {
+        return flux_core::date::local_date_time_from_unix(zoned.timestamp().as_second());
+    }
+    let Some(offset) = tzid_offset_seconds(trimmed) else {
         return (date, seconds_of_day);
     };
     let naive_epoch = date
@@ -362,6 +375,25 @@ fn convert_tz_to_local(date: CivilDate, seconds_of_day: u32, tzid: &str) -> (Civ
         .saturating_mul(86_400)
         .saturating_add(i64::from(seconds_of_day));
     flux_core::date::local_date_time_from_unix(naive_epoch.saturating_sub(offset))
+}
+
+fn civil_datetime_from_parts(
+    date: CivilDate,
+    seconds_of_day: u32,
+) -> Option<jiff::civil::DateTime> {
+    let hour = i8::try_from(seconds_of_day / 3_600).ok()?;
+    let minute = i8::try_from((seconds_of_day % 3_600) / 60).ok()?;
+    let second = i8::try_from(seconds_of_day % 60).ok()?;
+    jiff::civil::DateTime::new(
+        i16::try_from(date.year()).ok()?,
+        i8::try_from(date.month()).ok()?,
+        i8::try_from(date.day()).ok()?,
+        hour,
+        minute,
+        second,
+        0,
+    )
+    .ok()
 }
 
 fn tzid_offset_seconds(tzid: &str) -> Option<i64> {
@@ -995,7 +1027,7 @@ fn nth_weekday_of_year(year: i32, weekday: u8, ordinal: i32) -> Option<CivilDate
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::parse_ics;
+    use super::{convert_tz_to_local, parse_hms, parse_ics};
     use flux_core::CivilDate;
 
     fn day(iso: &str) -> CivilDate {
@@ -1122,5 +1154,23 @@ DTSTART;VALUE=DATE:20260101\nDURATION:+P1W\nEND:VEVENT\nEND:VCALENDAR\n";
             day("2026-01-02"),
         );
         assert!(matches!(result, Err(crate::CalendarError::Parse(_))));
+    }
+    #[test]
+    fn converts_iana_tzid_with_dst_to_local_date() {
+        let winter_date = day("2026-01-15");
+        let winter_utc = winter_date.to_epoch_days() * 86_400 + 5 * 3_600 + 30 * 60;
+        assert_eq!(
+            convert_tz_to_local(winter_date, 30 * 60, "America/New_York"),
+            flux_core::date::local_date_time_from_unix(winter_utc)
+        );
+        let summer_date = day("2026-07-15");
+        let summer_utc = summer_date.to_epoch_days() * 86_400 + 4 * 3_600 + 30 * 60;
+        assert_eq!(
+            convert_tz_to_local(summer_date, 30 * 60, "America/New_York"),
+            flux_core::date::local_date_time_from_unix(summer_utc)
+        );
+        assert!(parse_hms("246000").is_none());
+        assert!(parse_hms("235900").is_some());
+        assert!(parse_hms("9999").is_none());
     }
 }

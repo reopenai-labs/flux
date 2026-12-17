@@ -1,3 +1,4 @@
+use flux_config::{FontSizePreset, ThemeMode};
 use flux_core::{
     CivilDate, PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, WorkCalendar, WorkScope,
 };
@@ -17,14 +18,78 @@ const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "�
 /// Independent GPUI entity rendering the project list sidebar.
 pub(crate) struct SidebarView {
     workspace: WeakEntity<WorkspaceView>,
+    last_key: Option<SidebarKey>,
     _subscription: Subscription,
+}
+
+#[derive(PartialEq)]
+struct SidebarKey {
+    visible: bool,
+    width_bits: u32,
+    selected_project_id: Option<ProjectId>,
+    projects: Vec<Project>,
+    summaries: std::collections::HashMap<ProjectId, ProjectTaskSummary>,
+    project_form: Option<SidebarFormKey>,
+    calendar: *const WorkCalendar,
+    is_dark: bool,
+    theme_mode: ThemeMode,
+    font_size: FontSizePreset,
+    sidebar_transparency: u8,
+}
+
+#[derive(PartialEq)]
+struct SidebarFormKey {
+    mode: ProjectFormMode,
+    next_release_date: Option<CivilDate>,
+    release_picker_month: Option<CivilDate>,
+    color_hex: u32,
+    error: Option<String>,
+}
+
+impl SidebarKey {
+    fn capture(view: &WorkspaceView, theme: Theme, visible: bool) -> Self {
+        Self {
+            visible,
+            width_bits: view.sidebar_width.to_bits(),
+            selected_project_id: view.selected_project_id,
+            projects: view.projects.clone(),
+            summaries: view.project_summaries.clone(),
+            project_form: view.project_form().map(|form| SidebarFormKey {
+                mode: form.mode,
+                next_release_date: form.next_release_date,
+                release_picker_month: form.release_picker_month,
+                color_hex: form.color_hex,
+                error: form.error.clone(),
+            }),
+            calendar: std::sync::Arc::as_ptr(&view.calendar),
+            is_dark: theme.is_dark,
+            theme_mode: view.config.theme,
+            font_size: view.config.font_size,
+            sidebar_transparency: view.config.sidebar_transparency,
+        }
+    }
 }
 
 impl SidebarView {
     pub(crate) fn new(workspace: &Entity<WorkspaceView>, cx: &mut Context<'_, Self>) -> Self {
-        let subscription = cx.observe(workspace, |_, _, cx| cx.notify());
+        let subscription = cx.observe(workspace, |this, entity, cx| {
+            let theme = *cx.global::<Theme>();
+            let visible = entity.read_with(cx, |view, _app| view.sidebar_visible);
+            if !visible && !this.last_key.as_ref().is_some_and(|key| key.visible) {
+                return;
+            }
+            let key = entity.read_with(cx, |view, _app| SidebarKey::capture(view, theme, visible));
+            if this.last_key.as_ref() == Some(&key) {
+                return;
+            }
+            this.last_key = Some(key);
+            if visible {
+                cx.notify();
+            }
+        });
         Self {
             workspace: workspace.downgrade(),
+            last_key: None,
             _subscription: subscription,
         }
     }

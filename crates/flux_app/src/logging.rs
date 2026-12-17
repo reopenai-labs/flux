@@ -7,7 +7,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
 
-const DEFAULT_FILTER: &str = "info,flux_app=debug,flux_assets=debug,flux_ics=debug,flux_config=debug,flux_core=debug,flux_macos=debug,flux_storage=debug,flux_ui=debug";
+const DEFAULT_FILTER: &str = "info,Flux=debug,flux_app=debug,flux_assets=debug,flux_ics=debug,flux_config=debug,flux_core=debug,flux_macos=debug,flux_storage=debug,flux_ui=debug";
 
 /// Initializes structured daily-rolling file logging under `~/.config/flux/logs/`.
 ///
