@@ -25,6 +25,12 @@ pub enum TextInputEvent {
     NextField,
     /// User pressed Shift+Tab to move focus to the previous field.
     PrevField,
+    /// User pressed Up while list navigation is enabled.
+    MoveUp,
+    /// User pressed Down while list navigation is enabled.
+    MoveDown,
+    /// Input lost focus after being focused.
+    Blur,
 }
 
 /// Whether a mouse drag that started inside the input is still extending the selection.
@@ -90,6 +96,7 @@ struct LayoutCache {
 /// Full-featured single-line text input with macOS IME, selection, copy/cut/paste,
 /// undo/redo, `Cmd+A` select-all, right-click context menu, and standard macOS
 /// caret/selection shortcuts.
+#[allow(clippy::struct_excessive_bools)]
 pub struct TextInput {
     focus_handle: FocusHandle,
     value: String,
@@ -102,8 +109,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     /// Renders flush inside a spreadsheet cell when `true`.
     in_cell: bool,
-    /// When `true`, automatically deduplicates comma/delimiter-separated names right inside the input.
-    dedup_delimited: bool,
+    /// When `true`, Up/Down emit MoveUp/MoveDown events for combobox navigation.
+    emit_up_down: bool,
     /// Horizontal scroll offset (in logical px) so the visible text always follows the caret.
     scroll_x: f32,
     /// Whether scrolling is currently controlled by user scrolling rather than the caret.
@@ -136,6 +143,20 @@ pub struct TextInput {
     caret_blink_task: Option<Task<()>>,
     /// Window-space position of the open right-click context menu, if any.
     context_menu_position: Option<Point<Pixels>>,
+    /// Whether this input held focus on the previous render frame.
+    was_focused: bool,
+    /// Renders transparent/borderless when idle, showing hover fill and focus ring (macOS Inspector style).
+    borderless: bool,
+    /// Renders completely flush inside a grouped inset card (no own border, fill, or focus ring).
+    embedded: bool,
+    /// Automatically blurs the input after emitting `Submit` on Enter.
+    blur_on_submit: bool,
+    /// Optional custom font size (in pt, scaled by Theme) for title fields.
+    custom_font_size: Option<f32>,
+    /// Renders text in semibold weight (for Inspector title fields).
+    semibold: bool,
+    /// Optional error state highlight border.
+    error_highlight: bool,
 }
 
 impl TextInput {
@@ -149,7 +170,7 @@ impl TextInput {
             selection_reversed: false,
             marked_range: None,
             in_cell: false,
-            dedup_delimited: false,
+            emit_up_down: false,
             scroll_x: 0.0,
             scroll_mode: ScrollMode::FollowCursor,
             last_viewport_width: Rc::new(Cell::new(0.0)),
@@ -166,6 +187,59 @@ impl TextInput {
             caret_phase: CaretPhase::Visible,
             caret_blink_task: None,
             context_menu_position: None,
+            was_focused: false,
+            borderless: false,
+            embedded: false,
+            blur_on_submit: false,
+            custom_font_size: None,
+            semibold: false,
+            error_highlight: false,
+        }
+    }
+
+    /// Creates an Inspector-style borderless single-line input (transparent when idle,
+    /// hover fill on pointer hover, accent ring when focused).
+    pub fn new_borderless(
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let mut input = Self::new(placeholder, cx);
+        input.borderless = true;
+        input
+    }
+
+    /// Creates an Inspector-style borderless title input (15px semibold).
+    pub fn new_title(placeholder: impl Into<SharedString>, cx: &mut Context<'_, Self>) -> Self {
+        let mut input = Self::new(placeholder, cx);
+        input.borderless = true;
+        input.custom_font_size = Some(15.0);
+        input.semibold = true;
+        input
+    }
+
+    /// Creates a completely flush input meant to sit inside a grouped inset card.
+    pub fn new_embedded(placeholder: impl Into<SharedString>, cx: &mut Context<'_, Self>) -> Self {
+        let mut input = Self::new(placeholder, cx);
+        input.embedded = true;
+        input
+    }
+
+    /// Configures the input to blur itself on Enter right after emitting `Submit`.
+    pub const fn with_blur_on_submit(mut self) -> Self {
+        self.blur_on_submit = true;
+        self
+    }
+
+    /// Returns whether this input was focused on its last render frame.
+    pub const fn is_focused_cached(&self) -> bool {
+        self.was_focused
+    }
+
+    /// Sets whether the input should show an error border highlight.
+    pub fn set_error_highlight(&mut self, error: bool, cx: &mut Context<'_, Self>) {
+        if self.error_highlight != error {
+            self.error_highlight = error;
+            cx.notify();
         }
     }
 
@@ -176,9 +250,9 @@ impl TextInput {
         input
     }
 
-    /// Enables live deduplication of comma/delimiter-separated items inside this input.
-    pub fn set_dedup_delimited(&mut self, enabled: bool) {
-        self.dedup_delimited = enabled;
+    /// Enables emitting MoveUp/MoveDown events for combobox list navigation.
+    pub fn set_list_navigation(&mut self, enabled: bool) {
+        self.emit_up_down = enabled;
     }
 
     /// Returns the current text value.
@@ -285,7 +359,10 @@ impl TextInput {
         if self.value.is_empty() {
             return None;
         }
-        let font = window.text_style().font();
+        let mut font = window.text_style().font();
+        if self.semibold {
+            font.weight = gpui::FontWeight::SEMIBOLD;
+        }
         let base = TextRun {
             len: self.value.len(),
             font,
@@ -787,20 +864,6 @@ impl TextInput {
         self.marked_range = None;
         self.follow_cursor_scroll();
         self.reset_caret_blink();
-
-        if self.dedup_delimited
-            && new_cursor == self.value.len()
-            && contains_list_delimiter(&sanitized)
-        {
-            let deduped = dedup_delimited_input(&self.value);
-            if deduped != self.value {
-                let len = deduped.len();
-                self.value = deduped;
-                self.selected_range = len..len;
-                self.selection_reversed = false;
-                self.last_edit_kind = Some(EditKind::Other);
-            }
-        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -932,10 +995,28 @@ impl TextInput {
             }
         }
 
+        if self.emit_up_down
+            && !mods.platform
+            && !mods.alt
+            && !mods.control
+            && matches!(key, "up" | "down")
+        {
+            cx.emit(if key == "up" {
+                TextInputEvent::MoveUp
+            } else {
+                TextInputEvent::MoveDown
+            });
+            cx.stop_propagation();
+            return;
+        }
+
         let word_modifier = mods.alt || mods.control;
         match key {
             "enter" => {
                 cx.emit(TextInputEvent::Submit);
+                if self.blur_on_submit {
+                    window.blur(cx);
+                }
                 cx.stop_propagation();
             }
             "tab" => {
@@ -1345,12 +1426,19 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let is_focused = self.focus_handle.is_focused(window);
+        if self.was_focused && !is_focused {
+            let entity = cx.entity();
+            window.defer(cx, move |_window, cx| {
+                entity.update(cx, |_this, cx| cx.emit(TextInputEvent::Blur));
+            });
+        }
+        self.was_focused = is_focused;
         let is_window_active = window.is_window_active();
         let is_active = is_focused && is_window_active;
         let is_empty = self.value.is_empty();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
-        self.font_size = theme.font_px(13.0);
+        self.font_size = theme.font_px(self.custom_font_size.unwrap_or(13.0));
 
         if is_active {
             if self.caret_blink_task.is_none() {
@@ -1380,11 +1468,24 @@ impl Render for TextInput {
             self.caret_phase = CaretPhase::Visible;
         }
 
-        let border_color = if is_active {
+        let border_color = if self.embedded {
+            gpui::transparent_black()
+        } else if self.error_highlight {
+            theme.danger
+        } else if is_active {
             theme.accent
+        } else if self.borderless {
+            gpui::transparent_black()
         } else {
             theme.border
         };
+        let bg_color = if self.embedded || (self.borderless && !is_active && !self.error_highlight)
+        {
+            gpui::transparent_black()
+        } else {
+            theme.surface
+        };
+        let borderless_idle = self.borderless && !self.embedded && !is_active;
 
         let sel_start = clamp_char_boundary(&self.value, self.selected_range.start);
         let sel_end = clamp_char_boundary(&self.value, self.selected_range.end.max(sel_start));
@@ -1492,16 +1593,31 @@ impl Render for TextInput {
             }))
             .w_full()
             .h(if self.in_cell { px(32.0) } else { px(28.0) })
-            .px_2()
+            .px(if self.embedded { px(0.0) } else { px(8.0) })
             .flex()
             .items_center()
-            .rounded(if self.in_cell { px(4.0) } else { px(7.0) })
-            .bg(theme.surface)
-            .border_1()
-            .border_color(border_color)
-            .when(is_active, |el| {
+            .rounded(if self.in_cell {
+                px(4.0)
+            } else if self.borderless {
+                px(6.0)
+            } else {
+                px(7.0)
+            })
+            .bg(bg_color)
+            .when(borderless_idle, |el| {
+                el.hover(move |s| s.bg(theme.surface_hover))
+            })
+            .when(!self.embedded, |el| {
+                el.border_1().border_color(border_color)
+            })
+            .when(is_active && !self.embedded, |el| {
+                let ring_color = if self.error_highlight {
+                    theme.danger.opacity(0.25)
+                } else {
+                    theme.accent.opacity(0.25)
+                };
                 el.shadow(vec![BoxShadow {
-                    color: theme.accent.opacity(0.25),
+                    color: ring_color,
                     offset: point(px(0.0), px(0.0)),
                     blur_radius: px(0.0),
                     spread_radius: px(2.0),
@@ -1669,31 +1785,6 @@ fn sanitize_single_line(text: &str) -> String {
     out
 }
 
-fn contains_list_delimiter(text: &str) -> bool {
-    text.chars()
-        .any(|c| matches!(c, ',' | '，' | '、' | ';' | '；'))
-}
-
-/// Deduplicates comma/delimiter-separated names in place while preserving trailing `, `
-/// if the user just typed a separator.
-fn dedup_delimited_input(raw: &str) -> String {
-    let trimmed_end = raw.trim_end();
-    let has_trailing_delim = trimmed_end
-        .chars()
-        .last()
-        .is_some_and(|c| matches!(c, ',' | '，' | '、' | ';' | '；'));
-    let items = flux_core::parse_assignees(raw);
-    if items.is_empty() {
-        return String::new();
-    }
-    let joined = items.join(", ");
-    if has_trailing_delim {
-        format!("{joined}, ")
-    } else {
-        joined
-    }
-}
-
 fn clamp_char_boundary(s: &str, offset: usize) -> usize {
     let mut idx = offset.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
@@ -1793,8 +1884,7 @@ fn utf16_range_to_utf8(s: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TextInput, dedup_delimited_input, next_word_boundary, prev_word_boundary,
-        utf8_range_to_utf16, utf16_range_to_utf8,
+        TextInput, next_word_boundary, prev_word_boundary, utf8_range_to_utf16, utf16_range_to_utf8,
     };
     use crate::Theme;
     use gpui::{
@@ -1890,13 +1980,6 @@ mod tests {
         assert_eq!(utf16, 0..9);
         let back = utf16_range_to_utf8(sample, 4..6);
         assert_eq!(&sample[back], "项目");
-    }
-
-    #[test]
-    fn dedup_delimited_input_removes_duplicates_and_keeps_trailing_comma() {
-        assert_eq!(dedup_delimited_input("张三, 张三,"), "张三, ");
-        assert_eq!(dedup_delimited_input("Alice, Bob, alice"), "Alice, Bob");
-        assert_eq!(dedup_delimited_input("张三、李四，张三，"), "张三, 李四, ");
     }
 
     #[test]
@@ -2072,27 +2155,6 @@ mod tests {
                 });
             });
             assert_eq!(state(cx, &input).0, "abx y z");
-        });
-    }
-
-    #[test]
-    fn dedup_delimited_does_not_move_caret_when_editing_in_the_middle() {
-        with_input("Alpha, Beta", |cx, input| {
-            cx.update(|_, cx| {
-                input.update(cx, |input, cx| {
-                    input.set_dedup_delimited(true);
-                    input.selected_range = 2..2;
-                    cx.notify();
-                });
-            });
-            cx.update(|window, cx| {
-                input.update(cx, |input, cx| {
-                    input.replace_text_in_range(None, ",", window, cx);
-                });
-            });
-            let (value, range) = state(cx, &input);
-            assert_eq!(value, "Al,pha, Beta");
-            assert_eq!(range, 3..3);
         });
     }
 

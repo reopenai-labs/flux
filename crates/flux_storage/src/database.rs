@@ -234,10 +234,9 @@ mod tests {
     fn backs_up_database_before_pending_migrations() -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let db_path = temp.path().join("flux.db");
-        drop(Database::open(&db_path)?);
         {
-            let conn = rusqlite::Connection::open(&db_path)?;
-            conn.execute_batch("PRAGMA user_version = 14;")?;
+            let mut conn = rusqlite::Connection::open(&db_path)?;
+            crate::migrations::migrations().to_version(&mut conn, 14)?;
         }
         let backups = temp.path().join("backups");
         let db = Database::open_with_backup_dir(&db_path, Some(&backups))?;

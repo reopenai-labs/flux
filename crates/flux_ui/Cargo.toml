@@ -12,6 +12,7 @@ flux_core.workspace = true
 flux_macos.workspace = true
 flux_storage.workspace = true
 gpui.workspace = true
+pulldown-cmark.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

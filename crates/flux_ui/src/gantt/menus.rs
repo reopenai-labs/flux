@@ -664,6 +664,7 @@ pub(super) fn render_task_context_menu(
     }
 
     let task_group_id = task.and_then(|t| t.group_id);
+    let task_links: Vec<flux_core::TaskLink> = task.map_or_default(|t| t.links.clone());
     let title: SharedString = task.map_or_default(|task| task.title.clone()).into();
     let clicked_stage = menu.clicked_stage_id.and_then(|sid| {
         task.and_then(|t| t.stages.iter().find(|s| s.id == sid))
@@ -799,6 +800,55 @@ pub(super) fn render_task_context_menu(
                 )
                 .children(override_rows)
         })
+        .when(!task_links.is_empty(), |el| {
+            let total = task_links.len();
+            let mut el = el.child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line));
+            if total == 1 {
+                let link = &task_links[0];
+                let url = link.url.clone();
+                let label = format!("打开单据 · {}", link.display_title());
+                el = el.child(render_context_link_row(
+                    ("ctx-open-link", 0_usize),
+                    label,
+                    url,
+                    theme,
+                    cx,
+                ));
+            } else {
+                el = el.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("关联单据"),
+                );
+                let visible_count = if total > 5 { 4 } else { total };
+                for (idx, link) in task_links.iter().take(visible_count).enumerate() {
+                    el = el.child(render_context_link_row(
+                        ("ctx-open-link", idx),
+                        link.display_title(),
+                        link.url.clone(),
+                        theme,
+                        cx,
+                    ));
+                }
+                if total > 5 {
+                    el = el.child(context_menu_action(
+                        "ctx-open-all-links",
+                        format!("在详情抽屉查看全部 ({total})…").into(),
+                        theme.text_secondary,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.open_task_links_in_inspector(task_id, false, window, cx);
+                        },
+                    ));
+                }
+            }
+            el
+        })
         .when(!menu.from_timeline, |el| {
             el.child(context_menu_action(
                 "ctx-duplicate-task",
@@ -853,6 +903,53 @@ pub(super) fn render_task_context_menu(
             .child(panel),
     )
     .with_priority(2)
+}
+
+fn render_context_link_row(
+    id: (&'static str, usize),
+    label: String,
+    url: String,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(28.0))
+        .px_2()
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, window, cx| {
+                cx.stop_propagation();
+                this.clear_all_popovers();
+                crate::markdown::open_validated_url(this, &url, cx);
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme.font_px(12.5))
+                .text_color(theme.text_primary)
+                .child(label),
+        )
+        .child(
+            gpui::svg()
+                .path("external-link.svg")
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(theme.text_muted),
+        )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1230,39 +1327,23 @@ pub(super) fn render_filter_popover(
                     })
                     .child(
                         div()
-                            .id("filter-risky-toggle")
-                            .h(px(28.0))
-                            .px_2()
-                            .rounded(px(5.0))
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_size(theme.font_px(12.0))
-                            .text_color(theme.text_primary)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.surface_hover))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.filter_risky_only = !this.filter_risky_only;
-                                    this.bump_filter_version();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("仅看延期")
+                            .flex_col()
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_size(theme.font_px(12.0))
-                                    .text_color(if risky_only {
-                                        theme.accent_text
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .child("✓"),
-                            ),
+                                    .text_size(theme.font_px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("状态"),
+                            )
+                            .child(div().flex().flex_wrap().gap_1().child(filter_chip(
+                                ("filter-risky", 0),
+                                "仅延期".into(),
+                                risky_only,
+                                theme,
+                                cx,
+                                WorkspaceView::toggle_delayed_filter,
+                            ))),
                     ),
             ),
     )

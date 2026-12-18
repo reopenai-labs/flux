@@ -1,10 +1,10 @@
 use flux_core::{
-    CivilDate, MilestoneKey, NewProject, NewTask, PROJECT_COLORS, ProjectId, StageAction, StageId,
-    StageKey, StageState, TaskPriority, TaskStatus, UpdateStage, UpdateStageWait, UpdateTask,
-    WorkCalendar, unix_day_start,
+    CivilDate, MAX_TASK_LINKS, MilestoneKey, NewProject, NewTask, PROJECT_COLORS, ProjectId,
+    StageAction, StageId, StageKey, StageState, TaskFieldSlice, TaskLink, TaskPatch, TaskPriority,
+    TaskStatus, UpdateStage, UpdateStageWait, WorkCalendar, fnv1a_64, unix_day_start,
 };
 
-use crate::{Database, ProjectRepository, TaskRepository};
+use crate::{Database, ProjectRepository, StorageError, TaskRepository};
 use rusqlite::params;
 
 trait TaskTestExt {
@@ -138,15 +138,12 @@ fn setup_single_task(
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: title.into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(5),
@@ -185,8 +182,6 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
         description: "Q1".into(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
 
     let start = CivilDate::parse_iso("2026-12-14").ok_or("valid date")?;
@@ -196,7 +191,6 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
         title: "Design Gantt".into(),
         priority: TaskPriority::P0,
         assignees: vec!["张三".into(), "李四".into()],
-        remarks: vec!["支付网关".into(), "安全评审".into()],
         expected_launch_date: Some(launch),
         start_date: start,
         end_date: start.add_days(4),
@@ -204,7 +198,6 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
     })?;
     assert_eq!(task.priority, TaskPriority::P0);
     assert_eq!(task.assignees, vec!["张三", "李四"]);
-    assert_eq!(task.remarks, vec!["支付网关", "安全评审"]);
     assert_eq!(task.expected_launch_date, Some(launch));
     assert_eq!(task.status, TaskStatus::Pending);
     assert_eq!(task.duration_workdays(&WorkCalendar::weekday_only()), 5);
@@ -214,23 +207,21 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
     assert_eq!(task.stages[0].state(), StageState::NotStarted);
     assert_eq!(task.milestones.len(), MilestoneKey::ALL.len());
 
-    let updated = task_repo.update(
+    let updated = task_repo.patch_task(
         task.id,
-        &UpdateTask {
-            title: "Implement Gantt".into(),
-            priority: TaskPriority::P2,
-            assignees: vec!["王五".into()],
-            remarks: vec!["第三方SDK".into()],
-            expected_launch_date: Some(start.add_days(5)),
-            start_date: start.add_days(1),
-            end_date: start.add_days(7),
-            status: TaskStatus::Uat,
+        &TaskPatch {
+            title: Some("Implement Gantt".into()),
+            priority: Some(TaskPriority::P2),
+            assignees: Some(vec!["王五".into()]),
+            expected_launch_date: Some(Some(start.add_days(5))),
+            start_date: Some(start.add_days(1)),
+            end_date: Some(start.add_days(7)),
+            ..TaskPatch::default()
         },
     )?;
     assert_eq!(updated.title, "Implement Gantt");
     assert_eq!(updated.priority, TaskPriority::P2);
     assert_eq!(updated.assignees, vec!["王五"]);
-    assert_eq!(updated.remarks, vec!["第三方SDK"]);
     assert_eq!(updated.status, TaskStatus::Pending);
     assert!(updated.is_launch_at_risk());
     assert_eq!(task_repo.list_by_project(project.id)?.len(), 1);
@@ -240,7 +231,6 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
         title: "Second Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: start,
         end_date: start.add_days(2),
@@ -274,15 +264,12 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Delivery".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: vec!["支付网关组".into()],
         expected_launch_date: Some(day(12)),
         start_date: day(0),
         end_date: day(10),
@@ -396,15 +383,12 @@ fn skip_and_jump_to_later_stages() -> Result<(), Box<dyn std::error::Error>> {
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Skip stages".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(5),
@@ -574,15 +558,12 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Rollback task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(5),
@@ -740,15 +721,12 @@ fn update_stage_dates_and_delete_stage() -> Result<(), Box<dyn std::error::Error
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Edit task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(5),
@@ -862,15 +840,12 @@ fn editing_stage_completion_resyncs_next_stage_wait_anchor()
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(5),
@@ -994,15 +969,12 @@ fn stage_expected_delivery_can_be_set_updated_and_cleared() -> Result<(), Box<dy
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(5),
@@ -1052,15 +1024,12 @@ fn wait_info_can_be_updated_before_and_after_wait_ends() -> Result<(), Box<dyn s
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(5),
@@ -1140,15 +1109,12 @@ fn invalid_transitions_are_rejected() -> Result<(), Box<dyn std::error::Error>> 
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(2),
@@ -1190,8 +1156,6 @@ fn task_groups_crud_reorder_and_auto_prune() -> Result<(), Box<dyn std::error::E
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let make_task = |title: &str| {
         task_repo.create(&NewTask {
@@ -1199,7 +1163,6 @@ fn task_groups_crud_reorder_and_auto_prune() -> Result<(), Box<dyn std::error::E
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(3),
@@ -1266,8 +1229,6 @@ fn group_requires_two_project_tasks_and_skipped_stages_are_locked()
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let make_task = |title: &str| {
         task_repo.create(&NewTask {
@@ -1275,7 +1236,6 @@ fn group_requires_two_project_tasks_and_skipped_stages_are_locked()
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(2),
@@ -1341,8 +1301,6 @@ fn explicit_stage_actions_transition_stages() -> Result<(), Box<dyn std::error::
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let make_task = |title: &str| -> Result<flux_core::Task, Box<dyn std::error::Error>> {
         Ok(task_repo.create(&NewTask {
@@ -1350,7 +1308,6 @@ fn explicit_stage_actions_transition_stages() -> Result<(), Box<dyn std::error::
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(1),
             end_date: day(5),
@@ -1523,15 +1480,12 @@ fn reset_stage_returns_to_waiting_or_not_started() -> Result<(), Box<dyn std::er
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Reset".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(1),
         end_date: day(5),
@@ -1563,7 +1517,6 @@ fn reset_stage_returns_to_waiting_or_not_started() -> Result<(), Box<dyn std::er
         title: "First".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(1),
         end_date: day(5),
@@ -1600,8 +1553,6 @@ fn update_stage_reconciles_anchor_and_rejects_out_of_order_edits()
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let make_task = |title: &str| {
         task_repo.create(&NewTask {
@@ -1609,7 +1560,6 @@ fn update_stage_reconciles_anchor_and_rejects_out_of_order_edits()
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(5),
@@ -1684,8 +1634,6 @@ fn rollback_revives_skipped_anchor_and_delete_recomputes_neighbors()
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let make_task = |title: &str| {
         task_repo.create(&NewTask {
@@ -1693,7 +1641,6 @@ fn rollback_revives_skipped_anchor_and_delete_recomputes_neighbors()
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(5),
@@ -1763,15 +1710,12 @@ fn backfill_repairs_dirty_wait_anchors_and_preserves_updated_at()
             description: String::new(),
             color_hex: PROJECT_COLORS[0],
             current_version: String::new(),
-            next_version: String::new(),
-            next_release_date: None,
         })?;
         let task = task_repo.create(&NewTask {
             project_id: project.id,
             title: "Dirty".into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(5),
@@ -1869,8 +1813,6 @@ fn delete_many_removes_tasks_and_prunes_undersized_groups() -> Result<(), Box<dy
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let make_task = |title: &str| {
         task_repo.create(&NewTask {
@@ -1878,7 +1820,6 @@ fn delete_many_removes_tasks_and_prunes_undersized_groups() -> Result<(), Box<dy
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(3),
@@ -1926,15 +1867,12 @@ fn update_stage_with_wait_is_atomic_and_applies_both_fields()
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Atomic".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        remarks: Vec::new(),
         expected_launch_date: None,
         start_date: day(0),
         end_date: day(5),
@@ -2006,17 +1944,16 @@ fn restore_task_snapshot_preserves_ids_after_update_and_delete()
     start_stage(&repo, created.id, design, day_ts(1))?;
     let snapshot = complete_and_start_stage(&repo, created.id, design, dev, day_ts(2))?;
 
-    let changed = repo.update(
+    let changed = repo.patch_task(
         created.id,
-        &UpdateTask {
-            title: "改名任务".into(),
-            priority: TaskPriority::P0,
-            assignees: vec!["张三".into()],
-            remarks: vec!["备注".into()],
-            expected_launch_date: Some(day(9)),
-            start_date: day(1),
-            end_date: day(8),
-            status: TaskStatus::InProgress,
+        &TaskPatch {
+            title: Some("改名任务".into()),
+            priority: Some(TaskPriority::P0),
+            assignees: Some(vec!["张三".into()]),
+            expected_launch_date: Some(Some(day(9))),
+            start_date: Some(day(1)),
+            end_date: Some(day(8)),
+            ..TaskPatch::default()
         },
     )?;
     assert_ne!(changed, snapshot);
@@ -2069,8 +2006,6 @@ fn restore_deleted_tasks_restores_groups_slots_and_overrides()
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let make_task = |title: &str| -> Result<flux_core::Task, crate::StorageError> {
         task_repo.create(&NewTask {
@@ -2078,7 +2013,6 @@ fn restore_deleted_tasks_restores_groups_slots_and_overrides()
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(3),
@@ -2162,8 +2096,6 @@ fn restore_project_organization_and_group_meta_round_trip() -> Result<(), Box<dy
         description: String::new(),
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
-        next_version: String::new(),
-        next_release_date: None,
     })?;
     let make_task = |title: &str| -> Result<flux_core::Task, crate::StorageError> {
         task_repo.create(&NewTask {
@@ -2171,7 +2103,6 @@ fn restore_project_organization_and_group_meta_round_trip() -> Result<(), Box<dy
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(3),
@@ -2229,5 +2160,327 @@ fn restore_project_organization_and_group_meta_round_trip() -> Result<(), Box<dy
     // Larger explicit autoincrement-style ids remain usable after undo/redo.
     let t4 = make_task("四")?;
     assert!(t4.id.as_i64() > t3.id.as_i64());
+    Ok(())
+}
+
+#[test]
+fn patch_task_validates_and_round_trips_links() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "票据".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "任务".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(0),
+        end_date: day(2),
+        status: TaskStatus::Pending,
+    })?;
+
+    let patched = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            links: Some(vec![TaskLink {
+                title: " PROJ-1 ".into(),
+                url: " https://jira.example.com/browse/PROJ-1 ".into(),
+            }]),
+            ..TaskPatch::default()
+        },
+    )?;
+    assert_eq!(
+        patched.links,
+        vec![TaskLink {
+            title: "PROJ-1".into(),
+            url: "https://jira.example.com/browse/PROJ-1".into(),
+        }]
+    );
+    assert_eq!(patched.title, task.title);
+
+    let empty_title = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            links: Some(vec![TaskLink {
+                title: "   ".into(),
+                url: "https://jira.example.com/browse/PROJ-2".into(),
+            }]),
+            ..TaskPatch::default()
+        },
+    );
+    assert!(matches!(empty_title, Err(StorageError::InvalidData(_))));
+
+    let invalid_url = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            links: Some(vec![TaskLink {
+                title: "PROJ-2".into(),
+                url: "javascript:alert(1)".into(),
+            }]),
+            ..TaskPatch::default()
+        },
+    );
+    assert!(matches!(invalid_url, Err(StorageError::InvalidData(_))));
+
+    let too_many: Vec<TaskLink> = (0..=MAX_TASK_LINKS)
+        .map(|index| TaskLink {
+            title: format!("T{index}"),
+            url: format!("https://example.com/{index}"),
+        })
+        .collect();
+    let overflow = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            links: Some(too_many),
+            ..TaskPatch::default()
+        },
+    );
+    assert!(matches!(overflow, Err(StorageError::InvalidData(_))));
+    Ok(())
+}
+
+#[test]
+fn patch_task_preserves_corrupted_links_raw() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+    let project = project_repo.create(&NewProject {
+        name: "票据损坏".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "任务".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(0),
+        end_date: day(2),
+        status: TaskStatus::Pending,
+    })?;
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE gantt_tasks SET links_json = 'not-json' WHERE id = ?1",
+            params![task.id.as_i64()],
+        )?;
+        Ok(())
+    })?;
+    let corrupted = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|item| item.id == task.id)
+        .ok_or("task")?;
+    assert_eq!(corrupted.links_raw_corrupted.as_deref(), Some("not-json"));
+    let blocked = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            links: Some(Vec::new()),
+            ..TaskPatch::default()
+        },
+    );
+    assert!(matches!(blocked, Err(StorageError::InvalidData(_))));
+    // Patching unrelated fields preserves the corrupted raw payload.
+    let renamed = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            title: Some("新标题".into()),
+            ..TaskPatch::default()
+        },
+    )?;
+    assert_eq!(renamed.title, "新标题");
+    assert_eq!(renamed.links_raw_corrupted.as_deref(), Some("not-json"));
+    Ok(())
+}
+
+#[test]
+fn toggle_checklist_range_checks_base_hash_and_marker() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "清单".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "任务".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(0),
+        end_date: day(2),
+        status: TaskStatus::Pending,
+    })?;
+    let description = "- [ ] one\n- [x] two\n";
+    let task = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            description: Some(description.into()),
+            ..TaskPatch::default()
+        },
+    )?;
+    let first = description.find("[ ]").ok_or("marker")?;
+    let base_hash = fnv1a_64(description.as_bytes());
+    let toggled = task_repo.toggle_checklist_range(
+        task.id,
+        base_hash,
+        description.len(),
+        first..first + 3,
+        true,
+    )?;
+    assert_eq!(toggled.description, "- [x] one\n- [x] two\n");
+
+    let stale = task_repo.toggle_checklist_range(
+        task.id,
+        base_hash,
+        description.len(),
+        first..first + 3,
+        false,
+    );
+    assert!(matches!(stale, Err(StorageError::Conflict(_))));
+
+    let new_hash = fnv1a_64(toggled.description.as_bytes());
+    let wrong_marker =
+        task_repo.toggle_checklist_range(task.id, new_hash, toggled.description.len(), 0..3, false);
+    assert!(matches!(wrong_marker, Err(StorageError::Conflict(_))));
+    let bad_range =
+        task_repo.toggle_checklist_range(task.id, new_hash, toggled.description.len(), 2..4, false);
+    assert!(matches!(bad_range, Err(StorageError::Conflict(_))));
+    Ok(())
+}
+
+#[test]
+fn starting_stage_earlier_extends_task_start_date_without_shrinking()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "阶段".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "任务".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(3),
+        end_date: day(8),
+        status: TaskStatus::Pending,
+    })?;
+    let design = task.stages.first().ok_or("stage")?.id;
+    let moved = start_stage(&task_repo, task.id, design, day_ts(1))?;
+    assert_eq!(moved.start_date, day(1));
+    assert_eq!(moved.end_date, day(8));
+
+    let later_task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "后启动".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        expected_launch_date: None,
+        start_date: day(1),
+        end_date: day(6),
+        status: TaskStatus::Pending,
+    })?;
+    let later_design = later_task.stages.first().ok_or("stage")?.id;
+    let unchanged = start_stage(&task_repo, later_task.id, later_design, day_ts(4))?;
+    assert_eq!(unchanged.start_date, day(1));
+    Ok(())
+}
+
+#[test]
+fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "批量".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "任务".into(),
+        priority: TaskPriority::P1,
+        assignees: vec!["Alice".into()],
+        expected_launch_date: Some(day(10)),
+        start_date: day(2),
+        end_date: day(6),
+        status: TaskStatus::Pending,
+    })?;
+    let before = TaskFieldSlice::from_task(&task);
+    let design = task.stages.first().ok_or("stage")?.id;
+    let mut after = before.clone();
+    after.priority = TaskPriority::P0;
+    after.assignees = vec!["Bob".into()];
+    after.start_date = day(0);
+    after.end_date = day(4);
+    after.expected_launch_date = None;
+    after.stage_planned_ends = vec![(design, Some(day(1)))];
+
+    task_repo.apply_batch_task_fields(project.id, std::slice::from_ref(&after))?;
+    let updated = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|item| item.id == task.id)
+        .ok_or("updated task")?;
+    assert_eq!(updated.priority, TaskPriority::P0);
+    assert_eq!(updated.assignees, vec!["Bob"]);
+    assert_eq!(updated.start_date, day(0));
+    assert_eq!(updated.end_date, day(4));
+    assert_eq!(updated.expected_launch_date, None);
+    assert_eq!(
+        updated
+            .stages
+            .iter()
+            .find(|stage| stage.id == design)
+            .and_then(|stage| stage.planned_end),
+        Some(day(1))
+    );
+    assert_eq!(
+        updated
+            .milestone(MilestoneKey::Release)
+            .and_then(|milestone| milestone.planned_date),
+        None
+    );
+    assert!(
+        project_repo
+            .list_members(project.id)?
+            .iter()
+            .any(|member| member.name == "Bob")
+    );
+
+    task_repo.restore_batch_task_fields(project.id, std::slice::from_ref(&before))?;
+    let restored = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|item| item.id == task.id)
+        .ok_or("restored task")?;
+    assert_eq!(TaskFieldSlice::from_task(&restored), before);
+    assert_eq!(
+        restored
+            .milestone(MilestoneKey::Release)
+            .and_then(|milestone| milestone.planned_date),
+        Some(day(10))
+    );
+
+    let wrong_project =
+        task_repo.apply_batch_task_fields(ProjectId(999), std::slice::from_ref(&after));
+    assert!(matches!(wrong_project, Err(StorageError::InvalidData(_))));
     Ok(())
 }

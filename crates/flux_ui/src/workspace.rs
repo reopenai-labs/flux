@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use flux_config::{AppConfig, AppState};
 use flux_core::{
-    AppPaths, CivilDate, NewTask, Project, ProjectId, ProjectTaskSummary, StageAction, StageId,
-    StageKey, StageState, Task, TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStage,
-    TaskStatus, UpdateStage, UpdateStagePlan, UpdateStageWait, UpdateTask, WorkCalendar,
-    WorkdayOverride,
+    AppPaths, CivilDate, NewTask, Project, ProjectId, ProjectMember, ProjectRelease,
+    ProjectReleaseId, ProjectTaskSummary, StageAction, StageId, StageKey, StageState, Task,
+    TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStage, TaskStatus, UpdateStage,
+    UpdateStagePlan, UpdateStageWait, WorkCalendar, WorkdayOverride,
 };
 use flux_storage::{CalendarRepository, CalendarSyncState, ProjectRepository, TaskRepository};
 use gpui::{
@@ -18,6 +18,7 @@ use gpui::{
 
 use crate::gantt::HoverCardView;
 use crate::gantt::ProgressBucket;
+use crate::multiline_input::MultilineInput;
 use crate::settings::SettingsTab;
 use crate::settings::SettingsView;
 use crate::sidebar::SidebarView;
@@ -26,7 +27,7 @@ use crate::text_input::TextInput;
 /// Default widths (in logical px) for the 8 Gantt table columns:
 /// `[任务名称, 优先级, 负责人, 当前阶段, 预计上线, 开始日期, 结束日期, 备注]`.
 pub(crate) const DEFAULT_COL_WIDTHS: [f32; 8] =
-    [180.0, 72.0, 120.0, 104.0, 112.0, 108.0, 108.0, 120.0];
+    [120.0, 72.0, 120.0, 104.0, 112.0, 108.0, 108.0, 120.0];
 
 /// Minimum allowed width (in logical px) for each column when dragging dividers.
 pub(crate) const MIN_COL_WIDTHS: [f32; 8] = [96.0, 56.0, 76.0, 84.0, 96.0, 96.0, 96.0, 76.0];
@@ -37,7 +38,8 @@ pub(crate) const DEFAULT_COL_VISIBLE: [bool; 8] = [true, true, true, true, true,
 /// Default display order for the 8 Gantt table columns.
 pub(crate) const DEFAULT_COL_ORDER: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
-/// Index of the `备注` column in the 8-column layout.
+/// Index of the retired `备注` column slot kept only for `state.json`
+/// array-length backwards compatibility; always hidden in the table.
 pub(crate) const REMARKS_COL_INDEX: usize = 7;
 
 fn sanitize_col_order(raw: Option<[usize; 8]>) -> [usize; 8] {
@@ -57,22 +59,8 @@ fn sanitize_col_order(raw: Option<[usize; 8]>) -> [usize; 8] {
 /// Feature switch controlling whether the left project sidebar can be resized by dragging.
 pub(crate) const SIDEBAR_RESIZABLE: bool = true;
 
-/// Maximum allowed width (in logical px) for regular columns.
-const MAX_COL_WIDTH: f32 = 420.0;
-
-/// Maximum allowed width (in logical px) for the trailing `备注` column, which
-/// may absorb any extra table-pane width and stretch with the pane divider.
-const MAX_REMARKS_COL_WIDTH: f32 = MAX_TABLE_PANE_WIDTH;
-
-/// Returns the drag-resize ceiling for a column. Only a trailing `备注` column
-/// may stretch beyond the regular fixed column maximum.
-pub(crate) fn max_width_for_column(col_index: usize, last_visible_col: Option<usize>) -> f32 {
-    if last_visible_col == Some(col_index) && col_index == REMARKS_COL_INDEX {
-        MAX_REMARKS_COL_WIDTH
-    } else {
-        MAX_COL_WIDTH
-    }
-}
+/// Maximum allowed width (in logical px) for table columns.
+pub(crate) const MAX_COL_WIDTH: f32 = 420.0;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 256.0;
 const MIN_SIDEBAR_WIDTH: f32 = DEFAULT_SIDEBAR_WIDTH;
@@ -126,37 +114,63 @@ impl TimelineScale {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectFormMode {
-    Create,
-    Edit(ProjectId),
-}
-
 pub(crate) struct ProjectFormState {
-    pub mode: ProjectFormMode,
     pub name_input: Entity<TextInput>,
     pub desc_input: Entity<TextInput>,
-    pub current_version_input: Entity<TextInput>,
-    pub next_version_input: Entity<TextInput>,
-    pub next_release_date: Option<CivilDate>,
-    pub release_picker_month: Option<CivilDate>,
     pub color_hex: u32,
     pub error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
-/// Text/tag columns edited inline with a `TextInput`.
+/// Active right-hand inspector tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectorTab {
+    Project,
+    Task,
+}
+
+impl InspectorTab {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Task => "task",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "project" => Some(Self::Project),
+            "task" => Some(Self::Task),
+            _ => None,
+        }
+    }
+}
+
+/// Which entity is being edited in the Markdown editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkdownTarget {
+    Project(ProjectId),
+    Task(TaskId),
+}
+
+pub(crate) struct MarkdownEditState {
+    pub target: MarkdownTarget,
+    pub input: Entity<MultilineInput>,
+    pub discarding: bool,
+    pub _blur_subscription: Subscription,
+    pub _input_subscription: Subscription,
+}
+
+pub(crate) struct MemberRenameState {
+    pub member_id: i64,
+    pub input: Entity<TextInput>,
+    pub _subscription: Subscription,
+}
+
+/// Text columns edited inline with a `TextInput`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditableField {
     Title,
-    Assignees,
-    Remarks,
-}
-
-impl EditableField {
-    pub(crate) const fn is_multi_tag(self) -> bool {
-        matches!(self, Self::Assignees | Self::Remarks)
-    }
 }
 
 /// Target cell for inline text editing.
@@ -243,10 +257,24 @@ pub(crate) enum DateField {
     EndDate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DatePickerTarget {
+    TaskField {
+        task_id: TaskId,
+        field: DateField,
+    },
+    ProjectRelease {
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+    },
+    ProjectReleaseDraft {
+        project_id: ProjectId,
+    },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ActiveDatePicker {
-    pub task_id: TaskId,
-    pub field: DateField,
+    pub target: DatePickerTarget,
     /// First day of the month currently shown in the calendar grid.
     pub view_month: CivilDate,
     pub position: Point<Pixels>,
@@ -344,6 +372,12 @@ pub(crate) struct DuplicateTaskPrompt {
     pub existing_title: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TaskLinksPopover {
+    pub(crate) task_id: TaskId,
+    pub(crate) position: Point<Pixels>,
+}
+
 /// Mutually exclusive modal/popover overlay currently shown by the workspace.
 pub(crate) enum ActiveOverlay {
     GroupContextMenu(GroupContextMenu),
@@ -354,6 +388,7 @@ pub(crate) enum ActiveOverlay {
     DatePicker(ActiveDatePicker),
     TaskContextMenu(TaskContextMenu),
     DateCellMenu(DateCellMenu),
+    TaskLinksPopover(TaskLinksPopover),
     DuplicatePrompt(DuplicateTaskPrompt),
     FilterMenu(Point<Pixels>),
 }
@@ -382,6 +417,8 @@ impl PartialEq for CalendarIdentity {
 pub(crate) enum ActiveDrag {
     SidebarResize { start_x: f32, orig_width: f32 },
     SplitResize { start_x: f32, orig_width: f32 },
+    InspectorResize { start_x: f32, orig_width: f32 },
+    InspectorDescHeightResize { start_y: f32, orig_height: f32 },
     ColumnResize(ColumnResizeState),
     TransparencySlider,
     TableScrollbar { start_x: f32, start_scroll: f32 },
@@ -398,7 +435,7 @@ pub(crate) struct DerivedGanttCache {
     pub(crate) filter_version: u64,
     pub(crate) timeline_scale: TimelineScale,
     pub(crate) selected_project_id: Option<ProjectId>,
-    pub(crate) release_date: Option<CivilDate>,
+    pub(crate) project_meta_version: u64,
     pub(crate) today: CivilDate,
     pub(crate) calendar: Arc<WorkCalendar>,
     pub(crate) timeline_start: CivilDate,
@@ -647,8 +684,8 @@ impl StageWriteJob {
 /// Root workspace view combining the left project sidebar and right spreadsheet-Gantt chart.
 #[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceView {
-    project_repo: ProjectRepository,
-    task_repo: TaskRepository,
+    pub(crate) project_repo: ProjectRepository,
+    pub(crate) task_repo: TaskRepository,
     paths: AppPaths,
     state: AppState,
     pub(crate) projects: Vec<Project>,
@@ -658,6 +695,17 @@ pub struct WorkspaceView {
     pub(crate) task_groups: Vec<TaskGroup>,
     pub(crate) selected_task_id: Option<TaskId>,
     pub(crate) selected_task_ids: Vec<TaskId>,
+    pub(crate) selected_group_id: Option<TaskGroupId>,
+    pub(crate) inspector_tab: Option<InspectorTab>,
+    pub(crate) inspector_width: f32,
+    pub(crate) inspector_desc_height: f32,
+    pub(crate) inspector_desc_resized: bool,
+    pub(crate) inspector_notes_bounds: (f32, f32),
+    pub(crate) project_members: Vec<ProjectMember>,
+    pub(crate) project_releases: Vec<ProjectRelease>,
+    pub(crate) releases_by_project: HashMap<ProjectId, Vec<ProjectRelease>>,
+    pub(crate) project_meta_version: u64,
+    pub(crate) pending_timeline_scroll_clamp: bool,
     pub(crate) sidebar_visible: bool,
     pub(crate) sidebar_width: f32,
     pub(crate) transparency_slider_bounds: Rc<Cell<Option<(f32, f32)>>>,
@@ -665,6 +713,7 @@ pub struct WorkspaceView {
     pub(crate) table_h_scroll: ScrollHandle,
     pub(crate) task_v_scroll: ScrollHandle,
     pub(crate) timeline_h_scroll: ScrollHandle,
+    pub(crate) inspector_releases_scroll: ScrollHandle,
     pub(crate) hovered_timeline_task: Option<TaskId>,
     pub(crate) bar_hovered_task: Option<TaskId>,
     pub(crate) hovered_stage: Option<(TaskId, StageId)>,
@@ -724,12 +773,51 @@ pub struct WorkspaceView {
     pub(crate) sidebar_version: u64,
     pub(crate) stage_popover_state: StagePopoverState,
     pub(crate) pending_stage_tasks: HashSet<TaskId>,
-    stage_write_queue: VecDeque<StageWriteJob>,
-    stage_write_in_flight: bool,
+    pub(crate) task_write_queue: VecDeque<task_queue::TaskWriteOp>,
+    pub(crate) task_write_in_flight: bool,
+    pub(crate) write_generation: u64,
+    pending_data_writes: usize,
     undo_stack: undo::UndoStack,
-    pub(crate) undo_notice: Option<String>,
+    pub(crate) undo_notice: Option<SharedString>,
     undo_notice_token: u64,
     undo_notice_timer: Option<gpui::Task<()>>,
+    pub(crate) markdown_cache: crate::markdown::MarkdownCache,
+    pub(crate) markdown_edit: Option<MarkdownEditState>,
+    pub(crate) assignee_picker: Option<crate::assignee_picker::AssigneePickerState>,
+    pub(crate) inspector_project_name_input: Entity<TextInput>,
+    pub(crate) inspector_project_version_input: Entity<TextInput>,
+    pub(crate) inspector_project_task_space_input: Entity<TextInput>,
+    pub(crate) inspector_task_title_input: Entity<TextInput>,
+    pub(crate) inspector_new_member_input: Entity<TextInput>,
+    pub(crate) inspector_member_search_input: Entity<TextInput>,
+    pub(crate) inspector_new_release_version_input: Entity<TextInput>,
+    pub(crate) inspector_new_release_date: Option<CivilDate>,
+    pub(crate) inspector_group_name_input: Entity<TextInput>,
+    pub(crate) inspector_link_title_input: Entity<TextInput>,
+    pub(crate) inspector_link_url_input: Entity<TextInput>,
+    pub(crate) inspector_link_url_manual: bool,
+    pub(crate) inspector_link_edit_index: Option<usize>,
+    pub(crate) inspector_link_error: Option<String>,
+    pub(crate) inspector_member_rename: Option<MemberRenameState>,
+    pub(crate) inspector_batch_assignee_input: Entity<TextInput>,
+    pub(crate) inspector_batch_shift_input: Entity<TextInput>,
+    pub(crate) inspector_error: Option<String>,
+    pub(crate) inspector_project_name_error: Option<String>,
+    pub(crate) inspector_task_space_error: Option<String>,
+    pub(crate) inspector_shift_workdays: bool,
+    pub(crate) last_synced_task_id: Option<TaskId>,
+    pub(crate) project_update_in_flight: bool,
+    pub(crate) pending_project_update: Option<(ProjectId, flux_core::UpdateProject)>,
+    pub(crate) inspector_adding_release: bool,
+    pub(crate) inspector_adding_member: bool,
+    pub(crate) inspector_save_feedback_seq: u64,
+    pub(crate) inspector_save_feedback_visible: bool,
+    pub(crate) inspector_adding_link: bool,
+    pub(crate) inspector_link_custom_mode: bool,
+    pub(crate) inspector_departed_expanded: bool,
+    pub(crate) inspector_color_picker_open: bool,
+    pub(crate) inspector_group_picker_open: bool,
+    _inspector_subscriptions: Vec<Subscription>,
     last_synced_dark: Option<bool>,
     pub(crate) sidebar_view: Entity<SidebarView>,
     pub(crate) settings_view: Entity<SettingsView>,
@@ -775,21 +863,10 @@ mod projects;
 mod render;
 mod stages;
 mod table;
+mod task_queue;
 mod tasks;
 mod undo;
-
-fn update_payload_from(task: &Task) -> UpdateTask {
-    UpdateTask {
-        title: task.title.clone(),
-        priority: task.priority,
-        assignees: task.assignees.clone(),
-        remarks: task.remarks.clone(),
-        expected_launch_date: task.expected_launch_date,
-        start_date: task.start_date,
-        end_date: task.end_date,
-        status: task.status,
-    }
-}
+pub(crate) use undo::UndoOp;
 
 /// Whether jumping away from `current` leaves a previous completed stage in the
 /// pipeline, meaning the target stage will enter `Waiting` instead of `NotStarted`.
@@ -816,7 +893,7 @@ fn compute_default_left_date(today: CivilDate, earliest_start: Option<CivilDate>
     }
 }
 
-fn summarize_tasks(tasks: &[Task]) -> ProjectTaskSummary {
+pub(crate) fn summarize_tasks(tasks: &[Task]) -> ProjectTaskSummary {
     let total_tasks = tasks.len();
     let done_tasks = tasks
         .iter()
@@ -850,8 +927,6 @@ mod tests {
     use flux_core::CivilDate;
 
     use super::compute_default_left_date;
-    use super::max_width_for_column;
-    use super::{MAX_COL_WIDTH, MAX_REMARKS_COL_WIDTH};
 
     #[test]
     fn default_left_date_rules() -> Result<(), Box<dyn std::error::Error>> {
@@ -881,12 +956,5 @@ mod tests {
             "2026-12-10"
         );
         Ok(())
-    }
-
-    #[test]
-    fn column_width_limits_only_unlock_trailing_remarks() {
-        assert_eq!(max_width_for_column(6, Some(6)), MAX_COL_WIDTH);
-        assert_eq!(max_width_for_column(7, Some(6)), MAX_COL_WIDTH);
-        assert_eq!(max_width_for_column(7, Some(7)), MAX_REMARKS_COL_WIDTH);
     }
 }

@@ -1,8 +1,13 @@
 use super::TaskRepository;
-use super::mapping::serialize_string_list;
+use super::mapping::{serialize_links, serialize_string_list};
+use super::stages::upsert_milestone_planned;
 use crate::StorageError;
-use flux_core::{CivilDate, ProjectId, Task, TaskGroup, TaskGroupId, TaskId, WorkdayOverride};
-use rusqlite::params;
+use crate::project_repo::upsert_members_active;
+use flux_core::{
+    CivilDate, MilestoneKey, ProjectId, Task, TaskFieldSlice, TaskGroup, TaskGroupId, TaskId,
+    WorkdayOverride,
+};
+use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
 
 /// One task's group membership and display order captured for undo/redo.
@@ -18,6 +23,27 @@ impl TaskRepository {
     /// preserving the original task/stage primary keys.
     pub fn restore_task_snapshot(&self, task: &Task) -> Result<(), StorageError> {
         self.db.with_transaction(|tx| write_task_snapshot(tx, task))
+    }
+
+    /// Applies batch-edited task fields and stage planned ends in one transaction.
+    pub fn apply_batch_task_fields(
+        &self,
+        project_id: ProjectId,
+        slices: &[TaskFieldSlice],
+    ) -> Result<(), StorageError> {
+        self.db
+            .with_transaction(|tx| write_batch_task_fields(tx, project_id, slices))
+    }
+
+    /// Restores batch-edited task fields and stage planned ends without triggering
+    /// the stage-start auto-extension invariant.
+    pub fn restore_batch_task_fields(
+        &self,
+        project_id: ProjectId,
+        slices: &[TaskFieldSlice],
+    ) -> Result<(), StorageError> {
+        self.db
+            .with_transaction(|tx| write_batch_task_fields(tx, project_id, slices))
     }
 
     /// Restores soft-deleted tasks together with the group list, task slots,
@@ -128,27 +154,95 @@ impl TaskRepository {
     }
 }
 
+fn write_batch_task_fields(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: ProjectId,
+    slices: &[TaskFieldSlice],
+) -> Result<(), StorageError> {
+    for slice in slices {
+        let owner: Option<i64> = tx
+            .query_row(
+                "SELECT project_id FROM gantt_tasks WHERE id = ?1",
+                params![slice.task_id.as_i64()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner != Some(project_id.as_i64()) {
+            return Err(StorageError::InvalidData(format!(
+                "task {} does not belong to project {}",
+                slice.task_id.as_i64(),
+                project_id.as_i64()
+            )));
+        }
+        let assignees_json = serialize_string_list(&slice.assignees, "assignees")?;
+        tx.execute(
+            "UPDATE gantt_tasks
+             SET priority = ?1,
+                 assignees_json = ?2,
+                 start_date = ?3,
+                 end_date = ?4,
+                 expected_launch_date = ?5,
+                 updated_at = unixepoch()
+             WHERE id = ?6",
+            params![
+                slice.priority.as_str(),
+                assignees_json,
+                slice.start_date.format_iso(),
+                slice.end_date.format_iso(),
+                slice.expected_launch_date.map(CivilDate::format_iso),
+                slice.task_id.as_i64(),
+            ],
+        )?;
+        upsert_members_active(tx, project_id, &slice.assignees)?;
+        upsert_milestone_planned(
+            tx,
+            slice.task_id,
+            MilestoneKey::Release,
+            slice.expected_launch_date,
+        )?;
+        for (stage_id, planned_end) in &slice.stage_planned_ends {
+            let affected = tx.execute(
+                "UPDATE task_stages SET planned_end = ?1 WHERE id = ?2 AND task_id = ?3",
+                params![
+                    planned_end.map(CivilDate::format_iso),
+                    stage_id.as_i64(),
+                    slice.task_id.as_i64(),
+                ],
+            )?;
+            if affected == 0 {
+                return Err(StorageError::NotFound(format!(
+                    "stage {}",
+                    stage_id.as_i64()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), StorageError> {
     let assignees_json = serialize_string_list(&task.assignees, "assignees")?;
-    let remarks_json = serialize_string_list(&task.remarks, "remarks")?;
+    let links_json = serialize_links(&task.links, task.links_raw_corrupted.as_deref())?;
     let expected_launch = task.expected_launch_date.map(CivilDate::format_iso);
     conn.execute(
         "INSERT INTO gantt_tasks
-            (id, project_id, title, priority, assignees_json, remarks_json,
-             expected_launch_date, start_date, end_date, status, sort_order, group_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            (id, project_id, title, priority, assignees_json,
+             expected_launch_date, start_date, end_date, status, sort_order, group_id,
+             description, links_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET
              project_id = excluded.project_id,
              title = excluded.title,
              priority = excluded.priority,
              assignees_json = excluded.assignees_json,
-             remarks_json = excluded.remarks_json,
              expected_launch_date = excluded.expected_launch_date,
              start_date = excluded.start_date,
              end_date = excluded.end_date,
              status = excluded.status,
              sort_order = excluded.sort_order,
              group_id = excluded.group_id,
+             description = excluded.description,
+             links_json = excluded.links_json,
              updated_at = unixepoch()",
         params![
             task.id.as_i64(),
@@ -156,15 +250,20 @@ fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), S
             task.title,
             task.priority.as_str(),
             assignees_json,
-            remarks_json,
             expected_launch,
             task.start_date.format_iso(),
             task.end_date.format_iso(),
             task.status.as_str(),
             task.sort_order,
             task.group_id.map(TaskGroupId::as_i64),
+            task.description,
+            links_json,
         ],
     )?;
+    upsert_members_active(conn, task.project_id, &task.assignees)?;
+    for stage in &task.stages {
+        upsert_members_active(conn, task.project_id, &stage.assignees)?;
+    }
 
     conn.execute(
         "DELETE FROM task_stages WHERE task_id = ?1",

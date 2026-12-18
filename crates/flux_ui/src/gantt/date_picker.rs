@@ -1,7 +1,8 @@
 use super::layout::WEEKDAY_LABELS;
 use crate::Theme;
 use crate::workspace::{
-    ActiveDatePicker, DateField, StageEditState, StageEditorDateField, WorkspaceView,
+    ActiveDatePicker, DateField, DatePickerTarget, StageEditState, StageEditorDateField,
+    WorkspaceView,
 };
 use flux_core::{CivilDate, TaskId};
 use gpui::{
@@ -14,14 +15,13 @@ pub(super) struct DatePickerCellProps {
     pub(super) task_id: TaskId,
     pub(super) field: DateField,
     pub(super) selected_date: Option<CivilDate>,
-    pub(super) min_date: Option<CivilDate>,
     pub(super) is_danger: bool,
     pub(super) width: f32,
     pub(super) theme: Theme,
 }
 
 pub(super) fn render_date_picker_cell(
-    view: &WorkspaceView,
+    _view: &WorkspaceView,
     props: DatePickerCellProps,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
@@ -29,7 +29,6 @@ pub(super) fn render_date_picker_cell(
         task_id,
         field,
         selected_date,
-        min_date,
         is_danger,
         width,
         theme,
@@ -40,11 +39,6 @@ pub(super) fn render_date_picker_cell(
         DateField::StartDate => "date-start",
         DateField::EndDate => "date-end",
     };
-
-    let open_picker = view
-        .active_date_picker()
-        .copied()
-        .filter(|p| p.task_id == task_id && p.field == field);
 
     let display_text: SharedString = match selected_date {
         Some(d) if is_danger => format!("⚠ {}", d.format_iso()).into(),
@@ -104,20 +98,33 @@ pub(super) fn render_date_picker_cell(
                 .truncate()
                 .child(display_text),
         )
-        .when_some(open_picker, |el, picker| {
-            el.child(render_calendar_popover(
-                picker,
-                selected_date,
-                min_date,
-                theme,
-                cx,
-            ))
-        })
+}
+
+pub(super) fn render_active_task_date_picker(
+    view: &WorkspaceView,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Option<gpui::AnyElement> {
+    let picker = view.active_date_picker().copied()?;
+    let DatePickerTarget::TaskField { task_id, field } = picker.target else {
+        return None;
+    };
+    let task = view.tasks.iter().find(|task| task.id == task_id)?;
+    let (selected_date, min_date) = match field {
+        DateField::ExpectedLaunch => (task.expected_launch_date, None),
+        DateField::StartDate => (Some(task.start_date), None),
+        DateField::EndDate => (Some(task.end_date), Some(task.start_date)),
+    };
+    Some(
+        render_calendar_popover(picker, selected_date, min_date, &[], theme, cx).into_any_element(),
+    )
 }
 
 #[derive(Clone, Copy)]
 enum CalendarPickerTarget {
-    Task { task_id: TaskId, field: DateField },
+    TaskField,
+    ProjectRelease { release_id: i64 },
+    ProjectReleaseDraft,
     Stage { field: StageEditorDateField },
 }
 
@@ -127,41 +134,50 @@ impl CalendarPickerTarget {
             Self::Stage {
                 field: StageEditorDateField::End,
             } => 100,
+            Self::ProjectRelease { release_id } => {
+                200 + usize::try_from(release_id.max(0)).unwrap_or(0)
+            }
+            Self::ProjectReleaseDraft => 300,
             _ => 0,
         }
     }
 
     fn day_tag(self) -> &'static str {
         match self {
-            Self::Task { .. } => "cal-day",
+            Self::TaskField { .. } => "cal-day",
+            Self::ProjectRelease { .. } | Self::ProjectReleaseDraft => "release-cal-day",
             Self::Stage { .. } => "stage-cal-day",
         }
     }
 
     fn prev_tag(self) -> &'static str {
         match self {
-            Self::Task { .. } => "cal-prev-month",
+            Self::TaskField { .. } => "cal-prev-month",
+            Self::ProjectRelease { .. } | Self::ProjectReleaseDraft => "release-cal-prev",
             Self::Stage { .. } => "stage-cal-prev",
         }
     }
 
     fn next_tag(self) -> &'static str {
         match self {
-            Self::Task { .. } => "cal-next-month",
+            Self::TaskField { .. } => "cal-next-month",
+            Self::ProjectRelease { .. } | Self::ProjectReleaseDraft => "release-cal-next",
             Self::Stage { .. } => "stage-cal-next",
         }
     }
 
     fn today_tag(self) -> &'static str {
         match self {
-            Self::Task { .. } => "cal-today-btn",
+            Self::TaskField => "cal-today-btn",
+            Self::ProjectRelease { .. } | Self::ProjectReleaseDraft => "release-cal-today",
             Self::Stage { .. } => "stage-cal-today",
         }
     }
 
     fn clear_tag(self) -> &'static str {
         match self {
-            Self::Task { .. } => "cal-clear-btn",
+            Self::TaskField => "cal-clear-btn",
+            Self::ProjectRelease { .. } | Self::ProjectReleaseDraft => "release-cal-clear",
             Self::Stage { .. } => "stage-cal-clear",
         }
     }
@@ -173,7 +189,9 @@ impl CalendarPickerTarget {
         cx: &mut Context<'_, WorkspaceView>,
     ) {
         match self {
-            Self::Task { .. } => this.shift_date_picker_month(delta, cx),
+            Self::TaskField | Self::ProjectRelease { .. } | Self::ProjectReleaseDraft => {
+                this.shift_date_picker_month(delta, cx);
+            }
             Self::Stage { .. } => this.shift_stage_editor_picker_month(delta, cx),
         }
     }
@@ -182,26 +200,40 @@ impl CalendarPickerTarget {
         self,
         this: &mut WorkspaceView,
         date: Option<CivilDate>,
+        window: &mut gpui::Window,
         cx: &mut Context<'_, WorkspaceView>,
     ) {
         match self {
-            Self::Task { task_id, field } => this.pick_task_date(task_id, field, date, cx),
+            Self::TaskField | Self::ProjectRelease { .. } | Self::ProjectReleaseDraft => {
+                this.pick_date_picker_date(date, Some(window), cx);
+            }
             Self::Stage { field } => this.pick_stage_editor_date(field, date, cx),
         }
     }
 }
 
-pub(super) fn render_calendar_popover(
+pub(crate) fn render_calendar_popover(
     picker: ActiveDatePicker,
     selected_date: Option<CivilDate>,
     min_date: Option<CivilDate>,
+    occupied_dates: &[(CivilDate, String)],
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
-    let allow_clear = matches!(picker.field, DateField::ExpectedLaunch);
-    let target = CalendarPickerTarget::Task {
-        task_id: picker.task_id,
-        field: picker.field,
+    let (allow_clear, target) = match picker.target {
+        DatePickerTarget::TaskField { field, .. } => (
+            matches!(field, DateField::ExpectedLaunch),
+            CalendarPickerTarget::TaskField,
+        ),
+        DatePickerTarget::ProjectRelease { release_id, .. } => (
+            true,
+            CalendarPickerTarget::ProjectRelease {
+                release_id: release_id.as_i64(),
+            },
+        ),
+        DatePickerTarget::ProjectReleaseDraft { .. } => {
+            (false, CalendarPickerTarget::ProjectReleaseDraft)
+        }
     };
     deferred(
         anchored()
@@ -222,27 +254,36 @@ pub(super) fn render_calendar_popover(
                             cx.stop_propagation();
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(render_calendar_grid(
                         target,
                         picker.view_month,
                         selected_date,
                         min_date,
                         allow_clear,
+                        occupied_dates,
                         theme,
                         cx,
                     )),
             ),
     )
-    .with_priority(1)
+    .with_priority(3)
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn render_calendar_grid(
     target: CalendarPickerTarget,
     view_month: CivilDate,
     selected_date: Option<CivilDate>,
     min_date: Option<CivilDate>,
     allow_clear: bool,
+    occupied_dates: &[(CivilDate, String)],
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
@@ -352,7 +393,12 @@ fn render_calendar_grid(
                     let in_month = day.month() == view_month.month();
                     let is_selected = selected_date == Some(day);
                     let is_today = day == today;
-                    let is_disabled = min_date.is_some_and(|min| day < min);
+                    let occupied_by = occupied_dates
+                        .iter()
+                        .find(|(occupied, _)| *occupied == day)
+                        .map(|(_, version)| version.clone());
+                    let is_disabled =
+                        min_date.is_some_and(|min| day < min) || occupied_by.is_some();
                     let cell_key = key_base + w_idx * 7 + d_idx;
                     let day_tag = target.day_tag();
                     div()
@@ -397,9 +443,9 @@ fn render_calendar_grid(
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _event, _window, cx| {
+                                    cx.listener(move |this, _event, window, cx| {
                                         cx.stop_propagation();
-                                        target.pick(this, Some(day), cx);
+                                        target.pick(this, Some(day), window, cx);
                                     }),
                                 )
                         })
@@ -433,9 +479,9 @@ fn render_calendar_grid(
                                 .hover(move |s| s.bg(theme.surface_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _event, _window, cx| {
+                                    cx.listener(move |this, _event, window, cx| {
                                         cx.stop_propagation();
-                                        target.pick(this, Some(today), cx);
+                                        target.pick(this, Some(today), window, cx);
                                     }),
                                 )
                         })
@@ -456,9 +502,9 @@ fn render_calendar_grid(
                             .hover(move |s| s.bg(theme.surface_hover).text_color(theme.danger))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _event, _window, cx| {
+                                cx.listener(move |this, _event, window, cx| {
                                     cx.stop_propagation();
-                                    target.pick(this, None, cx);
+                                    target.pick(this, None, window, cx);
                                 }),
                             )
                             .child("清除"),
@@ -575,6 +621,7 @@ pub(super) fn render_stage_editor_calendar(
             selected,
             min_date,
             allow_clear,
+            &[],
             theme,
             cx,
         ))

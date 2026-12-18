@@ -197,6 +197,6 @@ impl WorkspaceView {
     }
 
     pub(super) fn can_handle_workspace_action(&self) -> bool {
-        !self.settings_open && self.confirm_dialog().is_none()
+        !self.settings_open && self.confirm_dialog().is_none() && self.assignee_picker.is_none()
     }
 }

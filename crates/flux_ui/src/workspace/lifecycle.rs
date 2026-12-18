@@ -2,7 +2,6 @@ use super::DEFAULT_COL_VISIBLE;
 use super::DEFAULT_COL_WIDTHS;
 use super::DEFAULT_SIDEBAR_WIDTH;
 use super::MAX_COL_WIDTH;
-use super::MAX_REMARKS_COL_WIDTH;
 use super::MAX_SIDEBAR_WIDTH;
 use super::MAX_TABLE_PANE_WIDTH;
 use super::MIN_COL_WIDTHS;
@@ -47,7 +46,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::error;
 
+use super::InspectorTab;
 use crate::gantt::HoverCardView;
+use crate::gantt::{
+    INSPECTOR_DRAWER_WIDTH, INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH, clamp_inspector_width,
+};
 use crate::settings::SettingsView;
 use crate::sidebar::SidebarView;
 use flux_config::WindowGeometry;
@@ -62,39 +65,31 @@ impl WorkspaceView {
         state: AppState,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let saved_window_width = state.window.width.clamp(800.0, 4000.0);
         let sidebar_visible = state.sidebar_visible.unwrap_or(true);
         let sidebar_width = state
             .sidebar_width
             .unwrap_or(DEFAULT_SIDEBAR_WIDTH)
             .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        let inspector_width = clamp_inspector_width(
+            state.inspector_width.unwrap_or(INSPECTOR_DRAWER_WIDTH),
+            saved_window_width,
+            if sidebar_visible { sidebar_width } else { 0.0 },
+        );
         let mut col_widths = state.col_widths.unwrap_or(DEFAULT_COL_WIDTHS);
         let mut col_visible = state.col_visible.unwrap_or(DEFAULT_COL_VISIBLE);
         col_visible[0] = true;
+        col_visible[super::REMARKS_COL_INDEX] = false;
         let col_order = sanitize_col_order(state.col_order);
-        let remarks_last = col_order
-            .iter()
-            .rev()
-            .copied()
-            .find(|&idx| col_visible[idx])
-            == Some(super::REMARKS_COL_INDEX);
-        for (idx, (width, min)) in col_widths.iter_mut().zip(MIN_COL_WIDTHS.iter()).enumerate() {
-            let max = if remarks_last && idx == super::REMARKS_COL_INDEX {
-                MAX_REMARKS_COL_WIDTH
-            } else {
-                MAX_COL_WIDTH
-            };
-            *width = width.clamp(*min, max);
+        for (width, min) in col_widths.iter_mut().zip(MIN_COL_WIDTHS.iter()) {
+            *width = width.clamp(*min, MAX_COL_WIDTH);
         }
         let default_pane_width: f32 = col_widths
             .iter()
             .zip(col_visible.iter())
             .filter_map(|(&w, &visible)| visible.then_some(w))
             .sum();
-        let max_pane_width = if remarks_last {
-            MAX_TABLE_PANE_WIDTH
-        } else {
-            default_pane_width.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH)
-        };
+        let max_pane_width = default_pane_width.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         let table_pane_width = state
             .table_pane_width
             .unwrap_or(default_pane_width)
@@ -105,7 +100,8 @@ impl WorkspaceView {
             .map_or(TimelineScale::Day, TimelineScale::parse);
         let calendar_only = state.calendar_only.unwrap_or(false);
         let calendar_name_input = cx.new(|cx| TextInput::new("日历名称", cx));
-        let calendar_url_input = cx.new(|cx| TextInput::new("输入地址或路径", cx));
+        let calendar_url_input =
+            cx.new(|cx| TextInput::new("https://.../holidays.ics 或本地 .ics 文件", cx));
         let search_input = cx.new(|cx| TextInput::new("搜索任务…", cx));
         let mut search_subscriptions = Vec::new();
         search_subscriptions.push(cx.observe(&search_input, |this, input, cx| {
@@ -127,11 +123,178 @@ impl WorkspaceView {
             }
         }));
         let calendar_repo = CalendarRepository::new(db.clone());
-        let saved_window_width = state.window.width.clamp(800.0, 4000.0);
         let workspace_entity = cx.entity();
         let sidebar_view = cx.new(|cx| SidebarView::new(&workspace_entity, cx));
         let settings_view = cx.new(|cx| SettingsView::new(&workspace_entity, cx));
         let hover_card_view = cx.new(|cx| HoverCardView::new(&workspace_entity, cx));
+        let inspector_project_name_input =
+            cx.new(|cx| TextInput::new_title("项目名称", cx).with_blur_on_submit());
+        let inspector_project_version_input =
+            cx.new(|cx| TextInput::new_borderless("如 1.0.0", cx).with_blur_on_submit());
+        let inspector_project_task_space_input =
+            cx.new(|cx| TextInput::new_borderless("https://.../browse", cx).with_blur_on_submit());
+        let inspector_task_title_input =
+            cx.new(|cx| TextInput::new_title("任务名称", cx).with_blur_on_submit());
+        let inspector_new_member_input = cx.new(|cx| TextInput::new("输入成员姓名，回车添加", cx));
+        let inspector_member_search_input = cx.new(|cx| TextInput::new_embedded("搜索...", cx));
+        let inspector_new_release_version_input =
+            cx.new(|cx| TextInput::new("版本号，如 1.15.0", cx));
+        let inspector_group_name_input =
+            cx.new(|cx| TextInput::new_title("分组名称", cx).with_blur_on_submit());
+        let inspector_link_title_input =
+            cx.new(|cx| TextInput::new_embedded("输入单号或粘贴链接，回车添加", cx));
+        let inspector_link_url_input = cx.new(|cx| TextInput::new_embedded("https://…", cx));
+        let inspector_batch_assignee_input = cx.new(|cx| TextInput::new("成员姓名", cx));
+        let inspector_batch_shift_input = cx.new(|cx| TextInput::new("天数", cx));
+        let inspector_tab = state.inspector_tab.as_deref().and_then(InspectorTab::parse);
+        let inspector_desc_resized = state.inspector_desc_height.is_some();
+        let inspector_desc_height = state.inspector_desc_height.unwrap_or(136.0).clamp(
+            crate::inspector::NOTES_HARD_MIN_H,
+            crate::inspector::NOTES_HARD_MAX_H,
+        );
+        let mut inspector_subscriptions = Vec::new();
+        inspector_subscriptions.push(cx.observe(
+            &inspector_project_name_input,
+            |this, input, cx| {
+                if this.inspector_project_name_error.is_some() {
+                    this.inspector_project_name_error = None;
+                    input.update(cx, |ti, cx| ti.set_error_highlight(false, cx));
+                    cx.notify();
+                }
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_project_name_input,
+            |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Submit | TextInputEvent::Blur) {
+                    this.submit_project_info(cx);
+                }
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_project_version_input,
+            |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Submit | TextInputEvent::Blur) {
+                    this.submit_project_info(cx);
+                }
+            },
+        ));
+        inspector_subscriptions.push(cx.observe(
+            &inspector_project_task_space_input,
+            |this, input, cx| {
+                if this.inspector_task_space_error.is_some() {
+                    this.inspector_task_space_error = None;
+                    input.update(cx, |ti, cx| ti.set_error_highlight(false, cx));
+                }
+                cx.notify();
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_project_task_space_input,
+            |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Submit | TextInputEvent::Blur) {
+                    this.submit_project_info(cx);
+                }
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_task_title_input,
+            |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Submit | TextInputEvent::Blur) {
+                    this.submit_task_title_from_inspector(cx);
+                }
+            },
+        ));
+        inspector_subscriptions.push(cx.observe(
+            &inspector_member_search_input,
+            |_this, _input, cx| {
+                cx.notify();
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_member_search_input,
+            |_this, input, event, cx| match event {
+                TextInputEvent::Cancel => {
+                    input.update(cx, |ti, cx| ti.set_value("", cx));
+                    cx.notify();
+                }
+                TextInputEvent::Blur => cx.notify(),
+                _ => {}
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_new_member_input,
+            |this, _, event, cx| match event {
+                TextInputEvent::Submit => this.submit_new_member(cx),
+                TextInputEvent::Cancel => {
+                    this.inspector_adding_member = false;
+                    this.inspector_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_new_release_version_input,
+            |this, _, event, cx| match event {
+                TextInputEvent::Submit => this.submit_new_release(cx),
+                TextInputEvent::Cancel => {
+                    this.inspector_new_release_version_input
+                        .update(cx, |input, cx| input.set_value("", cx));
+                    this.inspector_adding_release = false;
+                    this.inspector_new_release_date = None;
+                    this.inspector_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_group_name_input,
+            |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Submit | TextInputEvent::Blur) {
+                    this.submit_group_rename_from_inspector(cx);
+                }
+            },
+        ));
+        inspector_subscriptions.push(cx.observe(&inspector_link_title_input, |this, _, cx| {
+            this.sync_link_url_from_title(cx);
+        }));
+        inspector_subscriptions.push(cx.observe(&inspector_link_url_input, |this, _, cx| {
+            this.note_link_url_edited(cx);
+        }));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_link_title_input,
+            |this, _, event, cx| match event {
+                TextInputEvent::Submit => this.submit_link_from_inspector(cx),
+                TextInputEvent::Cancel => this.cancel_task_link_edit(cx),
+                _ => {}
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_link_url_input,
+            |this, _, event, cx| match event {
+                TextInputEvent::Submit => this.submit_link_from_inspector(cx),
+                TextInputEvent::Cancel => this.cancel_task_link_edit(cx),
+                _ => {}
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_batch_assignee_input,
+            |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Submit) {
+                    this.submit_batch_assignee_add(cx);
+                }
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_batch_shift_input,
+            |this, _, event, cx| {
+                if matches!(event, TextInputEvent::Submit) {
+                    this.submit_batch_shift(cx);
+                }
+            },
+        ));
         let mut view = Self {
             project_repo: ProjectRepository::new(db.clone()),
             task_repo: TaskRepository::new(db),
@@ -144,6 +307,20 @@ impl WorkspaceView {
             task_groups: Vec::new(),
             selected_task_id: None,
             selected_task_ids: Vec::new(),
+            selected_group_id: None,
+            inspector_tab,
+            inspector_width,
+            inspector_desc_height,
+            inspector_desc_resized,
+            inspector_notes_bounds: (
+                crate::inspector::NOTES_HARD_MIN_H,
+                crate::inspector::NOTES_HARD_MAX_H,
+            ),
+            project_members: Vec::new(),
+            project_releases: Vec::new(),
+            releases_by_project: HashMap::new(),
+            project_meta_version: 0,
+            pending_timeline_scroll_clamp: false,
             sidebar_visible,
             sidebar_width,
             transparency_slider_bounds: Rc::new(Cell::new(None)),
@@ -151,6 +328,7 @@ impl WorkspaceView {
             table_h_scroll: ScrollHandle::new(),
             task_v_scroll: ScrollHandle::new(),
             timeline_h_scroll: ScrollHandle::new(),
+            inspector_releases_scroll: ScrollHandle::new(),
             hovered_timeline_task: None,
             bar_hovered_task: None,
             hovered_stage: None,
@@ -210,12 +388,51 @@ impl WorkspaceView {
             sidebar_version: 0,
             stage_popover_state: super::StagePopoverState::default(),
             pending_stage_tasks: std::collections::HashSet::new(),
-            stage_write_queue: std::collections::VecDeque::new(),
-            stage_write_in_flight: false,
+            task_write_queue: std::collections::VecDeque::new(),
+            task_write_in_flight: false,
+            write_generation: 0,
+            pending_data_writes: 0,
             undo_stack: super::undo::UndoStack::new(),
             undo_notice: None,
             undo_notice_token: 0,
             undo_notice_timer: None,
+            markdown_cache: crate::markdown::MarkdownCache::default(),
+            markdown_edit: None,
+            assignee_picker: None,
+            inspector_project_name_input,
+            inspector_project_version_input,
+            inspector_project_task_space_input,
+            inspector_task_title_input,
+            inspector_new_member_input,
+            inspector_member_search_input,
+            inspector_new_release_version_input,
+            inspector_new_release_date: None,
+            inspector_group_name_input,
+            inspector_link_title_input,
+            inspector_link_url_input,
+            inspector_link_url_manual: false,
+            inspector_link_edit_index: None,
+            inspector_link_error: None,
+            inspector_member_rename: None,
+            inspector_batch_assignee_input,
+            inspector_batch_shift_input,
+            inspector_error: None,
+            inspector_project_name_error: None,
+            inspector_task_space_error: None,
+            inspector_shift_workdays: false,
+            last_synced_task_id: None,
+            project_update_in_flight: false,
+            pending_project_update: None,
+            inspector_adding_release: false,
+            inspector_adding_member: false,
+            inspector_save_feedback_seq: 0,
+            inspector_save_feedback_visible: false,
+            inspector_adding_link: false,
+            inspector_link_custom_mode: false,
+            inspector_departed_expanded: false,
+            inspector_color_picker_open: false,
+            inspector_group_picker_open: false,
+            _inspector_subscriptions: inspector_subscriptions,
             last_synced_dark: None,
             sidebar_view,
             settings_view,
@@ -238,20 +455,25 @@ impl WorkspaceView {
         } else {
             0.0
         };
-        let max_pane = (viewport_width - reserved_sidebar - 240.0)
-            .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+        let max_pane =
+            (viewport_width - reserved_sidebar - INSPECTOR_RAIL_WIDTH - MIN_TIMELINE_WIDTH)
+                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         if self.table_pane_width > max_pane {
             self.table_pane_width = max_pane;
         }
+        self.inspector_width =
+            clamp_inspector_width(self.inspector_width, viewport_width, reserved_sidebar);
     }
 
     /// Handles window bounds updates without mutating state during render.
     pub fn handle_window_bounds(&mut self, width: f32, height: f32, cx: &mut Context<'_, Self>) {
         let prev_sidebar = self.sidebar_width;
         let prev_pane = self.table_pane_width;
+        let prev_inspector = self.inspector_width;
         self.clamp_layout_widths(width);
         let widths_changed = (self.sidebar_width - prev_sidebar).abs() > 0.01
-            || (self.table_pane_width - prev_pane).abs() > 0.01;
+            || (self.table_pane_width - prev_pane).abs() > 0.01
+            || (self.inspector_width - prev_inspector).abs() > 0.01;
         let geometry_changed = (self.state.window.width - width).abs() > 1.0
             || (self.state.window.height - height).abs() > 1.0;
         if geometry_changed {
@@ -384,6 +606,9 @@ impl WorkspaceView {
         self.state.col_order = Some(self.col_order);
         self.state.timeline_scale = Some(self.timeline_scale.as_str().to_string());
         self.state.calendar_only = Some(self.calendar_only);
+        self.state.inspector_tab = self.inspector_tab.map(|tab| tab.as_str().to_string());
+        self.state.inspector_width = Some(self.inspector_width);
+        self.state.inspector_desc_height = Some(self.inspector_desc_height);
         let state_snapshot = self.state.clone();
         let state_path = self.paths.state_file();
         let executor = cx.background_executor().clone();
@@ -408,15 +633,18 @@ impl WorkspaceView {
                 .spawn(async move {
                     let projects = project_repo.list()?;
                     let summaries = project_repo.list_task_summaries()?;
+                    let releases_by_project = project_repo.list_all_releases()?;
                     let selected_id = preferred_id
                         .filter(|id| projects.iter().any(|p| p.id == *id))
                         .or_else(|| projects.first().map(|p| p.id));
-                    let (tasks, groups) = match selected_id {
+                    let (tasks, groups, members, releases) = match selected_id {
                         Some(id) => (
                             task_repo.list_by_project(id)?,
                             task_repo.list_groups_by_project(id)?,
+                            project_repo.list_members(id)?,
+                            project_repo.list_releases(id)?,
                         ),
-                        None => (Vec::new(), Vec::new()),
+                        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
                     };
                     let events = calendar_repo.load_events()?;
                     let overrides = calendar_repo.load_overrides()?;
@@ -426,9 +654,12 @@ impl WorkspaceView {
                     Ok::<_, flux_storage::StorageError>((
                         projects,
                         summaries,
+                        releases_by_project,
                         selected_id,
                         tasks,
                         groups,
+                        members,
+                        releases,
                         calendar,
                         overrides,
                         sync_states,
@@ -441,26 +672,34 @@ impl WorkspaceView {
                     Ok((
                         projects,
                         summaries,
+                        releases_by_project,
                         selected_id,
                         tasks,
                         groups,
+                        members,
+                        releases,
                         calendar,
                         overrides,
                         sync_states,
                     )) => {
                         this.projects = projects;
                         this.project_summaries = summaries;
+                        this.releases_by_project = releases_by_project;
+                        this.project_members = members;
+                        this.project_releases = releases;
                         this.bump_sidebar_version();
                         this.selected_project_id = selected_id;
                         this.undo_stack.reset_for_project(selected_id);
                         this.tasks = tasks;
                         this.task_groups = groups;
                         this.bump_tasks_version();
+                        this.sync_inspector_inputs(cx);
                         this.calendar = Arc::new(calendar);
                         this.calendar_overrides = overrides;
                         this.calendar_sync_states = sync_states;
                         this.selected_task_ids.clear();
                         this.scroll_timeline_to_default();
+                        this.scroll_releases_to_current_version(cx);
                         this.sync_calendars(false, cx);
                     }
                     Err(err) => {
@@ -485,6 +724,64 @@ impl WorkspaceView {
         self.task_groups.clear();
         self.selected_task_id = None;
         self.selected_task_ids.clear();
+        self.selected_group_id = None;
+        self.project_members.clear();
+        self.project_releases.clear();
+        self.markdown_edit = None;
+        self.markdown_cache.clear();
+        self.assignee_picker = None;
+        self.inspector_member_rename = None;
+        self.inspector_new_release_date = None;
+        self.inspector_link_error = None;
+        self.inspector_error = None;
+        self.task_write_queue.clear();
+        self.pending_stage_tasks.clear();
+        self.task_write_in_flight = false;
+        self.write_generation = self.write_generation.wrapping_add(1);
+        self.hovered_timeline_task = None;
+        self.bar_hovered_task = None;
+        self.hovered_stage = None;
+        self.hovered_wait_stage = None;
+        self.hovered_expected_stage = None;
+        self.active_overlay = None;
+        self.active_drag = None;
+        self.stage_popover_state.reset();
+        self.confirm_dialog = None;
+        self.confirm_focus = super::ConfirmButton::Confirm;
+        self.project_form = None;
+        self.active_cell_edit = None;
+        self.group_name_edit = None;
+        self.status_message = None;
+        self.hover_pending_task = None;
+        self.hover_task_timer = None;
+        self.undo_stack.reset_for_project(self.selected_project_id);
+        self.undo_notice = None;
+        self.undo_notice_token = self.undo_notice_token.wrapping_add(1);
+        self.undo_notice_timer = None;
+    }
+
+    pub(super) fn clear_project_ephemeral_state(&mut self) {
+        self.selected_task_id = None;
+        self.selected_task_ids.clear();
+        self.selected_group_id = None;
+        self.markdown_edit = None;
+        self.assignee_picker = None;
+        self.inspector_member_rename = None;
+        self.inspector_new_release_date = None;
+        self.inspector_link_error = None;
+        self.inspector_error = None;
+        self.inspector_project_name_error = None;
+        self.inspector_task_space_error = None;
+        self.inspector_adding_release = false;
+        self.inspector_adding_member = false;
+        self.inspector_adding_link = false;
+        self.inspector_link_custom_mode = false;
+        self.inspector_color_picker_open = false;
+        self.inspector_group_picker_open = false;
+        self.task_write_queue.clear();
+        self.pending_stage_tasks.clear();
+        self.task_write_in_flight = false;
+        self.write_generation = self.write_generation.wrapping_add(1);
         self.hovered_timeline_task = None;
         self.bar_hovered_task = None;
         self.hovered_stage = None;
@@ -512,25 +809,67 @@ impl WorkspaceView {
             return;
         }
         self.selected_project_id = Some(project_id);
-        self.reset_project_view_state();
-        self.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
-        let cur = self.timeline_h_scroll.offset();
-        self.timeline_h_scroll.set_offset(point(cur.x, px(0.0)));
+        self.clear_project_ephemeral_state();
+        self.reset_project_inspector_transient_state(cx);
         self.persist_selected_project(project_id, cx);
-        self.reload_tasks_for(project_id, cx);
-        cx.notify();
+        let task_repo = self.task_repo.clone();
+        let project_repo = self.project_repo.clone();
+        let epoch = self.next_tasks_epoch();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let tasks = task_repo.list_by_project(project_id)?;
+                    let groups = task_repo.list_groups_by_project(project_id)?;
+                    let members = project_repo.list_members(project_id)?;
+                    let releases = project_repo.list_releases(project_id)?;
+                    let all_releases = project_repo.list_all_releases()?;
+                    Ok::<_, flux_storage::StorageError>((
+                        tasks,
+                        groups,
+                        members,
+                        releases,
+                        all_releases,
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok((tasks, groups, members, releases, all_releases)) => {
+                        this.tasks = tasks;
+                        this.task_groups = groups;
+                        this.project_members = members;
+                        this.project_releases = releases;
+                        this.releases_by_project = all_releases;
+                        this.markdown_cache.clear();
+                        this.bump_tasks_version();
+                        this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                        this.bump_sidebar_version();
+                        this.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
+                        this.scroll_timeline_to_default();
+                        this.scroll_releases_to_current_version(cx);
+                        this.sync_inspector_inputs(cx);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to load project data");
+                        this.status_message = Some("加载项目数据失败，请重试".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    pub(crate) fn clear_task_selection(&mut self) {
-        self.selected_task_id = None;
-        self.selected_task_ids.clear();
-    }
-
-    pub(super) fn bump_tasks_version(&mut self) {
+    pub(crate) fn bump_tasks_version(&mut self) {
         self.tasks_version = self.tasks_version.wrapping_add(1);
     }
 
-    pub(super) fn bump_sidebar_version(&mut self) {
+    pub(crate) fn bump_sidebar_version(&mut self) {
         self.sidebar_version = self.sidebar_version.wrapping_add(1);
     }
 
@@ -578,6 +917,142 @@ impl WorkspaceView {
                         error!(error = %err, "failed to load tasks for project");
                         this.status_message = Some("加载任务失败，请重试".into());
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reloads tasks/groups without clearing selection or resetting timeline scroll.
+    pub(crate) fn resync_tasks_preserving_view(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let task_repo = self.task_repo.clone();
+        let epoch = self.next_tasks_epoch();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let tasks = task_repo.list_by_project(project_id)?;
+                    let groups = task_repo.list_groups_by_project(project_id)?;
+                    Ok::<_, flux_storage::StorageError>((tasks, groups))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                    return;
+                }
+                if let Ok((tasks, groups)) = result {
+                    this.tasks = tasks;
+                    this.task_groups = groups;
+                    this.bump_tasks_version();
+                    this.selected_task_ids
+                        .retain(|id| this.tasks.iter().any(|task| task.id == *id));
+                    if this
+                        .selected_task_id
+                        .is_some_and(|id| !this.tasks.iter().any(|task| task.id == id))
+                    {
+                        this.selected_task_id = this.selected_task_ids.last().copied();
+                    }
+                    if let Some(group_id) = this.selected_group_id
+                        && !this.task_groups.iter().any(|group| group.id == group_id)
+                    {
+                        this.selected_group_id = None;
+                    }
+                    this.sync_inspector_inputs(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn load_project_metadata(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let members = project_repo.list_members(project_id)?;
+                    let releases = project_repo.list_releases(project_id)?;
+                    let all = project_repo.list_all_releases()?;
+                    Ok::<_, flux_storage::StorageError>((members, releases, all))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok((members, releases, all)) = result {
+                    this.releases_by_project = all;
+                    if this.selected_project_id == Some(project_id) {
+                        this.project_members = members;
+                        this.apply_project_releases_and_preserve_scroll(releases);
+                        this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                        this.scroll_releases_to_current_version(cx);
+                        this.sync_inspector_inputs(cx);
+                        this.bump_sidebar_version();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_project_members_for(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { project_repo.list_members(project_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id == Some(project_id)
+                    && let Ok(members) = result
+                {
+                    this.project_members = members;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_project_releases_for(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let releases = project_repo.list_releases(project_id)?;
+                    let all = project_repo.list_all_releases()?;
+                    let projects = project_repo.list()?;
+                    Ok::<_, flux_storage::StorageError>((releases, all, projects))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok((releases, all, projects)) = result {
+                    this.releases_by_project = all;
+                    this.projects = projects;
+                    if this.selected_project_id == Some(project_id) {
+                        this.apply_project_releases_and_preserve_scroll(releases);
+                        this.sync_inspector_inputs(cx);
+                    }
+                    this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                    this.bump_sidebar_version();
                 }
                 cx.notify();
             });
@@ -639,32 +1114,21 @@ impl WorkspaceView {
             .find(|&idx| self.col_visible[idx])
     }
 
-    /// Whether the trailing visible column is `备注`, which may stretch freely.
-    pub(crate) fn last_visible_is_remarks(&self) -> bool {
-        self.last_visible_column() == Some(super::REMARKS_COL_INDEX)
-    }
-
-    /// Maximum width allowed for a column while dragging its divider. The
-    /// trailing `备注` column can stretch far beyond regular column limits,
-    /// while every other column keeps the fixed maximum.
-    /// Maximum width allowed for a column while dragging its divider. The
-    /// trailing `备注` column can stretch far beyond regular column limits,
-    /// while every other column keeps the fixed maximum.
+    /// Maximum width allowed for a column while dragging its divider: capped at
+    /// the widest cell (or header) in that column so columns cannot be dragged
+    /// into empty space beyond their longest content.
     pub(crate) fn max_col_width(&self, col_index: usize) -> f32 {
-        super::max_width_for_column(col_index, self.last_visible_column())
+        self.compute_fitted_column_width(col_index)
     }
 
     /// Ensures the derived Gantt cache matches the current workspace inputs.
     pub(crate) fn ensure_gantt_cache(&mut self, today: CivilDate) {
-        let release_date = self
-            .selected_project()
-            .and_then(|project| project.next_release_date);
         let is_current = self.derived_gantt_cache.as_ref().is_some_and(|cache| {
             cache.tasks_version == self.tasks_version
                 && cache.filter_version == self.filter_version
                 && cache.timeline_scale == self.timeline_scale
                 && cache.selected_project_id == self.selected_project_id
-                && cache.release_date == release_date
+                && cache.project_meta_version == self.project_meta_version
                 && cache.today == today
                 && Arc::ptr_eq(&cache.calendar, &self.calendar)
         });
@@ -713,7 +1177,7 @@ impl WorkspaceView {
             filter_version: self.filter_version,
             timeline_scale: self.timeline_scale,
             selected_project_id: self.selected_project_id,
-            release_date,
+            project_meta_version: self.project_meta_version,
             today,
             calendar: Arc::clone(&self.calendar),
             timeline_start,
@@ -750,11 +1214,18 @@ impl WorkspaceView {
                 .iter()
                 .filter_map(|m| m.actual_date().or(m.planned_date))
         });
+        let release_dates: Vec<CivilDate> = self
+            .project_releases
+            .iter()
+            .filter(|release| !release.released)
+            .filter_map(|release| release.release_date)
+            .collect();
         let earliest_start = self
             .tasks
             .iter()
             .map(|t| t.start_date)
             .chain(stage_dates.clone().flatten())
+            .chain(release_dates.iter().copied())
             .min();
         let default_left = compute_default_left_date(today, earliest_start);
         let mut min_date = earliest_start.map_or(default_left, |earliest| {
@@ -777,7 +1248,6 @@ impl WorkspaceView {
             }
         }
 
-        let project_release = self.selected_project().and_then(|p| p.next_release_date);
         let latest_tail = self
             .tasks
             .iter()
@@ -787,7 +1257,7 @@ impl WorkspaceView {
             })
             .chain(stage_dates.flatten())
             .chain(milestone_dates)
-            .chain(project_release)
+            .chain(release_dates)
             .max();
         let min_span = self.timeline_scale.min_span_days();
         let tail_pad = match self.timeline_scale {
@@ -833,6 +1303,36 @@ impl WorkspaceView {
         let old_scroll_x = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
         let viewed_days = (old_scroll_x / self.day_width()).round() as i64;
         old_start.add_days(viewed_days)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn apply_project_releases_and_preserve_scroll(
+        &mut self,
+        new_releases: Vec<flux_core::ProjectRelease>,
+    ) {
+        let (old_start, _) = self.compute_timeline_window();
+        let old_scroll_x = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
+        self.project_releases = new_releases;
+        let (new_start, new_total_days) = self.compute_timeline_window();
+        let delta_days = old_start.days_between(new_start);
+        if delta_days != 0 {
+            let day_w = self.day_width();
+            let new_total_w = (new_total_days as f32) * day_w;
+            let max_scroll = (new_total_w - 240.0).max(0.0);
+            let next_scroll = (old_scroll_x - (delta_days as f32) * day_w).clamp(0.0, max_scroll);
+            self.set_timeline_horizontal_scroll(next_scroll);
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub(crate) fn adapt_timeline_window(&mut self) {
+        let viewed_date = self.capture_timeline_anchor();
+        let (new_start, new_total_days) = self.compute_timeline_window();
+        let new_offset_days = new_start.days_between(viewed_date).max(0);
+        let new_total_w = (new_total_days as f32) * self.day_width();
+        let max_scroll = (new_total_w - 240.0).max(0.0);
+        let next_scroll = ((new_offset_days as f32) * self.day_width()).clamp(0.0, max_scroll);
+        self.set_timeline_horizontal_scroll(next_scroll);
     }
 
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]

@@ -4,14 +4,12 @@ use super::ColumnHeaderContextMenu;
 use super::ColumnResizeState;
 use super::DuplicateTaskPrompt;
 use super::EditableField;
-use super::MAX_COL_WIDTH;
 use super::MAX_TABLE_PANE_WIDTH;
 use super::MIN_COL_WIDTHS;
 use super::MIN_TABLE_PANE_WIDTH;
 use super::WorkspaceView;
 use super::estimate_text_width;
 use super::undo::UndoOp;
-use super::update_payload_from;
 use crate::actions::register_app_menus;
 use crate::text_input::TextInput;
 use crate::text_input::TextInputEvent;
@@ -19,10 +17,10 @@ use flux_core::CivilDate;
 use flux_core::NewTask;
 use flux_core::ProjectId;
 use flux_core::TaskId;
+use flux_core::TaskPatch;
 use flux_core::TaskPriority;
 use flux_core::TaskStatus;
 use flux_core::format_assignees;
-use flux_core::parse_assignees;
 use gpui::Context;
 use gpui::Focusable;
 use gpui::Pixels;
@@ -39,29 +37,21 @@ impl WorkspaceView {
         col_index: usize,
         cx: &mut Context<'_, Self>,
     ) {
-        // Column 0 (`任务名称`) is always kept visible.
-        if col_index == 0 || col_index >= self.col_visible.len() {
+        // Column 0 (`任务名称`) is always kept visible; column 7 (`备注`) is retired.
+        if col_index == 0
+            || col_index == super::REMARKS_COL_INDEX
+            || col_index >= self.col_visible.len()
+        {
             return;
         }
         let was_visible = self.col_visible[col_index];
         self.col_visible[col_index] = !was_visible;
         let col_w = self.col_widths[col_index];
         let total = self.total_table_columns_width();
-        let remarks_last = self.last_visible_is_remarks();
         if was_visible {
-            let next_pane = if remarks_last {
-                self.table_pane_width
-            } else {
-                self.table_pane_width.min(total)
-            };
-            self.table_pane_width = next_pane.max(MIN_TABLE_PANE_WIDTH);
+            self.table_pane_width = self.table_pane_width.min(total).max(MIN_TABLE_PANE_WIDTH);
         } else {
-            let next_pane = self.table_pane_width + col_w;
-            let next_pane = if remarks_last {
-                next_pane
-            } else {
-                next_pane.min(total)
-            };
+            let next_pane = (self.table_pane_width + col_w).min(total);
             self.table_pane_width = next_pane.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         }
         let max_scroll = (total - self.table_pane_width).max(0.0);
@@ -90,21 +80,18 @@ impl WorkspaceView {
         self.clear_all_popovers();
         self.selected_task_id = Some(task_id);
         self.selected_task_ids = vec![task_id];
+        self.sync_inspector_inputs(cx);
 
         let Some(task) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
             return;
         };
-
-        let (initial, placeholder) = match field {
-            EditableField::Title => (task.title, "任务名称"),
-            EditableField::Assignees => (task.assignees.join(", "), ""),
-            EditableField::Remarks => (task.remarks.join(", "), ""),
-        };
-
+        self.commit_markdown_edit(cx);
+        self.selected_group_id = None;
+        let EditableField::Title = field;
         self.activate_cell_input(
             CellEditTarget::Existing(task_id, field),
-            &initial,
-            placeholder,
+            &task.title,
+            "任务名称",
             window,
             cx,
         );
@@ -129,7 +116,7 @@ impl WorkspaceView {
             self.commit_group_name_edit(cx);
         }
         self.clear_all_popovers();
-        self.clear_task_selection();
+        self.clear_task_selection(cx);
 
         // Committing a non-empty blank row inserts a task above the blank rows,
         // shifting all subsequent blank row indices down by 1.
@@ -156,13 +143,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let is_multi_tag = matches!(
-            target,
-            CellEditTarget::Existing(_, field) if field.is_multi_tag()
-        );
         let input = cx.new(|cx| {
             let mut field = TextInput::new_in_cell(placeholder, cx);
-            field.set_dedup_delimited(is_multi_tag);
             field.set_value(initial, cx);
             field
         });
@@ -172,15 +154,16 @@ impl WorkspaceView {
                 window,
                 move |this, _, event, window, cx| match event {
                     TextInputEvent::Submit => {
-                        if is_multi_tag {
-                            this.submit_multi_tag_entry(cx);
-                        } else {
-                            this.commit_cell_edit(cx);
-                        }
+                        this.commit_cell_edit(cx);
+                        window.focus(&this.focus_handle, cx);
                     }
-                    TextInputEvent::Cancel => this.cancel_cell_edit(cx),
+                    TextInputEvent::Cancel => {
+                        this.cancel_cell_edit(cx);
+                        window.focus(&this.focus_handle, cx);
+                    }
                     TextInputEvent::NextField => this.advance_cell_edit(true, window, cx),
                     TextInputEvent::PrevField => this.advance_cell_edit(false, window, cx),
+                    _ => {}
                 },
             );
         let focus_handle = input.read(cx).focus_handle(cx);
@@ -202,7 +185,6 @@ impl WorkspaceView {
     }
 
     /// Commits the current cell edit and moves focus to the next/previous editable cell via Tab/Shift+Tab.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn advance_cell_edit(
         &mut self,
         forward: bool,
@@ -227,14 +209,7 @@ impl WorkspaceView {
                         let visible_ids: Vec<TaskId> =
                             self.visible_tasks().iter().map(|task| task.id).collect();
                         if let Some(last) = visible_ids.last().copied() {
-                            let field = if self.col_visible[7] {
-                                EditableField::Remarks
-                            } else if self.col_visible[2] {
-                                EditableField::Assignees
-                            } else {
-                                EditableField::Title
-                            };
-                            self.begin_task_cell_edit(last, field, window, cx);
+                            self.begin_task_cell_edit(last, EditableField::Title, window, cx);
                         } else {
                             cx.notify();
                         }
@@ -242,7 +217,6 @@ impl WorkspaceView {
                     return;
                 }
 
-                // Commit the new task and, if Tab was pressed forward, jump into its Assignees cell.
                 self.set_active_cell_edit(None);
                 let Some(project_id) = self.selected_project_id else {
                     cx.notify();
@@ -267,7 +241,7 @@ impl WorkspaceView {
 
                 self.create_task_and_maybe_focus_next(project_id, payload, forward, window, cx);
             }
-            CellEditTarget::Existing(task_id, field) => {
+            CellEditTarget::Existing(task_id, _) => {
                 self.commit_cell_edit(cx);
                 let visible_ids: Vec<TaskId> =
                     self.visible_tasks().iter().map(|task| task.id).collect();
@@ -275,106 +249,18 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-
                 if forward {
-                    match field {
-                        EditableField::Title => {
-                            if self.col_visible[2] {
-                                self.begin_task_cell_edit(
-                                    task_id,
-                                    EditableField::Assignees,
-                                    window,
-                                    cx,
-                                );
-                            } else if self.col_visible[7] {
-                                self.begin_task_cell_edit(
-                                    task_id,
-                                    EditableField::Remarks,
-                                    window,
-                                    cx,
-                                );
-                            } else if let Some(next_task) = visible_ids.get(row_idx + 1).copied() {
-                                self.begin_task_cell_edit(
-                                    next_task,
-                                    EditableField::Title,
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                self.begin_blank_row_edit(0, window, cx);
-                            }
-                        }
-                        EditableField::Assignees => {
-                            if self.col_visible[7] {
-                                self.begin_task_cell_edit(
-                                    task_id,
-                                    EditableField::Remarks,
-                                    window,
-                                    cx,
-                                );
-                            } else if let Some(next_task) = visible_ids.get(row_idx + 1).copied() {
-                                self.begin_task_cell_edit(
-                                    next_task,
-                                    EditableField::Title,
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                self.begin_blank_row_edit(0, window, cx);
-                            }
-                        }
-                        EditableField::Remarks => {
-                            if let Some(next_task) = visible_ids.get(row_idx + 1).copied() {
-                                self.begin_task_cell_edit(
-                                    next_task,
-                                    EditableField::Title,
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                self.begin_blank_row_edit(0, window, cx);
-                            }
-                        }
+                    if let Some(next_task) = visible_ids.get(row_idx + 1).copied() {
+                        self.begin_task_cell_edit(next_task, EditableField::Title, window, cx);
+                    } else {
+                        self.begin_blank_row_edit(0, window, cx);
                     }
+                } else if row_idx > 0
+                    && let Some(prev_task) = visible_ids.get(row_idx - 1).copied()
+                {
+                    self.begin_task_cell_edit(prev_task, EditableField::Title, window, cx);
                 } else {
-                    match field {
-                        EditableField::Remarks => {
-                            if self.col_visible[2] {
-                                self.begin_task_cell_edit(
-                                    task_id,
-                                    EditableField::Assignees,
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                self.begin_task_cell_edit(
-                                    task_id,
-                                    EditableField::Title,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }
-                        EditableField::Assignees => {
-                            self.begin_task_cell_edit(task_id, EditableField::Title, window, cx);
-                        }
-                        EditableField::Title => {
-                            if row_idx > 0
-                                && let Some(prev_task) = visible_ids.get(row_idx - 1).copied()
-                            {
-                                let prev_field = if self.col_visible[7] {
-                                    EditableField::Remarks
-                                } else if self.col_visible[2] {
-                                    EditableField::Assignees
-                                } else {
-                                    EditableField::Title
-                                };
-                                self.begin_task_cell_edit(prev_task, prev_field, window, cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }
-                    }
+                    cx.notify();
                 }
             }
         }
@@ -387,7 +273,6 @@ impl WorkspaceView {
             title,
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: today,
             end_date: today.add_days(3),
@@ -403,6 +288,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
         self.status_message = None;
@@ -418,6 +306,7 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -433,12 +322,7 @@ impl WorkspaceView {
                         this.apply_tasks_and_adapt_timeline(tasks);
                         this.status_message = None;
                         if focus_assignees {
-                            let field = if this.col_visible[2] {
-                                EditableField::Assignees
-                            } else {
-                                EditableField::Title
-                            };
-                            this.begin_task_cell_edit(created_id, field, window, cx);
+                            this.begin_task_cell_edit(created_id, EditableField::Title, window, cx);
                         }
                     }
                     Err(err) => {
@@ -453,85 +337,8 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Handles pressing Enter inside a multi-tag cell (`负责人` / `备注`):
-    /// persists the entered items and appends `, ` in place so the user can keep typing.
-    pub(crate) fn submit_multi_tag_entry(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(edit) = self.active_cell_edit() else {
-            return;
-        };
-        let CellEditTarget::Existing(task_id, field) = edit.target else {
-            return;
-        };
-        if !field.is_multi_tag() {
-            return;
-        }
-
-        let raw_value = edit.input.read(cx).value().trim().to_string();
-        let parsed = parse_assignees(&raw_value);
-        if parsed.is_empty() {
-            return;
-        }
-
-        let formatted_with_comma = format!("{}, ", parsed.join(", "));
-        let input_entity = edit.input.clone();
-        input_entity.update(cx, |input, cx| {
-            input.set_value(formatted_with_comma, cx);
-        });
-
-        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
-            return;
-        };
-        let mut updated = existing;
-        let list = match field {
-            EditableField::Assignees => &mut updated.assignees,
-            EditableField::Remarks => &mut updated.remarks,
-            EditableField::Title => return,
-        };
-        if *list == parsed {
-            cx.notify();
-            return;
-        }
-        *list = parsed;
-        let payload = update_payload_from(&updated);
-        self.update_task_async(task_id, payload, "编辑标签", cx);
-    }
-
-    /// Removes a single tag from `负责人` or `备注` and persists immediately.
-    pub(crate) fn remove_task_tag(
-        &mut self,
-        task_id: TaskId,
-        field: EditableField,
-        index: usize,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
-            return;
-        };
-        let mut updated = existing;
-        let list = match field {
-            EditableField::Assignees => &mut updated.assignees,
-            EditableField::Remarks => &mut updated.remarks,
-            EditableField::Title => return,
-        };
-        if index >= list.len() {
-            return;
-        }
-        list.remove(index);
-        let updated_text = list.join(", ");
-        let payload = update_payload_from(&updated);
-        if let Some(edit) = self.active_cell_edit()
-            && edit.target == CellEditTarget::Existing(task_id, field)
-        {
-            let input_entity = edit.input.clone();
-            input_entity.update(cx, |input, cx| {
-                input.set_value(updated_text, cx);
-            });
-        }
-        self.update_task_async(task_id, payload, "移除标签", cx);
-    }
-
-    pub(super) fn compute_fitted_column_widths(&self) -> [f32; 8] {
-        let headers = [
+    pub(super) fn compute_fitted_column_width(&self, col_index: usize) -> f32 {
+        const HEADERS: [&str; 8] = [
             "任务名称",
             "优先级",
             "负责人",
@@ -539,29 +346,54 @@ impl WorkspaceView {
             "预计上线",
             "开始日期",
             "结束日期",
-            "备注",
+            "",
         ];
-        let mut fitted = [0.0_f32; 8];
-        for (idx, header) in headers.iter().enumerate() {
-            fitted[idx] = (estimate_text_width(header) + 26.0).max(MIN_COL_WIDTHS[idx]);
+        if col_index >= HEADERS.len() || col_index == super::REMARKS_COL_INDEX {
+            return MIN_COL_WIDTHS
+                .get(col_index)
+                .copied()
+                .unwrap_or(super::MAX_COL_WIDTH);
+        }
+        let scale = ((13.0 + self.config.font_size.delta_px()) / 13.0).max(0.8);
+        let mut fitted =
+            (estimate_text_width(HEADERS[col_index]) * scale + 26.0).max(MIN_COL_WIDTHS[col_index]);
+        if col_index == 0 {
+            fitted = fitted.max(super::DEFAULT_COL_WIDTHS[0]);
         }
 
         for task in &self.tasks {
-            fitted[0] = fitted[0].max(estimate_text_width(&task.title) + 42.0);
-            fitted[1] = fitted[1].max(68.0);
-            let assignees_str = format_assignees(&task.assignees);
-            fitted[2] = fitted[2].max(estimate_text_width(&assignees_str) + 26.0);
-            fitted[3] = fitted[3].max(estimate_text_width(&task.stage_display_label()) + 44.0);
-            let launch_extra = if task.is_launch_at_risk() { 20.0 } else { 0.0 };
-            fitted[4] = fitted[4].max(106.0 + launch_extra);
-            fitted[5] = fitted[5].max(104.0);
-            fitted[6] = fitted[6].max(104.0);
-            let remarks_str = format_assignees(&task.remarks);
-            fitted[7] = fitted[7].max(estimate_text_width(&remarks_str) + 26.0);
+            let cell_w = match col_index {
+                0 => {
+                    let link_width = match task.links.len() {
+                        0 => 0.0,
+                        1 => 24.0,
+                        _ => 34.0,
+                    };
+                    estimate_text_width(&task.title) * scale + 40.0 + link_width
+                }
+                1 => 68.0 * scale,
+                2 => {
+                    let assignees_str = format_assignees(&task.assignees);
+                    estimate_text_width(&assignees_str) * scale + 28.0
+                }
+                3 => estimate_text_width(&task.stage_display_label()) * scale + 44.0,
+                4 => {
+                    let launch_extra = if task.is_launch_at_risk() { 20.0 } else { 0.0 };
+                    106.0 * scale + launch_extra
+                }
+                5 | 6 => 104.0 * scale,
+                _ => MIN_COL_WIDTHS[col_index],
+            };
+            fitted = fitted.max(cell_w);
         }
 
+        fitted.clamp(MIN_COL_WIDTHS[col_index], super::MAX_COL_WIDTH)
+    }
+
+    pub(super) fn compute_fitted_column_widths(&self) -> [f32; 8] {
+        let mut fitted = [0.0_f32; 8];
         for (idx, w) in fitted.iter_mut().enumerate() {
-            *w = w.clamp(MIN_COL_WIDTHS[idx], MAX_COL_WIDTH);
+            *w = self.compute_fitted_column_width(idx);
         }
         fitted
     }
@@ -590,13 +422,9 @@ impl WorkspaceView {
         let delta = new_w - old_w;
         let total = self.total_table_columns_width();
         let next_pane = self.table_pane_width + delta;
-        self.table_pane_width = if self.last_visible_is_remarks() {
-            next_pane.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH)
-        } else {
-            next_pane
-                .min(total)
-                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH)
-        };
+        self.table_pane_width = next_pane
+            .min(total)
+            .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         self.persist_ui_state(cx);
         cx.notify();
     }
@@ -615,7 +443,7 @@ impl WorkspaceView {
             self.commit_group_name_edit(cx);
         }
         self.clear_all_popovers();
-        self.clear_task_selection();
+        self.clear_task_selection(cx);
         self.set_header_context_menu(Some(ColumnHeaderContextMenu {
             col_index,
             position,
@@ -644,10 +472,8 @@ impl WorkspaceView {
         order.insert(to_pos, moved);
         if let Ok(arr) = <[usize; 8]>::try_from(order) {
             self.col_order = arr;
-            if !self.last_visible_is_remarks() {
-                let total = self.total_table_columns_width();
-                self.table_pane_width = self.table_pane_width.min(total).max(MIN_TABLE_PANE_WIDTH);
-            }
+            let total = self.total_table_columns_width();
+            self.table_pane_width = self.table_pane_width.min(total).max(MIN_TABLE_PANE_WIDTH);
             self.persist_ui_state(cx);
             cx.notify();
         }
@@ -688,32 +514,29 @@ impl WorkspaceView {
 
                 self.create_task_async(project_id, payload, "新建任务", cx);
             }
-            CellEditTarget::Existing(task_id, field) => {
+            CellEditTarget::Existing(task_id, _) => {
+                if raw_value.is_empty() {
+                    self.status_message = Some("任务名称不能为空".into());
+                    cx.notify();
+                    return;
+                }
                 let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
                     cx.notify();
                     return;
                 };
-
-                let mut payload = update_payload_from(&existing);
-
-                match field {
-                    EditableField::Title => {
-                        if raw_value.is_empty() {
-                            self.status_message = Some("任务名称不能为空".into());
-                            cx.notify();
-                            return;
-                        }
-                        payload.title = raw_value;
-                    }
-                    EditableField::Assignees => {
-                        payload.assignees = parse_assignees(&raw_value);
-                    }
-                    EditableField::Remarks => {
-                        payload.remarks = parse_assignees(&raw_value);
-                    }
+                if existing.title == raw_value {
+                    cx.notify();
+                    return;
                 }
-
-                self.update_task_async(task_id, payload, "编辑任务", cx);
+                self.queue_task_patch(
+                    task_id,
+                    TaskPatch {
+                        title: Some(raw_value),
+                        ..TaskPatch::default()
+                    },
+                    "编辑任务",
+                    cx,
+                );
             }
         }
     }
@@ -733,6 +556,7 @@ impl WorkspaceView {
             return;
         };
         self.selected_task_id = Some(prompt.existing_task_id);
+        self.sync_inspector_inputs(cx);
 
         if let Some((idx, task)) = self
             .tasks

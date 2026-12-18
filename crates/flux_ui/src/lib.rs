@@ -2,7 +2,11 @@
 #![allow(clippy::large_types_passed_by_value)]
 
 pub mod actions;
+mod assignee_picker;
 mod gantt;
+mod inspector;
+mod markdown;
+mod multiline_input;
 mod settings;
 mod sidebar;
 mod text_input;
@@ -14,8 +18,8 @@ pub use actions::{
     NewProjectAction, NewTaskAction, OpenSettings, PasteAction, Quit, RedoAction, SelectAllAction,
     TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly,
     ToggleColAssignee, ToggleColEndDate, ToggleColExpectedLaunch, ToggleColPriority,
-    ToggleColRemarks, ToggleColStage, ToggleColStartDate, ToggleSidebar, UndoAction, ZoomWindow,
-    register_app_menus, register_keybindings,
+    ToggleColStage, ToggleColStartDate, ToggleSidebar, UndoAction, ZoomWindow, register_app_menus,
+    register_keybindings,
 };
 pub use theme::{ColorPair, Theme};
 pub use workspace::WorkspaceView;

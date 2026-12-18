@@ -127,6 +127,7 @@ pub(super) fn expected_status_text(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_timeline_hover_card(
     task: &Task,
+    markdown_cache: &crate::markdown::MarkdownCache,
     calendar: &WorkCalendar,
     hovered_date: CivilDate,
     cursor: gpui::Point<gpui::Pixels>,
@@ -454,10 +455,15 @@ pub(super) fn render_timeline_hover_card(
     } else {
         format_assignees(&task.assignees).into()
     };
-    let remarks: SharedString = if task.remarks.is_empty() {
+    let remarks: SharedString = if task.description.trim().is_empty() {
         "无".into()
     } else {
-        format_assignees(&task.remarks).into()
+        markdown_cache
+            .peek_preview(
+                crate::markdown::MarkdownEntityKey::Task(task.id),
+                &task.description,
+            )
+            .unwrap_or_else(|| crate::markdown::parse_markdown(&task.description).preview)
     };
     let at_risk = task.is_launch_at_risk();
     let launch_text: SharedString = match task.expected_launch_date {
@@ -715,6 +721,71 @@ pub(super) fn render_timeline_hover_card(
                         ))),
                 ),
         );
+
+    if !task.links.is_empty() {
+        let shown = task.links.iter().take(4);
+        let rest = task.links.len().saturating_sub(4);
+        let mut pills = div().flex().flex_wrap().gap_1();
+        for link in shown {
+            pills = pills.child(
+                div()
+                    .h(px(20.0))
+                    .max_w(px(136.0))
+                    .px_1p5()
+                    .rounded(px(5.0))
+                    .bg(theme.surface_selected)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        gpui::svg()
+                            .path("link.svg")
+                            .size(px(11.0))
+                            .flex_shrink_0()
+                            .text_color(theme.accent_text),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme.font_px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child(link.display_title()),
+                    ),
+            );
+        }
+        if rest > 0 {
+            pills = pills.child(
+                div()
+                    .h(px(20.0))
+                    .px_1p5()
+                    .rounded(px(5.0))
+                    .bg(theme.surface_selected)
+                    .flex()
+                    .items_center()
+                    .text_size(theme.font_px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(format!("+{rest}")),
+            );
+        }
+        card = card.child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child("关联单据"),
+                )
+                .child(pills),
+        );
+    }
 
     if !task.stages.is_empty() {
         card = card.child(
@@ -1417,6 +1488,7 @@ impl Render for HoverCardView {
             );
             render_timeline_hover_card(
                 task,
+                &view.markdown_cache,
                 &view.calendar,
                 hovered_date,
                 view.hover_anchor,

@@ -62,7 +62,7 @@ pub(super) fn render_timeline_group_box(
             MouseButton::Left,
             cx.listener(move |this, _event, _window, cx| {
                 cx.stop_propagation();
-                this.select_group_tasks(group_id, cx);
+                this.select_group(group_id, cx);
             }),
         )
         .on_mouse_down(
@@ -99,7 +99,7 @@ pub(super) fn render_timeline_group_box(
 pub(super) fn render_empty_timeline_row(
     ctx: &TimelineRenderCtx<'_>,
     visible_days: (usize, usize),
-    release_date: Option<CivilDate>,
+    release_dates: &[CivilDate],
     day_kinds: &[DayKind],
 ) -> Div {
     let TimelineRenderCtx {
@@ -119,13 +119,16 @@ pub(super) fn render_empty_timeline_row(
             (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days))
                 .then(|| (f32_from_i64(offset) + 0.5) * day_width - 0.75)
         };
-        let release_x = release_date.and_then(|date| {
-            let offset = timeline_start.days_between(date);
-            (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then(|| {
-                let shift = if date == today { 2.5 } else { -0.75 };
-                (f32_from_i64(offset) + 0.5) * day_width + shift
+        let release_xs: Vec<f32> = release_dates
+            .iter()
+            .filter_map(|date| {
+                let offset = timeline_start.days_between(*date);
+                (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then(|| {
+                    let shift = if *date == today { 2.5 } else { -0.75 };
+                    (f32_from_i64(offset) + 0.5) * day_width + shift
+                })
             })
-        });
+            .collect();
         return div()
             .relative()
             .size_full()
@@ -149,17 +152,15 @@ pub(super) fn render_empty_timeline_row(
                         .bg(theme.accent.opacity(0.55)),
                 )
             })
-            .when_some(release_x, |el, x| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(x))
-                        .w(px(1.5))
-                        .h_full()
-                        .bg(release_color.opacity(0.55)),
-                )
-            });
+            .children(release_xs.into_iter().map(|x| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(x))
+                    .w(px(1.5))
+                    .h_full()
+                    .bg(release_color.opacity(0.55))
+            }));
     }
 
     let (first_day, end_day) = visible_days;
@@ -177,7 +178,7 @@ pub(super) fn render_empty_timeline_row(
         .children((first_day..end_day).map(|offset| {
             let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
             let is_today = date == today;
-            let is_release = release_date == Some(date);
+            let is_release = release_dates.contains(&date);
             let day_kind = day_kinds.get(offset).unwrap_or(&DayKind::Workday);
             let day_tint = (!is_today && !is_release)
                 .then(|| theme.day_kind_bg(day_kind))
@@ -228,12 +229,15 @@ pub(super) fn render_empty_timeline_row(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_timeline_header(
     ctx: &TimelineRenderCtx<'_>,
     timeline_scroll_left: f32,
+    timeline_viewport_w: f32,
     visible_days: (usize, usize),
-    release: Option<&ProjectReleaseMilestone>,
+    releases: &[ProjectReleaseMilestone],
     day_kinds: &[DayKind],
+    cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     let TimelineRenderCtx {
         timeline_start,
@@ -303,15 +307,15 @@ pub(super) fn render_timeline_header(
 
     let release_fill: Hsla = theme.release.fill;
     let release_text: Hsla = theme.release.text;
-    let release_flag = release.and_then(|milestone| {
-        let offset = timeline_start.days_between(milestone.date);
-        if offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days) {
-            let x = (f32_from_i64(offset) + 0.5) * day_width;
-            Some((x, milestone.label.clone()))
-        } else {
-            None
-        }
-    });
+    let placed_flags = plan_release_flags(
+        releases,
+        timeline_start,
+        total_days,
+        day_width,
+        timeline_scroll_left,
+        timeline_viewport_w,
+        theme,
+    );
 
     let bottom_row = if is_day_scale {
         let (first_day, end_day) = visible_days;
@@ -329,7 +333,7 @@ pub(super) fn render_timeline_header(
             .children((first_day..end_day).map(|offset| {
                 let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
                 let is_today = date == today;
-                let is_release = release.is_some_and(|m| m.date == date);
+                let is_release = releases.iter().any(|m| m.date == date);
                 let day_kind = day_kinds.get(offset).unwrap_or(&DayKind::Workday);
                 let day_tint = (!is_today && !is_release)
                     .then(|| theme.day_kind_bg(day_kind))
@@ -525,7 +529,7 @@ pub(super) fn render_timeline_header(
 
     div()
         .relative()
-        .h(px(header_height_with_track(release.is_some())))
+        .h(px(header_height_with_track(true)))
         .flex()
         .flex_col()
         .bg(theme.sidebar)
@@ -564,43 +568,178 @@ pub(super) fn render_timeline_header(
                 ),
         )
         .child(bottom_row)
-        .when_some(release_flag, |el, (x, label)| {
-            el.child(
-                div()
-                    .relative()
-                    .h(px(MILESTONE_TRACK_HEIGHT))
-                    .w_full()
-                    .border_t_1()
-                    .border_color(theme.grid_line)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(x))
-                            .w(px(1.5))
-                            .bg(release_fill.opacity(0.55)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(1.0))
-                            .left(px((x - 10.0).max(4.0)))
-                            .h(px(18.0))
-                            .px_1p5()
-                            .rounded_full()
-                            .bg(release_fill)
-                            .shadow_sm()
-                            .flex()
-                            .items_center()
-                            .whitespace_nowrap()
-                            .text_size(theme.font_px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.on_accent)
-                            .child(label),
-                    ),
-            )
+        .child(
+            div()
+                .relative()
+                .h(px(MILESTONE_TRACK_HEIGHT))
+                .w_full()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .children(placed_flags.into_iter().map(|flag| {
+                    let project_id = ctx.view.selected_project_id;
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(flag.left))
+                        .h_full()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(flag.anchor_x - flag.left))
+                                .w(px(1.5))
+                                .bg(release_fill.opacity(0.55)),
+                        )
+                        .child(
+                            div()
+                                .id(("release-flag", flag.key))
+                                .absolute()
+                                .top(px(1.0))
+                                .left_0()
+                                .h(px(18.0))
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(release_fill)
+                                .shadow_sm()
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .text_size(theme.font_px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.on_accent)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(project_id) = project_id {
+                                            this.open_project_inspector(project_id, cx);
+                                        }
+                                    }),
+                                )
+                                .child(flag.label),
+                        )
+                })),
+        )
+}
+
+struct PlacedFlag {
+    key: usize,
+    anchor_x: f32,
+    left: f32,
+    right: f32,
+    primary_label: SharedString,
+    label: SharedString,
+    total_count: u32,
+}
+
+fn layout_flag_bounds(anchor_x: f32, width: f32, min_left: f32, max_right: f32) -> (f32, f32) {
+    let right = (anchor_x + width - 10.0).min(max_right);
+    let left = (anchor_x - 10.0).min(right - width).max(min_left);
+    let final_right = (left + width).min(max_right);
+    (left, final_right)
+}
+
+fn estimate_release_flag_width(label: &str, font_px: f32) -> f32 {
+    let mut width = 0.0_f32;
+    for ch in label.chars() {
+        width += if ch.is_ascii() {
+            font_px * 0.65
+        } else {
+            font_px * 1.08
+        };
+    }
+    width + 22.0
+}
+
+fn plan_release_flags(
+    releases: &[ProjectReleaseMilestone],
+    timeline_start: CivilDate,
+    total_days: usize,
+    day_width: f32,
+    timeline_scroll_left: f32,
+    viewport_w: f32,
+    theme: Theme,
+) -> Vec<PlacedFlag> {
+    let scrolled_x = (-timeline_scroll_left).max(0.0);
+    let viewport_w = viewport_w.max(120.0);
+    let min_left = scrolled_x + 4.0;
+    let max_right = (scrolled_x + viewport_w - 4.0).max(min_left + 24.0);
+    let font_px = f32::from(theme.font_px(11.0));
+    let mut sorted: Vec<(CivilDate, f32, SharedString)> = releases
+        .iter()
+        .filter_map(|milestone| {
+            let offset = timeline_start.days_between(milestone.date);
+            if offset < 0 {
+                return None;
+            }
+            let offset_usize = usize::try_from(offset).ok()?;
+            if offset_usize >= total_days {
+                return None;
+            }
+            let x = (f32_from_i64(offset) + 0.5) * day_width;
+            if x + 2.0 < scrolled_x || x - 2.0 > scrolled_x + viewport_w {
+                return None;
+            }
+            Some((milestone.date, x, milestone.label.clone()))
         })
+        .collect();
+    sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let mut placed: Vec<PlacedFlag> = Vec::new();
+    for (index, (_date, anchor_x, label)) in sorted.into_iter().enumerate() {
+        let width = estimate_release_flag_width(&label, font_px);
+        let (left, right) = layout_flag_bounds(anchor_x, width, min_left, max_right);
+        if let Some(top) = placed.last_mut()
+            && left < top.right + 4.0
+        {
+            top.total_count += 1;
+            top.label = format!("{} +{}", top.primary_label, top.total_count - 1).into();
+            let merged_width = estimate_release_flag_width(&top.label, font_px);
+            let (new_left, new_right) =
+                layout_flag_bounds(top.anchor_x, merged_width, min_left, max_right);
+            top.left = new_left;
+            top.right = new_right;
+            while placed.len() >= 2 {
+                let last_index = placed.len() - 1;
+                let overlap = {
+                    let prev = &placed[last_index - 1];
+                    let last = &placed[last_index];
+                    last.left < prev.right + 4.0
+                };
+                if !overlap {
+                    break;
+                }
+                let Some(last) = placed.pop() else {
+                    break;
+                };
+                let Some(prev) = placed.last_mut() else {
+                    placed.push(last);
+                    break;
+                };
+                prev.total_count += last.total_count;
+                prev.label = format!("{} +{}", prev.primary_label, prev.total_count - 1).into();
+                let merged_width = estimate_release_flag_width(&prev.label, font_px);
+                let (new_left, new_right) =
+                    layout_flag_bounds(prev.anchor_x, merged_width, min_left, max_right);
+                prev.left = new_left;
+                prev.right = new_right;
+            }
+        } else {
+            placed.push(PlacedFlag {
+                key: index,
+                anchor_x,
+                left,
+                right,
+                primary_label: label.clone(),
+                label,
+                total_count: 1,
+            });
+        }
+    }
+    placed
 }
 
 #[allow(clippy::too_many_lines)]
@@ -618,6 +757,7 @@ pub(super) fn render_timeline_row(
         theme,
         task_overrides,
         calendar_overrides,
+        timeline_viewport_width: _,
     } = *ctx;
     let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
@@ -708,6 +848,10 @@ pub(super) fn render_timeline_row(
     };
 
     let visible_left = (-f32::from(view.timeline_h_scroll.offset().x)).max(0.0);
+    let visible_right = visible_left + ctx.timeline_viewport_width;
+    let bar_clipped_left = (visible_left - bar_left).max(0.0);
+    let bar_clipped_right = (bar_left + bar_width - visible_right).max(0.0);
+    let visible_bar_w = (bar_width - bar_clipped_left - bar_clipped_right).max(0.0);
     let fills = if has_pipeline_segments {
         build_pipeline_fills(
             ctx,
@@ -885,26 +1029,33 @@ pub(super) fn render_timeline_row(
                             .h_full()
                             .bg(bar_color),
                     )
-                    .when(inline_bar_label, |el| {
+                    .when(inline_bar_label && visible_bar_w >= 24.0, |el| {
+                        let stick_right = bar_clipped_right > 0.0 && bar_clipped_left == 0.0;
+                        let mut container = div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(bar_clipped_left))
+                            .w(px(visible_bar_w))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center();
+                        container = if stick_right {
+                            container.justify_end().pl_1p5().pr(px(6.0))
+                        } else {
+                            container.justify_start().pl(px(8.0)).pr_1p5()
+                        };
                         el.child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h_full()
-                                .pl_2p5()
-                                .pr_2()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(theme.font_px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .truncate()
-                                        .child(bar_label),
-                                ),
+                            container.child(
+                                div()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .text_size(theme.font_px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .truncate()
+                                    .child(bar_label),
+                            ),
                         )
                     })
                     .when(can_drag_bar, |el| {
@@ -1417,6 +1568,7 @@ pub(super) fn render_calendar_track(
 
     let total_w = f32_from_usize(total_days) * day_width;
     let visible_left = (-timeline_scroll_left).max(0.0);
+    let visible_right = visible_left + ctx.timeline_viewport_width;
 
     div()
         .relative()
@@ -1434,7 +1586,7 @@ pub(super) fn render_calendar_track(
                 .w(px(total_w))
                 .h_full()
                 .children(spans.into_iter().filter_map(|(index, span)| {
-                    render_calendar_span(ctx, index, span, visible_left)
+                    render_calendar_span(ctx, index, span, visible_left, visible_right)
                 })),
         )
 }
@@ -1445,6 +1597,7 @@ pub(super) fn render_calendar_span(
     index: usize,
     span: &CalendarSpan,
     visible_left: f32,
+    visible_right: f32,
 ) -> Option<Stateful<Div>> {
     let TimelineRenderCtx {
         timeline_start,
@@ -1525,7 +1678,8 @@ pub(super) fn render_calendar_span(
     let start_node_left = line_left - node_size * 0.5;
     let end_node_left = width - day_width * 0.5 - node_size * 0.5;
     let clipped_left = (visible_left - x).max(0.0);
-    let visible_width = (width - clipped_left).max(0.0);
+    let clipped_right = (x + width - visible_right).max(0.0);
+    let visible_width = (width - clipped_left - clipped_right).max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let max_chars = (((visible_width - 26.0) / 11.0).max(1.0)) as usize;
     let show_label = visible_width >= 56.0;
@@ -1564,7 +1718,7 @@ pub(super) fn render_calendar_span(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(pair.text)
             .child(label);
-        let label_layer = if clipped_left > 0.0 {
+        let label_layer = if clipped_left > 0.0 && clipped_right == 0.0 {
             div()
                 .absolute()
                 .top_0()
@@ -1573,12 +1727,28 @@ pub(super) fn render_calendar_span(
                 .w(px(visible_width))
                 .flex()
                 .items_center()
+                .justify_start()
                 .pl(px(6.0))
+                .child(label_chip)
+        } else if clipped_right > 0.0 && clipped_left == 0.0 {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(0.0))
+                .w(px(visible_width))
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr(px(6.0))
                 .child(label_chip)
         } else {
             div()
                 .absolute()
-                .inset_0()
+                .top_0()
+                .bottom_0()
+                .left(px(clipped_left))
+                .w(px(visible_width))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1631,4 +1801,68 @@ pub(super) fn shorten_chars(value: &str, max_chars: usize) -> String {
     let mut out: String = value.chars().take(max_chars - 1).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProjectReleaseMilestone, header_height_with_track, plan_release_flags};
+    use crate::Theme;
+    use flux_core::CivilDate;
+
+    #[test]
+    fn release_flags_collapse_with_accurate_count_and_anchor_bounds() {
+        let start = CivilDate::new(2026, 12, 1).unwrap_or_else(CivilDate::today);
+        let theme = Theme::dark();
+
+        // Milestone track height is permanently fixed at 66px even with zero releases.
+        assert!((header_height_with_track(false) - 66.0).abs() < f32::EPSILON);
+        assert!((header_height_with_track(true) - 66.0).abs() < f32::EPSILON);
+
+        // Single flag preserves exact label and anchors near day center.
+        let single = vec![ProjectReleaseMilestone {
+            date: start.add_days(5),
+            label: "◆ 1.0.0".into(),
+        }];
+        let placed = plan_release_flags(&single, start, 60, 28.0, 0.0, 600.0, theme);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].label.as_ref(), "◆ 1.0.0");
+        assert!(placed[0].left >= 4.0 && placed[0].right <= 596.0);
+
+        // Adjacent overlapping flags collapse to "+1" (not "+2") and stay anchored near first flag.
+        let pair = vec![
+            ProjectReleaseMilestone {
+                date: start.add_days(5),
+                label: "◆ 1.0.0".into(),
+            },
+            ProjectReleaseMilestone {
+                date: start.add_days(6),
+                label: "◆ 1.1.0".into(),
+            },
+        ];
+        let placed_pair = plan_release_flags(&pair, start, 60, 28.0, 0.0, 600.0, theme);
+        assert_eq!(placed_pair.len(), 1);
+        assert_eq!(placed_pair[0].label.as_ref(), "◆ 1.0.0 +1");
+        assert!((placed_pair[0].left - (placed_pair[0].anchor_x - 10.0)).abs() < 1.0);
+        assert!(placed_pair[0].right <= 596.0);
+
+        // Chained overlap of 3 flags collapses to "+2" and clamps right edge within viewport.
+        let near_edge = vec![
+            ProjectReleaseMilestone {
+                date: start.add_days(18),
+                label: "◆ 2.0.0".into(),
+            },
+            ProjectReleaseMilestone {
+                date: start.add_days(19),
+                label: "◆ 2.1.0".into(),
+            },
+            ProjectReleaseMilestone {
+                date: start.add_days(20),
+                label: "◆ 2.2.0".into(),
+            },
+        ];
+        let placed_edge = plan_release_flags(&near_edge, start, 60, 28.0, 0.0, 600.0, theme);
+        assert_eq!(placed_edge.len(), 1);
+        assert_eq!(placed_edge[0].label.as_ref(), "◆ 2.0.0 +2");
+        assert!(placed_edge[0].right <= 596.0);
+    }
 }

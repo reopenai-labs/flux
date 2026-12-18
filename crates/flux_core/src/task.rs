@@ -1,4 +1,6 @@
-use crate::{CivilDate, ProjectId, TaskMilestone, TaskStage};
+use crate::{CivilDate, ProjectId, StageId, TaskMilestone, TaskStage};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// Strongly typed identifier for a `TaskGroup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -184,6 +186,238 @@ pub fn format_assignees(assignees: &[String]) -> String {
     assignees.join("、")
 }
 
+/// Trims and case-insensitively deduplicates an assignee list while preserving order.
+pub fn normalize_assignees(items: &[String]) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty()
+            && !result
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            result.push(trimmed.to_string());
+        }
+    }
+    result
+}
+
+/// Maximum number of external links attached to one task.
+pub const MAX_TASK_LINKS: usize = 20;
+
+/// Maximum accepted length (in bytes) of one external URL.
+pub const MAX_EXTERNAL_URL_LEN: usize = 2048;
+
+/// Validation failure for an externally opened URL.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum UrlError {
+    /// The URL is empty after trimming.
+    #[error("链接不能为空")]
+    Empty,
+    /// The scheme is not `http` or `https`.
+    #[error("仅支持 http:// 或 https:// 链接")]
+    InvalidScheme,
+    /// The URL has no usable host.
+    #[error("链接缺少有效域名")]
+    MissingHost,
+    /// The URL contains whitespace or control characters.
+    #[error("链接包含非法空白或控制字符")]
+    IllegalCharacter,
+    /// The URL exceeds the maximum accepted length.
+    #[error("链接长度超出上限")]
+    TooLong,
+}
+
+/// Validates and trims an external URL that may be opened in the system browser.
+pub fn validate_external_url(raw: &str) -> Result<String, UrlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UrlError::Empty);
+    }
+    if trimmed.len() > MAX_EXTERNAL_URL_LEN {
+        return Err(UrlError::TooLong);
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(UrlError::IllegalCharacter);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else {
+        return Err(UrlError::InvalidScheme);
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(UrlError::MissingHost);
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        let Some((ipv6, trailing)) = stripped.split_once(']') else {
+            return Err(UrlError::MissingHost);
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
+            || !ipv6.contains(':')
+        {
+            return Err(UrlError::MissingHost);
+        }
+        if !trailing.is_empty() {
+            let Some(port) = trailing.strip_prefix(':') else {
+                return Err(UrlError::MissingHost);
+            };
+            validate_url_port(port)?;
+        }
+    } else {
+        let (host_name, port) = match host_port.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host_port, None),
+        };
+        if !is_valid_url_host(host_name) {
+            return Err(UrlError::MissingHost);
+        }
+        if let Some(port) = port {
+            validate_url_port(port)?;
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_valid_url_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn validate_url_port(port: &str) -> Result<(), UrlError> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(UrlError::MissingHost);
+    }
+    let parsed = port.parse::<u16>().map_err(|_| UrlError::MissingHost)?;
+    if parsed == 0 {
+        return Err(UrlError::MissingHost);
+    }
+    Ok(())
+}
+
+/// Deterministic 64-bit FNV-1a hash used for optimistic checklist CAS checks.
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// An external document link attached to a task (Jira, PRD, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLink {
+    pub title: String,
+    pub url: String,
+}
+
+impl TaskLink {
+    /// Returns the display title, falling back to a URL-derived short name.
+    pub fn display_title(&self) -> String {
+        let trimmed = self.title.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        derive_link_title(&self.url)
+    }
+}
+
+/// Derives a compact title from a URL (last non-empty path segment or host).
+pub fn derive_link_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let without_fragment = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (host, path) = without_fragment
+        .split_once('/')
+        .map_or((without_fragment, ""), |(h, p)| (h, p));
+    if let Some(segment) = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+    {
+        return segment.to_string();
+    }
+    host.rsplit('@')
+        .next()
+        .unwrap_or(host)
+        .split(':')
+        .next()
+        .unwrap_or(host)
+        .to_string()
+}
+
+/// Field-level patch for an existing task, used by the serialized task write queue.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TaskPatch {
+    pub title: Option<String>,
+    pub priority: Option<TaskPriority>,
+    pub assignees: Option<Vec<String>>,
+    pub expected_launch_date: Option<Option<CivilDate>>,
+    pub start_date: Option<CivilDate>,
+    pub end_date: Option<CivilDate>,
+    pub description: Option<String>,
+    pub links: Option<Vec<TaskLink>>,
+}
+
+/// Compact snapshot of task fields affected by batch edits and schedule shifts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFieldSlice {
+    pub task_id: TaskId,
+    pub priority: TaskPriority,
+    pub assignees: Vec<String>,
+    pub start_date: CivilDate,
+    pub end_date: CivilDate,
+    pub expected_launch_date: Option<CivilDate>,
+    pub stage_planned_ends: Vec<(StageId, Option<CivilDate>)>,
+}
+
+impl TaskFieldSlice {
+    /// Captures the batch-undoable fields of `task`.
+    pub fn from_task(task: &Task) -> Self {
+        Self {
+            task_id: task.id,
+            priority: task.priority,
+            assignees: task.assignees.clone(),
+            start_date: task.start_date,
+            end_date: task.end_date,
+            expected_launch_date: task.expected_launch_date,
+            stage_planned_ends: task
+                .stages
+                .iter()
+                .map(|stage| (stage.id, stage.planned_end))
+                .collect(),
+        }
+    }
+}
+
 /// A scheduled task bar displayed on a project's Gantt chart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
@@ -192,7 +426,6 @@ pub struct Task {
     pub title: String,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    pub remarks: Vec<String>,
     pub expected_launch_date: Option<CivilDate>,
     pub start_date: CivilDate,
     pub end_date: CivilDate,
@@ -203,6 +436,12 @@ pub struct Task {
     pub stages: Vec<TaskStage>,
     /// Planned/actual milestone dates for this task.
     pub milestones: Vec<TaskMilestone>,
+    /// Markdown description/notes for the task.
+    pub description: String,
+    /// External document links attached to the task.
+    pub links: Vec<TaskLink>,
+    /// Preserves malformed raw `links_json` so the UI can show a read-only error state.
+    pub links_raw_corrupted: Option<String>,
 }
 
 impl Task {
@@ -231,20 +470,6 @@ pub struct NewTask {
     pub title: String,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    pub remarks: Vec<String>,
-    pub expected_launch_date: Option<CivilDate>,
-    pub start_date: CivilDate,
-    pub end_date: CivilDate,
-    pub status: TaskStatus,
-}
-
-/// Payload for updating an existing Gantt task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateTask {
-    pub title: String,
-    pub priority: TaskPriority,
-    pub assignees: Vec<String>,
-    pub remarks: Vec<String>,
     pub expected_launch_date: Option<CivilDate>,
     pub start_date: CivilDate,
     pub end_date: CivilDate,
@@ -253,13 +478,127 @@ pub struct UpdateTask {
 
 #[cfg(test)]
 mod tests {
-    use super::{TaskPriority, TaskStatus, format_assignees, parse_assignees};
+    use super::{
+        TaskPriority, TaskStatus, UrlError, derive_link_title, fnv1a_64, format_assignees,
+        normalize_assignees, parse_assignees, validate_external_url,
+    };
 
     #[test]
     fn parse_and_format_multiple_assignees() {
         let parsed = parse_assignees("张三, 李四、王五，张三 ; Alice, alice ");
         assert_eq!(parsed, vec!["张三", "李四", "王五", "Alice"]);
         assert_eq!(format_assignees(&parsed), "张三、李四、王五、Alice");
+    }
+
+    #[test]
+    fn normalize_assignees_trims_and_dedupes() {
+        let names = vec![
+            " 张三 ".to_string(),
+            "Alice".to_string(),
+            "alice".to_string(),
+            String::new(),
+            "李四".to_string(),
+        ];
+        assert_eq!(normalize_assignees(&names), vec!["张三", "Alice", "李四"]);
+    }
+
+    #[test]
+    fn external_url_validation_rejects_unsafe_inputs() {
+        assert_eq!(
+            validate_external_url("  https://example.com/browse/PROJ-1  "),
+            Ok("https://example.com/browse/PROJ-1".to_string())
+        );
+        assert_eq!(
+            validate_external_url("HTTP://Example.com"),
+            Ok("HTTP://Example.com".to_string())
+        );
+        assert_eq!(validate_external_url(""), Err(UrlError::Empty));
+        assert_eq!(
+            validate_external_url("javascript:alert(1)"),
+            Err(UrlError::InvalidScheme)
+        );
+        assert_eq!(
+            validate_external_url("file:///etc/passwd"),
+            Err(UrlError::InvalidScheme)
+        );
+        assert_eq!(
+            validate_external_url("https://"),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_external_url("https://exa mple.com"),
+            Err(UrlError::IllegalCharacter)
+        );
+        assert_eq!(
+            validate_external_url("https://exa\nmple.com"),
+            Err(UrlError::IllegalCharacter)
+        );
+        assert_eq!(
+            validate_external_url("https://example.com/\n"),
+            Ok("https://example.com/".to_string())
+        );
+        assert_eq!(
+            validate_external_url(&format!("https://example.com/{}", "a".repeat(2048))),
+            Err(UrlError::TooLong)
+        );
+        assert_eq!(
+            validate_external_url("https://example.com:8443/browse/PROJ-1"),
+            Ok("https://example.com:8443/browse/PROJ-1".to_string())
+        );
+        assert_eq!(
+            validate_external_url("http://127.0.0.1:8080/issues"),
+            Ok("http://127.0.0.1:8080/issues".to_string())
+        );
+        assert_eq!(
+            validate_external_url("http://[::1]:3000/test"),
+            Ok("http://[::1]:3000/test".to_string())
+        );
+        assert_eq!(
+            validate_external_url("https://..."),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_external_url("https://.example.com"),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_external_url("https://example..com"),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_external_url("https://example.com:notaport"),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_external_url("https://example.com:0"),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_external_url("https://example.com:70000"),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_external_url("https://a<script>b"),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_external_url("http://[::1"),
+            Err(UrlError::MissingHost)
+        );
+        assert_eq!(
+            derive_link_title("https://jira.example.com/browse/PROJ-1234?filter=1"),
+            "PROJ-1234"
+        );
+        assert_eq!(
+            derive_link_title("https://jira.example.com/"),
+            "jira.example.com"
+        );
+    }
+
+    #[test]
+    fn fnv1a_64_is_stable() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
     }
 
     #[test]

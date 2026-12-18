@@ -1,8 +1,8 @@
 use super::WorkspaceView;
-use flux_core::{ProjectId, Task, TaskGroup, TaskGroupId, TaskId, WorkdayOverride};
+use flux_core::{ProjectId, Task, TaskFieldSlice, TaskGroup, TaskGroupId, TaskId, WorkdayOverride};
 use flux_storage::{CalendarRepository, StorageError, TaskOrderSlot, TaskRepository};
-use gpui::Context;
-use std::collections::VecDeque;
+use gpui::{Context, SharedString};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use tracing::error;
 
@@ -10,13 +10,13 @@ const UNDO_STACK_LIMIT: usize = 10;
 
 /// Full group list plus task membership/order slots used to restore organization state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProjectOrganizationSnapshot {
-    pub(super) groups: Vec<TaskGroup>,
-    pub(super) slots: Vec<TaskOrderSlot>,
+pub(crate) struct ProjectOrganizationSnapshot {
+    pub(crate) groups: Vec<TaskGroup>,
+    pub(crate) slots: Vec<TaskOrderSlot>,
 }
 
 #[derive(Clone)]
-pub(super) enum UndoOp {
+pub(crate) enum UndoOp {
     TaskSnapshot {
         before: Box<Task>,
         after: Box<Task>,
@@ -46,6 +46,10 @@ pub(super) enum UndoOp {
     },
     DeleteWorkdayOverride {
         item: WorkdayOverride,
+    },
+    BatchTaskFields {
+        before: Vec<TaskFieldSlice>,
+        after: Vec<TaskFieldSlice>,
     },
 }
 
@@ -99,6 +103,13 @@ impl UndoStack {
         self.in_flight = false;
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.undo.clear();
+        self.redo.clear();
+        self.in_flight = false;
+    }
+
     pub(super) fn push(&mut self, entry: UndoEntry) {
         if self.undo.len() >= UNDO_STACK_LIMIT {
             self.undo.pop_front();
@@ -140,6 +151,10 @@ impl UndoStack {
         self.in_flight = false;
     }
 
+    fn cancel_in_flight(&mut self) {
+        self.in_flight = false;
+    }
+
     const fn generation(&self) -> u64 {
         self.generation
     }
@@ -149,8 +164,21 @@ impl UndoStack {
     }
 }
 
+pub(super) enum UndoDataUpdate {
+    Full {
+        tasks: Vec<Task>,
+        groups: Vec<TaskGroup>,
+    },
+    SingleTask(Task),
+    GroupMeta {
+        group_id: TaskGroupId,
+        name: String,
+        color_hex: u32,
+    },
+}
+
 pub(super) struct UndoExecutionResult {
-    pub(super) tasks: Option<(Vec<Task>, Vec<TaskGroup>)>,
+    pub(super) update: Option<UndoDataUpdate>,
     pub(super) reload_calendar: bool,
     pub(super) focus_task: Option<TaskId>,
 }
@@ -163,6 +191,31 @@ pub(super) struct DeleteUndoSnapshot {
 }
 
 impl WorkspaceView {
+    /// Acquires permission for a normal (non-undo) async data write.
+    ///
+    /// Refused while an undo/redo transaction is in flight so the two cannot
+    /// race on SQLite. Every successful acquisition must be paired with
+    /// [`Self::release_data_write_guard`] when the write callback runs.
+    pub(crate) fn acquire_data_write_guard(&mut self) -> bool {
+        if self.undo_stack.is_in_flight() {
+            return false;
+        }
+        self.pending_data_writes = self.pending_data_writes.saturating_add(1);
+        true
+    }
+
+    pub(crate) fn release_data_write_guard(&mut self) {
+        self.pending_data_writes = self.pending_data_writes.saturating_sub(1);
+    }
+
+    pub(crate) fn is_undo_in_flight(&self) -> bool {
+        self.undo_stack.is_in_flight()
+    }
+
+    pub(crate) fn clear_undo_stack(&mut self) {
+        self.undo_stack.clear();
+    }
+
     pub(super) fn capture_delete_undo_snapshot(&self, task_ids: &[TaskId]) -> DeleteUndoSnapshot {
         DeleteUndoSnapshot {
             tasks: self
@@ -208,25 +261,27 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn push_undo(&mut self, label: &'static str, op: UndoOp) {
+    pub(crate) fn push_undo(&mut self, label: &'static str, op: UndoOp) {
         self.undo_stack.push(UndoEntry { label, op });
     }
 
     pub(super) fn push_organization_undo(
         &mut self,
         label: &'static str,
-        before: ProjectOrganizationSnapshot,
+        mut before: ProjectOrganizationSnapshot,
     ) {
-        let after = self.capture_organization_snapshot();
-        if before != after {
-            self.push_undo(
-                label,
-                UndoOp::Organization {
-                    before: Box::new(before),
-                    after: Box::new(after),
-                },
-            );
+        let mut after = self.capture_organization_snapshot();
+        if before == after {
+            return;
         }
+        retain_changed_organization_slots(&mut before, &mut after);
+        self.push_undo(
+            label,
+            UndoOp::Organization {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+        );
     }
 
     pub(crate) fn handle_undo(&mut self, cx: &mut Context<'_, Self>) {
@@ -250,8 +305,9 @@ impl WorkspaceView {
             && self.stage_popover_state.inline_reason.is_none()
             && self.active_drag.is_none()
             && self.pending_stage_tasks.is_empty()
-            && self.stage_write_queue.is_empty()
-            && !self.stage_write_in_flight
+            && self.task_write_queue.is_empty()
+            && !self.task_write_in_flight
+            && self.pending_data_writes == 0
             && !self.undo_stack.is_in_flight()
     }
 
@@ -266,6 +322,7 @@ impl WorkspaceView {
         let Some(entry) = self.undo_stack.begin(direction) else {
             return;
         };
+        let epoch = self.next_tasks_epoch();
         self.clear_all_popovers();
         self.status_message = None;
         let task_repo = self.task_repo.clone();
@@ -285,7 +342,7 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.finish_undo_redo(direction, generation, project_id, entry, result, cx);
+                this.finish_undo_redo(direction, generation, epoch, project_id, entry, result, cx);
             });
         })
         .detach();
@@ -297,6 +354,7 @@ impl WorkspaceView {
         &mut self,
         direction: UndoDirection,
         generation: u64,
+        epoch: u64,
         project_id: ProjectId,
         entry: UndoEntry,
         result: Result<UndoExecutionResult, StorageError>,
@@ -307,14 +365,45 @@ impl WorkspaceView {
         {
             return;
         }
+        if self.tasks_epoch != epoch {
+            self.undo_stack.cancel_in_flight();
+            return;
+        }
         let label = entry.label;
         match result {
             Ok(outcome) => {
                 self.undo_stack.finish_success(direction, entry);
-                if let Some((tasks, groups)) = outcome.tasks {
-                    self.task_groups = groups;
-                    self.apply_tasks_and_adapt_timeline(tasks);
-                    self.retain_valid_selection();
+                match outcome.update {
+                    Some(UndoDataUpdate::Full { tasks, groups }) => {
+                        self.task_groups = groups;
+                        self.apply_tasks_and_adapt_timeline(tasks);
+                        self.retain_valid_selection();
+                    }
+                    Some(UndoDataUpdate::SingleTask(task)) => {
+                        if self.tasks.iter().any(|existing| existing.id == task.id) {
+                            self.apply_task_update_and_adapt_timeline(task);
+                        } else {
+                            self.reload_tasks_for(project_id, cx);
+                        }
+                        self.retain_valid_selection();
+                    }
+                    Some(UndoDataUpdate::GroupMeta {
+                        group_id,
+                        name,
+                        color_hex,
+                    }) => {
+                        if let Some(group) = self
+                            .task_groups
+                            .iter_mut()
+                            .find(|group| group.id == group_id)
+                        {
+                            group.name = name;
+                            group.color_hex = color_hex;
+                        }
+                        self.bump_filter_version();
+                        self.bump_tasks_version();
+                    }
+                    None => {}
                 }
                 if let Some(task_id) = outcome.focus_task
                     && self.tasks.iter().any(|task| task.id == task_id)
@@ -322,6 +411,7 @@ impl WorkspaceView {
                     self.selected_task_id = Some(task_id);
                     self.selected_task_ids = vec![task_id];
                 }
+                self.sync_inspector_inputs(cx);
                 if outcome.reload_calendar {
                     self.reload_calendar(cx);
                 }
@@ -351,10 +441,10 @@ impl WorkspaceView {
         }
     }
 
-    fn show_undo_notice(&mut self, message: String, cx: &mut Context<'_, Self>) {
+    fn show_undo_notice(&mut self, message: impl Into<SharedString>, cx: &mut Context<'_, Self>) {
         self.undo_notice_token = self.undo_notice_token.wrapping_add(1);
         let token = self.undo_notice_token;
-        self.undo_notice = Some(message);
+        self.undo_notice = Some(message.into());
         self.undo_notice_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1600))
@@ -379,6 +469,41 @@ fn load_project_tasks(
     ))
 }
 
+/// Shrinks both snapshots' task slots to only the tasks whose group membership
+/// or sort order actually differs, so undoing an organization step updates a
+/// handful of rows instead of every task in the project.
+fn retain_changed_organization_slots(
+    before: &mut ProjectOrganizationSnapshot,
+    after: &mut ProjectOrganizationSnapshot,
+) {
+    let changed: HashSet<TaskId> = {
+        let before_slots: HashMap<TaskId, &TaskOrderSlot> = before
+            .slots
+            .iter()
+            .map(|slot| (slot.task_id, slot))
+            .collect();
+        let after_slots: HashMap<TaskId, &TaskOrderSlot> = after
+            .slots
+            .iter()
+            .map(|slot| (slot.task_id, slot))
+            .collect();
+        before_slots
+            .iter()
+            .filter_map(|(task_id, slot)| {
+                (after_slots.get(task_id).copied() != Some(*slot)).then_some(*task_id)
+            })
+            .chain(
+                after_slots
+                    .keys()
+                    .filter(|task_id| !before_slots.contains_key(task_id))
+                    .copied(),
+            )
+            .collect()
+    };
+    before.slots.retain(|slot| changed.contains(&slot.task_id));
+    after.slots.retain(|slot| changed.contains(&slot.task_id));
+}
+
 fn task_result(
     task_repo: &TaskRepository,
     project_id: ProjectId,
@@ -386,7 +511,7 @@ fn task_result(
 ) -> Result<UndoExecutionResult, StorageError> {
     let (tasks, groups) = load_project_tasks(task_repo, project_id)?;
     Ok(UndoExecutionResult {
-        tasks: Some((tasks, groups)),
+        update: Some(UndoDataUpdate::Full { tasks, groups }),
         reload_calendar: false,
         focus_task,
     })
@@ -394,7 +519,7 @@ fn task_result(
 
 fn calendar_result() -> UndoExecutionResult {
     UndoExecutionResult {
-        tasks: None,
+        update: None,
         reload_calendar: true,
         focus_task: None,
     }
@@ -412,7 +537,11 @@ fn execute_undo_op(
         UndoOp::TaskSnapshot { before, after } => {
             let snapshot = if is_undo { before } else { after };
             task_repo.restore_task_snapshot(snapshot)?;
-            task_result(task_repo, project_id, Some(snapshot.id))
+            Ok(UndoExecutionResult {
+                update: Some(UndoDataUpdate::SingleTask((**snapshot).clone())),
+                reload_calendar: false,
+                focus_task: Some(snapshot.id),
+            })
         }
         UndoOp::CreateTask { snapshot } => {
             if is_undo {
@@ -436,7 +565,7 @@ fn execute_undo_op(
             }
             let (tasks, groups) = load_project_tasks(task_repo, project_id)?;
             Ok(UndoExecutionResult {
-                tasks: Some((tasks, groups)),
+                update: Some(UndoDataUpdate::Full { tasks, groups }),
                 reload_calendar: true,
                 focus_task: deleted.first().map(|task| task.id),
             })
@@ -463,7 +592,15 @@ fn execute_undo_op(
                 (after_name, *after_color)
             };
             task_repo.restore_group_meta(*group_id, name, color)?;
-            task_result(task_repo, project_id, None)
+            Ok(UndoExecutionResult {
+                update: Some(UndoDataUpdate::GroupMeta {
+                    group_id: *group_id,
+                    name: name.clone(),
+                    color_hex: color,
+                }),
+                reload_calendar: false,
+                focus_task: None,
+            })
         }
         UndoOp::AddWorkdayOverride { item } => {
             if is_undo {
@@ -481,6 +618,11 @@ fn execute_undo_op(
             }
             Ok(calendar_result())
         }
+        UndoOp::BatchTaskFields { before, after } => {
+            let slices = if is_undo { before } else { after };
+            task_repo.restore_batch_task_fields(project_id, slices)?;
+            task_result(task_repo, project_id, None)
+        }
     }
 }
 
@@ -497,7 +639,6 @@ mod tests {
             title: format!("任务 {id}"),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: flux_core::CivilDate::from_epoch_days(20_000),
             end_date: flux_core::CivilDate::from_epoch_days(20_003),
@@ -506,6 +647,9 @@ mod tests {
             group_id: None,
             stages: Vec::new(),
             milestones: Vec::new(),
+            description: String::new(),
+            links: Vec::new(),
+            links_raw_corrupted: None,
         }
     }
 
@@ -585,5 +729,38 @@ mod tests {
         assert!(stack.undo.is_empty());
         assert!(stack.redo.is_empty());
         assert!(!stack.is_in_flight());
+    }
+
+    #[test]
+    fn organization_slots_retain_only_changed_rows() {
+        use super::{ProjectOrganizationSnapshot, retain_changed_organization_slots};
+        use flux_storage::TaskOrderSlot;
+
+        let slot = |task_id, group_id, sort_order| TaskOrderSlot {
+            task_id: TaskId(task_id),
+            group_id,
+            sort_order,
+        };
+        let mut before = ProjectOrganizationSnapshot {
+            groups: Vec::new(),
+            slots: vec![
+                slot(1, None, 0),
+                slot(2, Some(flux_core::TaskGroupId(1)), 1),
+                slot(3, None, 2),
+            ],
+        };
+        let mut after = ProjectOrganizationSnapshot {
+            groups: Vec::new(),
+            slots: vec![slot(1, None, 0), slot(2, None, 2), slot(3, None, 1)],
+        };
+        retain_changed_organization_slots(&mut before, &mut after);
+        assert_eq!(
+            before.slots,
+            vec![
+                slot(2, Some(flux_core::TaskGroupId(1)), 1),
+                slot(3, None, 2),
+            ]
+        );
+        assert_eq!(after.slots, vec![slot(2, None, 2), slot(3, None, 1)]);
     }
 }

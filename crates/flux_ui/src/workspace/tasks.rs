@@ -2,20 +2,22 @@ use super::ActiveDatePicker;
 use super::ActiveDropdown;
 use super::DateCellMenu;
 use super::DateField;
+use super::DatePickerTarget;
 use super::DropdownKind;
 use super::ExpectedMarkerDrag;
 use super::TaskContextMenu;
 use super::WorkspaceView;
+use super::task_queue::priority_patch;
 use super::undo::UndoOp;
-use super::update_payload_from;
 use flux_core::CivilDate;
 use flux_core::NewTask;
 use flux_core::ProjectId;
+use flux_core::ProjectReleaseId;
 use flux_core::StageId;
 use flux_core::TaskGroupId;
 use flux_core::TaskId;
+use flux_core::TaskPatch;
 use flux_core::TaskPriority;
-use flux_core::UpdateTask;
 use flux_core::WorkScope;
 use gpui::Context;
 use gpui::Pixels;
@@ -32,7 +34,7 @@ impl WorkspaceView {
         if self.group_name_edit().is_some() {
             self.commit_group_name_edit(cx);
         }
-        self.clear_task_selection();
+        self.clear_task_selection(cx);
         if self.filter_menu_open().is_some() {
             self.set_filter_menu_open(None);
         } else {
@@ -78,11 +80,22 @@ impl WorkspaceView {
         names
     }
 
-    pub(crate) fn close_inspector(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn clear_task_selection(&mut self, cx: &mut Context<'_, Self>) {
         self.selected_task_id = None;
         self.selected_task_ids.clear();
+        self.selected_group_id = None;
         self.set_date_cell_menu(None);
+        self.sync_inspector_inputs(cx);
         cx.notify();
+    }
+
+    pub(crate) fn close_inspector_drawer(&mut self, cx: &mut Context<'_, Self>) {
+        if self.inspector_tab.take().is_some() {
+            self.dismiss_inspector_transient_state(cx);
+            self.reset_project_inspector_transient_state(cx);
+            self.persist_ui_state(cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn is_task_selected(&self, task_id: TaskId) -> bool {
@@ -93,12 +106,33 @@ impl WorkspaceView {
         if self.selected_task_id != Some(task_id)
             || self.selected_task_ids.len() != 1
             || self.selected_task_ids.first() != Some(&task_id)
+            || self.selected_group_id.is_some()
         {
+            self.selected_group_id = None;
             self.selected_task_id = Some(task_id);
             self.selected_task_ids = vec![task_id];
             self.set_date_cell_menu(None);
+            self.sync_inspector_inputs(cx);
             cx.notify();
         }
+    }
+
+    /// Selects one group for the group inspector state.
+    pub(crate) fn select_group(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
+        if self.active_cell_edit().is_some() {
+            self.commit_cell_edit(cx);
+        }
+        if self.group_name_edit().is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        self.commit_markdown_edit(cx);
+        self.clear_all_popovers();
+        self.selected_group_id = Some(group_id);
+        self.selected_task_id = None;
+        self.selected_task_ids.clear();
+        self.set_date_cell_menu(None);
+        self.sync_inspector_inputs(cx);
+        cx.notify();
     }
 
     /// Selects all visible tasks belonging to `group_id`.
@@ -110,6 +144,7 @@ impl WorkspaceView {
             self.commit_group_name_edit(cx);
         }
         self.clear_all_popovers();
+        self.selected_group_id = None;
         let ids: Vec<TaskId> = self
             .visible_tasks()
             .into_iter()
@@ -118,6 +153,7 @@ impl WorkspaceView {
             .collect();
         self.selected_task_id = ids.last().copied();
         self.selected_task_ids = ids;
+        self.sync_inspector_inputs(cx);
         cx.notify();
     }
 
@@ -139,6 +175,8 @@ impl WorkspaceView {
             self.commit_cell_edit(cx);
         }
         self.clear_all_popovers();
+        self.commit_markdown_edit(cx);
+        self.selected_group_id = None;
 
         if shift_held {
             let visible_ids: Vec<TaskId> = self.visible_tasks().iter().map(|t| t.id).collect();
@@ -153,6 +191,7 @@ impl WorkspaceView {
                 };
                 self.selected_task_ids = visible_ids[lo..=hi].to_vec();
                 self.selected_task_id = Some(task_id);
+                self.sync_inspector_inputs(cx);
                 cx.notify();
                 return;
             }
@@ -168,12 +207,14 @@ impl WorkspaceView {
                 self.selected_task_ids.push(task_id);
                 self.selected_task_id = Some(task_id);
             }
+            self.sync_inspector_inputs(cx);
             cx.notify();
             return;
         }
 
         self.selected_task_id = Some(task_id);
         self.selected_task_ids = vec![task_id];
+        self.sync_inspector_inputs(cx);
         cx.notify();
     }
 
@@ -191,6 +232,7 @@ impl WorkspaceView {
             self.commit_group_name_edit(cx);
         }
         self.clear_all_popovers();
+        self.selected_group_id = None;
         self.selected_task_id = Some(task_id);
         self.selected_task_ids = vec![task_id];
         self.set_date_cell_menu(Some(DateCellMenu {
@@ -216,6 +258,7 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.clear_all_popovers();
+        self.selected_group_id = None;
         self.selected_task_id = Some(task_id);
         let (timeline_start, total_days) = self.compute_timeline_window();
         let last_offset = i64::try_from(total_days.saturating_sub(1)).unwrap_or(0);
@@ -250,6 +293,7 @@ impl WorkspaceView {
             .active_dropdown()
             .is_some_and(|d| d.task_id == task_id && d.kind == kind);
         self.clear_all_popovers();
+        self.selected_group_id = None;
         self.selected_task_id = Some(task_id);
         self.selected_task_ids = vec![task_id];
 
@@ -285,10 +329,12 @@ impl WorkspaceView {
         if self.group_name_edit().is_some() {
             self.commit_group_name_edit(cx);
         }
+        let target = DatePickerTarget::TaskField { task_id, field };
         let was_same = self
             .active_date_picker()
-            .is_some_and(|p| p.task_id == task_id && p.field == field);
+            .is_some_and(|picker| picker.target == target);
         self.clear_all_popovers();
+        self.selected_group_id = None;
         self.selected_task_id = Some(task_id);
         self.selected_task_ids = vec![task_id];
 
@@ -297,6 +343,7 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        self.dismiss_inspector_transient_state(cx);
 
         let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
             return;
@@ -308,12 +355,113 @@ impl WorkspaceView {
         };
 
         self.set_active_date_picker(Some(ActiveDatePicker {
-            task_id,
-            field,
+            target,
             view_month: initial_date.first_of_month(),
             position,
         }));
         cx.notify();
+    }
+
+    pub(crate) fn open_project_release_date_picker(
+        &mut self,
+        release_id: ProjectReleaseId,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let target = DatePickerTarget::ProjectRelease {
+            project_id,
+            release_id,
+        };
+        let release_date = self
+            .project_releases
+            .iter()
+            .find(|release| release.id == release_id)
+            .and_then(|release| release.release_date);
+        self.dismiss_inspector_transient_state(cx);
+        self.set_active_date_picker(Some(ActiveDatePicker {
+            target,
+            view_month: release_date
+                .unwrap_or_else(CivilDate::today)
+                .first_of_month(),
+            position,
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn open_project_release_draft_date_picker(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let target = DatePickerTarget::ProjectReleaseDraft { project_id };
+        let release_date = self.inspector_new_release_date;
+        self.clear_all_popovers();
+        self.inspector_color_picker_open = false;
+        self.inspector_group_picker_open = false;
+        self.inspector_adding_member = false;
+        self.inspector_member_rename = None;
+        if self.markdown_edit.is_some() {
+            self.commit_markdown_edit(cx);
+        }
+        self.inspector_adding_release = true;
+        self.set_active_date_picker(Some(ActiveDatePicker {
+            target,
+            view_month: release_date
+                .unwrap_or_else(CivilDate::today)
+                .first_of_month(),
+            position,
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn pick_date_picker_date(
+        &mut self,
+        date: Option<CivilDate>,
+        window: Option<&mut Window>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(picker) = self.active_date_picker().copied() else {
+            return;
+        };
+        self.set_active_date_picker(None);
+        match picker.target {
+            DatePickerTarget::TaskField { task_id, field } => {
+                self.pick_task_date(task_id, field, date, cx);
+            }
+            DatePickerTarget::ProjectRelease {
+                project_id,
+                release_id,
+            } => {
+                self.update_project_release_date(project_id, release_id, date, cx);
+            }
+            DatePickerTarget::ProjectReleaseDraft { project_id: _ } => {
+                self.inspector_new_release_date = date;
+                if date.is_some() {
+                    let has_version = !self
+                        .inspector_new_release_version_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .is_empty();
+                    if has_version {
+                        self.submit_new_release(cx);
+                    } else if let Some(window) = window {
+                        let handle = gpui::Focusable::focus_handle(
+                            self.inspector_new_release_version_input.read(cx),
+                            cx,
+                        );
+                        window.focus(&handle, cx);
+                    }
+                }
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn shift_date_picker_month(&mut self, delta: i32, cx: &mut Context<'_, Self>) {
@@ -330,18 +478,17 @@ impl WorkspaceView {
         chosen: Option<CivilDate>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.set_active_date_picker(None);
         let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
             cx.notify();
             return;
         };
 
-        let mut payload = update_payload_from(&existing);
+        let mut patch = TaskPatch::default();
         let scope = WorkScope::task(existing.project_id, task_id);
 
         match field {
             DateField::ExpectedLaunch => {
-                payload.expected_launch_date = chosen;
+                patch.expected_launch_date = Some(chosen);
             }
             DateField::StartDate => {
                 let Some(date) = chosen else {
@@ -351,9 +498,9 @@ impl WorkspaceView {
                 let snapped = self
                     .calendar
                     .snap_near_reference(date, existing.start_date, scope);
-                payload.start_date = snapped;
-                if payload.end_date < snapped {
-                    payload.end_date = snapped;
+                patch.start_date = Some(snapped);
+                if existing.end_date < snapped {
+                    patch.end_date = Some(snapped);
                 }
             }
             DateField::EndDate => {
@@ -361,7 +508,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                if date < payload.start_date {
+                if date < existing.start_date {
                     self.status_message = Some("结束日期不能早于开始日期".into());
                     cx.notify();
                     return;
@@ -370,16 +517,16 @@ impl WorkspaceView {
                 let snapped = self
                     .calendar
                     .snap_near_reference(date, reference_end, scope);
-                if snapped < payload.start_date {
+                if snapped < existing.start_date {
                     self.status_message = Some("结束日期不能早于开始日期（已跳过非工作日）".into());
                     cx.notify();
                     return;
                 }
-                payload.end_date = snapped;
+                patch.end_date = Some(snapped);
             }
         }
 
-        self.update_task_async(task_id, payload, "修改日期", cx);
+        self.queue_task_patch(task_id, patch, "修改日期", cx);
     }
 
     pub(crate) fn open_table_task_context_menu(
@@ -420,6 +567,7 @@ impl WorkspaceView {
             self.commit_group_name_edit(cx);
         }
         self.clear_all_popovers();
+        self.selected_group_id = None;
         if from_timeline || !self.selected_task_ids.contains(&task_id) {
             self.selected_task_ids = vec![task_id];
         }
@@ -442,13 +590,11 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.set_active_dropdown(None);
-        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+        if !self.tasks.iter().any(|task| task.id == task_id) {
             cx.notify();
             return;
-        };
-        let mut payload = update_payload_from(&existing);
-        payload.priority = priority;
-        self.update_task_async(task_id, payload, "修改优先级", cx);
+        }
+        self.queue_task_patch(task_id, priority_patch(priority), "修改优先级", cx);
     }
 
     pub(super) fn create_task_async(
@@ -458,6 +604,9 @@ impl WorkspaceView {
         undo_label: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
         self.status_message = None;
@@ -469,6 +618,7 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -486,64 +636,6 @@ impl WorkspaceView {
                     Err(err) => {
                         error!(error = %err, "failed to create task");
                         this.status_message = Some("创建任务失败，请重试".into());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub(super) fn update_task_async(
-        &mut self,
-        task_id: TaskId,
-        payload: UpdateTask,
-        undo_label: &'static str,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(project_id) = self.selected_project_id else {
-            return;
-        };
-        let task_repo = self.task_repo.clone();
-        let epoch = self.next_tasks_epoch();
-        let before = self.tasks.iter().find(|task| task.id == task_id).cloned();
-        self.status_message = None;
-
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { task_repo.update(task_id, &payload) })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                    return;
-                }
-                match result {
-                    Ok(task) => {
-                        if this.tasks.iter().any(|existing| existing.id == task.id) {
-                            if let Some(before) = before
-                                && before != task
-                            {
-                                this.push_undo(
-                                    undo_label,
-                                    UndoOp::TaskSnapshot {
-                                        before: Box::new(before),
-                                        after: Box::new(task.clone()),
-                                    },
-                                );
-                            }
-                            this.apply_task_update_and_adapt_timeline(task);
-                        } else {
-                            this.reload_tasks_for(project_id, cx);
-                        }
-                        this.status_message = None;
-                    }
-                    Err(err) => {
-                        error!(error = %err, "failed to update task");
-                        this.status_message = Some("更新任务失败，请重试".into());
-                        this.reload_tasks_for(project_id, cx);
                     }
                 }
                 cx.notify();
@@ -575,7 +667,6 @@ impl WorkspaceView {
             title: format!("{} 副本", task.title),
             priority: task.priority,
             assignees: task.assignees.clone(),
-            remarks: task.remarks.clone(),
             expected_launch_date: task.expected_launch_date,
             start_date: task.start_date,
             end_date: task.end_date,
@@ -588,12 +679,23 @@ impl WorkspaceView {
         self.delete_tasks(vec![task_id], cx);
     }
 
-    fn clear_deleted_task_ui_state(&mut self, task_ids: &[TaskId], project_id: ProjectId) {
+    fn clear_deleted_task_ui_state(
+        &mut self,
+        task_ids: &[TaskId],
+        project_id: ProjectId,
+        cx: &mut Context<'_, Self>,
+    ) {
         let is_deleting = |id: TaskId| task_ids.contains(&id);
         self.clear_all_popovers();
         self.set_active_cell_edit(None);
         if self.selected_task_id.is_some_and(&is_deleting) {
             self.selected_task_id = None;
+            self.reset_task_link_draft(cx);
+        }
+        if self.markdown_edit.as_ref().is_some_and(|edit| {
+            matches!(edit.target, crate::workspace::MarkdownTarget::Task(id) if is_deleting(id))
+        }) {
+            self.markdown_edit = None;
         }
         if self
             .stage_editor()
@@ -635,13 +737,16 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let delete_snapshot = self.capture_delete_undo_snapshot(&task_ids);
         let undo_label: &'static str = if task_ids.len() > 1 {
             "删除多个任务"
         } else {
             "删除任务"
         };
-        self.clear_deleted_task_ui_state(&task_ids, project_id);
+        self.clear_deleted_task_ui_state(&task_ids, project_id, cx);
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
         let cleanup_ids = task_ids.clone();
@@ -658,6 +763,7 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -675,6 +781,7 @@ impl WorkspaceView {
                         this.selected_task_ids
                             .retain(|id| !cleanup_ids.contains(id));
                         this.apply_tasks_and_adapt_timeline(tasks);
+                        this.sync_inspector_inputs(cx);
                         this.push_undo(
                             undo_label,
                             UndoOp::DeleteTasks {

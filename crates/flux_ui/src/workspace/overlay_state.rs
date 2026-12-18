@@ -366,6 +366,89 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn resizing_inspector(&self) -> Option<(f32, f32)> {
+        match self.active_drag {
+            Some(ActiveDrag::InspectorResize {
+                start_x,
+                orig_width,
+            }) => Some((start_x, orig_width)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_resizing_inspector(&mut self) -> Option<(f32, f32)> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::InspectorResize {
+                start_x,
+                orig_width,
+            }) => Some((start_x, orig_width)),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_resizing_inspector(&mut self, value: Option<(f32, f32)>) {
+        match value {
+            Some((start_x, orig_width)) => {
+                self.active_drag = Some(ActiveDrag::InspectorResize {
+                    start_x,
+                    orig_width,
+                });
+            }
+            None => {
+                if matches!(self.active_drag, Some(ActiveDrag::InspectorResize { .. })) {
+                    self.active_drag = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resizing_inspector_desc_height(&self) -> Option<(f32, f32)> {
+        match self.active_drag {
+            Some(ActiveDrag::InspectorDescHeightResize {
+                start_y,
+                orig_height,
+            }) => Some((start_y, orig_height)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_resizing_inspector_desc_height(&mut self) -> Option<(f32, f32)> {
+        match self.active_drag.take() {
+            Some(ActiveDrag::InspectorDescHeightResize {
+                start_y,
+                orig_height,
+            }) => Some((start_y, orig_height)),
+            Some(other) => {
+                self.active_drag = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn set_resizing_inspector_desc_height(&mut self, value: Option<(f32, f32)>) {
+        match value {
+            Some((start_y, orig_height)) => {
+                self.active_drag = Some(ActiveDrag::InspectorDescHeightResize {
+                    start_y,
+                    orig_height,
+                });
+            }
+            None => {
+                if matches!(
+                    self.active_drag,
+                    Some(ActiveDrag::InspectorDescHeightResize { .. })
+                ) {
+                    self.active_drag = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn dragging_table_scrollbar(&self) -> Option<(f32, f32)> {
         match self.active_drag {
             Some(ActiveDrag::TableScrollbar {
@@ -602,7 +685,68 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn clear_all_popovers(&mut self) {
+    pub(crate) fn task_links_popover(&self) -> Option<&super::TaskLinksPopover> {
+        match self.active_overlay.as_ref() {
+            Some(ActiveOverlay::TaskLinksPopover(popover)) => Some(popover),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_task_links_popover(
+        &mut self,
+        task_id: flux_core::TaskId,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self
+            .task_links_popover()
+            .is_some_and(|existing| existing.task_id == task_id)
+        {
+            self.active_overlay = None;
+            cx.notify();
+            return;
+        }
+        self.clear_all_popovers();
+        self.active_overlay = Some(ActiveOverlay::TaskLinksPopover(super::TaskLinksPopover {
+            task_id,
+            position,
+        }));
+        cx.notify();
+    }
+
+    /// Returns whether any floating popover or context menu is currently open
+    /// and should capture the next outside click without passing through.
+    pub(crate) fn has_dismissible_popover(&self) -> bool {
+        self.active_date_picker().is_some()
+            || self.assignee_picker.is_some()
+            || self.task_links_popover().is_some()
+            || self.context_menu().is_some()
+            || self.group_context_menu().is_some()
+            || self.header_context_menu().is_some()
+            || self.filter_menu_open().is_some()
+            || self.date_cell_menu().is_some()
+            || self.active_dropdown().is_some()
+    }
+
+    /// Enforces the single-active-transient-state invariant inside the inspector:
+    /// closes any open popover, discards any unsubmitted link draft, commits inline
+    /// markdown edits, and collapses inline add/rename controls.
+    pub(crate) fn dismiss_inspector_transient_state(&mut self, cx: &mut Context<'_, Self>) {
+        self.clear_all_popovers();
+        self.inspector_color_picker_open = false;
+        self.inspector_group_picker_open = false;
+        if self.inspector_adding_link || self.inspector_link_edit_index.is_some() {
+            self.reset_task_link_draft(cx);
+        }
+        if self.markdown_edit.is_some() {
+            self.commit_markdown_edit(cx);
+        }
+        self.inspector_adding_release = false;
+        self.inspector_adding_member = false;
+        self.inspector_member_rename = None;
+    }
+
+    pub(crate) fn clear_all_popovers(&mut self) {
         if matches!(
             self.active_overlay,
             Some(
@@ -613,15 +757,37 @@ impl WorkspaceView {
                     | ActiveOverlay::HeaderContextMenu(_)
                     | ActiveOverlay::FilterMenu(_)
                     | ActiveOverlay::DateCellMenu(_)
+                    | ActiveOverlay::TaskLinksPopover(_)
             )
         ) {
             self.active_overlay = None;
         }
         self.stage_popover_state.reset();
+        self.assignee_picker = None;
     }
 
     pub(crate) fn dismiss_overlays(&mut self, cx: &mut Context<'_, Self>) {
         let mut changed = false;
+        if self.markdown_edit.is_some() {
+            self.commit_markdown_edit(cx);
+            changed = true;
+        }
+        if self.inspector_adding_release {
+            self.commit_or_cancel_release_draft(cx);
+            changed = true;
+        }
+        if self.inspector_adding_link || self.inspector_link_edit_index.is_some() {
+            self.commit_or_cancel_link_draft(cx);
+            changed = true;
+        }
+        if self.inspector_color_picker_open || self.inspector_group_picker_open {
+            self.inspector_color_picker_open = false;
+            self.inspector_group_picker_open = false;
+            changed = true;
+        }
+        if self.assignee_picker.take().is_some() {
+            changed = true;
+        }
         if self.active_dropdown().is_some()
             || self.active_date_picker().is_some()
             || self.context_menu().is_some()
@@ -629,6 +795,7 @@ impl WorkspaceView {
             || self.header_context_menu().is_some()
             || self.filter_menu_open().is_some()
             || self.date_cell_menu().is_some()
+            || self.task_links_popover().is_some()
         {
             self.clear_all_popovers();
             changed = true;
@@ -653,11 +820,15 @@ impl WorkspaceView {
             self.selected_task_ids.clear();
             changed = true;
         }
+        if self.selected_group_id.take().is_some() {
+            changed = true;
+        }
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
             changed = true;
         }
         if changed {
+            self.sync_inspector_inputs(cx);
             cx.notify();
         }
     }

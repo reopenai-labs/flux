@@ -10,11 +10,8 @@ use gpui::{
 
 use crate::Theme;
 use crate::workspace::{
-    CalendarIdentity, DraggedProject, ProjectFormMode, SIDEBAR_RESIZABLE, ViewActions,
-    WorkspaceView,
+    CalendarIdentity, DraggedProject, SIDEBAR_RESIZABLE, ViewActions, WorkspaceView,
 };
-
-const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 
 /// Independent GPUI entity rendering the project list sidebar.
 pub(crate) struct SidebarView {
@@ -29,6 +26,7 @@ struct SidebarKey {
     width_bits: u32,
     selected_project_id: Option<ProjectId>,
     sidebar_version: u64,
+    project_meta_version: u64,
     project_form: Option<SidebarFormKey>,
     calendar: CalendarIdentity,
     is_dark: bool,
@@ -39,9 +37,6 @@ struct SidebarKey {
 
 #[derive(PartialEq)]
 struct SidebarFormKey {
-    mode: ProjectFormMode,
-    next_release_date: Option<CivilDate>,
-    release_picker_month: Option<CivilDate>,
     color_hex: u32,
     error: Option<String>,
 }
@@ -53,10 +48,8 @@ impl SidebarKey {
             width_bits: view.sidebar_width.to_bits(),
             selected_project_id: view.selected_project_id,
             sidebar_version: view.sidebar_version,
+            project_meta_version: view.project_meta_version,
             project_form: view.project_form().map(|form| SidebarFormKey {
-                mode: form.mode,
-                next_release_date: form.next_release_date,
-                release_picker_month: form.release_picker_month,
                 color_hex: form.color_hex,
                 error: form.error.clone(),
             }),
@@ -115,10 +108,7 @@ pub(crate) fn render_sidebar(
     theme: Theme,
     cx: &ViewActions,
 ) -> Div {
-    let is_creating = matches!(
-        view.project_form().map(|f| &f.mode),
-        Some(ProjectFormMode::Create)
-    );
+    let is_creating = view.project_form().is_some();
     let today = CivilDate::today();
 
     div()
@@ -260,7 +250,7 @@ fn render_sidebar_header(is_fullscreen: bool, theme: Theme, cx: &ViewActions) ->
                     div()
                         .id("sidebar-collapse-btn")
                         .size(px(28.0))
-                        .rounded(px(7.0))
+                        .rounded(px(6.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -277,7 +267,7 @@ fn render_sidebar_header(is_fullscreen: bool, theme: Theme, cx: &ViewActions) ->
                         .child(
                             svg()
                                 .path("sidebar.svg")
-                                .size(px(15.0))
+                                .size(px(17.5))
                                 .text_color(theme.text_secondary),
                         ),
                 ),
@@ -324,13 +314,6 @@ fn render_project_row(
     cx: &ViewActions,
 ) -> Stateful<Div> {
     let project_id = project.id;
-    let is_editing = matches!(
-        view.project_form().map(|f| &f.mode),
-        Some(ProjectFormMode::Edit(id)) if *id == project_id
-    );
-    if is_editing {
-        return render_expanded_project_card(view, theme, today, cx);
-    }
 
     let is_selected = view.selected_project_id == Some(project_id);
     let accent: Hsla = rgb(project.color_hex).into();
@@ -348,9 +331,17 @@ fn render_project_row(
     let raw_id = u64::try_from(project_id.as_i64()).unwrap_or(0);
     let group_name: SharedString = format!("project-row-{raw_id}").into();
 
-    let version_badge = format_version_badge(&project.current_version, &project.next_version);
-    let release_badge = project
-        .next_release_date
+    let releases = view
+        .releases_by_project
+        .get(&project_id)
+        .map_or(&[][..], Vec::as_slice);
+    let upcoming = flux_core::upcoming_release(releases, today);
+    let version_badge = format_version_badge(
+        &project.current_version,
+        upcoming.map_or("", |release| release.version.as_str()),
+    );
+    let release_badge = upcoming
+        .and_then(|release| release.release_date)
         .map(|date| format_release_countdown(date, &view.calendar, project.id, today));
 
     div()
@@ -609,9 +600,9 @@ fn render_project_row_actions(
         .active(move |s| s.bg(theme.sidebar_active))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _event, window, cx| {
+            cx.listener(move |this, _event, _window, cx| {
                 cx.stop_propagation();
-                this.open_edit_project_form(project_id, window, cx);
+                this.open_project_inspector(project_id, cx);
             }),
         )
         .child("···")
@@ -621,31 +612,17 @@ fn render_project_row_actions(
 fn render_expanded_project_card(
     view: &WorkspaceView,
     theme: Theme,
-    today: CivilDate,
+    _today: CivilDate,
     cx: &ViewActions,
 ) -> Stateful<Div> {
     let Some(form) = view.project_form() else {
         return div().id("project-card-empty");
     };
-
-    let (card_id, title) = match form.mode {
-        ProjectFormMode::Create => (("project-card-expanded", 0_u64), "新建项目"),
-        ProjectFormMode::Edit(id) => (
-            (
-                "project-card-expanded",
-                u64::try_from(id.as_i64()).unwrap_or(0),
-            ),
-            "编辑项目",
-        ),
-    };
     let selected_color = form.color_hex;
     let accent: Hsla = rgb(selected_color).into();
-    let release_date = form.next_release_date;
-    let picker_month = form.release_picker_month;
-    let picker_open = picker_month.is_some();
 
     div()
-        .id(card_id)
+        .id("project-card-expanded")
         .w_full()
         .p_2p5()
         .rounded(px(9.0))
@@ -677,7 +654,7 @@ fn render_expanded_project_card(
                                 .text_size(theme.font_px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
-                                .child(title),
+                                .child("新建项目"),
                         ),
                 )
                 .child(
@@ -718,84 +695,6 @@ fn render_expanded_project_card(
             form.desc_input.clone(),
             theme,
         ))
-        .child(render_form_field(
-            "当前版本",
-            form.current_version_input.clone(),
-            theme,
-        ))
-        .child(render_form_field(
-            "下个版本",
-            form.next_version_input.clone(),
-            theme,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(theme.font_px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_muted)
-                        .child("下个版本发布日期"),
-                )
-                .child(
-                    div()
-                        .id("project-release-date-btn")
-                        .w_full()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .rounded(px(6.0))
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(if picker_open {
-                            theme.accent
-                        } else {
-                            theme.border
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_project_release_picker(cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.font_px(13.0))
-                                .text_color(if release_date.is_some() {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_muted
-                                })
-                                .child(release_date.map_or_else(
-                                    || "选择发布日期…".to_string(),
-                                    CivilDate::format_iso,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.font_px(11.0))
-                                .text_color(theme.text_muted)
-                                .child(if picker_open { "▴" } else { "▾" }),
-                        ),
-                )
-                .when_some(picker_month, |el, view_month| {
-                    el.child(render_inline_release_calendar(
-                        view_month,
-                        release_date,
-                        today,
-                        theme,
-                        cx,
-                    ))
-                }),
-        )
         .child(div().flex().items_center().gap_2().py_0p5().children(
             PROJECT_COLORS.iter().copied().map(|hex| {
                 let is_active = hex == selected_color;
@@ -821,89 +720,53 @@ fn render_expanded_project_card(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap_2()
                 .pt_1()
                 .child(
                     div()
+                        .id("save-project-btn")
+                        .h(px(28.0))
+                        .px_3()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("save-project-btn")
-                                .h(px(28.0))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .rounded(px(7.0))
-                                .bg(theme.accent_fill)
-                                .text_size(theme.font_px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.on_accent)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.accent_fill_hover))
-                                .active(move |s| s.bg(theme.accent_fill_active))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.submit_project_form(cx);
-                                    }),
-                                )
-                                .child("保存"),
+                        .rounded(px(7.0))
+                        .bg(theme.accent_fill)
+                        .text_size(theme.font_px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.on_accent)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.accent_fill_hover))
+                        .active(move |s| s.bg(theme.accent_fill_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.submit_project_form(cx);
+                            }),
                         )
-                        .child(
-                            div()
-                                .id("cancel-project-btn")
-                                .h(px(28.0))
-                                .px_2p5()
-                                .flex()
-                                .items_center()
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_size(theme.font_px(13.0))
-                                .text_color(theme.text_secondary)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .active(move |s| s.bg(theme.surface_active))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.close_project_form(cx);
-                                    }),
-                                )
-                                .child("取消"),
-                        ),
+                        .child("保存"),
                 )
-                .when_some(
-                    match form.mode {
-                        ProjectFormMode::Edit(id) => Some(id),
-                        ProjectFormMode::Create => None,
-                    },
-                    |el, edit_id| {
-                        el.child(
-                            div()
-                                .id("delete-project-btn")
-                                .h(px(28.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded(px(7.0))
-                                .text_size(theme.font_px(13.0))
-                                .text_color(theme.danger)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .active(move |s| s.bg(theme.surface_active))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _event, window, cx| {
-                                        cx.stop_propagation();
-                                        this.request_delete_project(edit_id, window, cx);
-                                    }),
-                                )
-                                .child("删除"),
+                .child(
+                    div()
+                        .id("cancel-project-btn")
+                        .h(px(28.0))
+                        .px_2p5()
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(theme.font_px(13.0))
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(move |s| s.bg(theme.surface_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.close_project_form(cx);
+                            }),
                         )
-                    },
+                        .child("取消"),
                 ),
         )
 }
@@ -925,192 +788,4 @@ fn render_form_field(
                 .child(label),
         )
         .child(input)
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_inline_release_calendar(
-    view_month: CivilDate,
-    selected: Option<CivilDate>,
-    today: CivilDate,
-    theme: Theme,
-    cx: &ViewActions,
-) -> Div {
-    let first = view_month.first_of_month();
-    let offset = i64::from(first.weekday_monday_zero());
-    let grid_start = first.add_days(-offset);
-
-    div()
-        .w_full()
-        .mt_1()
-        .p_2()
-        .rounded(px(8.0))
-        .bg(theme.background)
-        .border_1()
-        .border_color(theme.border)
-        .flex()
-        .flex_col()
-        .gap_1p5()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .id("release-cal-prev")
-                        .size(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(theme.font_px(13.0))
-                        .text_color(theme.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.shift_project_release_month(-1, cx);
-                            }),
-                        )
-                        .child("‹"),
-                )
-                .child(
-                    div()
-                        .text_size(theme.font_px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(format!("{:04}-{:02}", first.year(), first.month())),
-                )
-                .child(
-                    div()
-                        .id("release-cal-next")
-                        .size(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(theme.font_px(13.0))
-                        .text_color(theme.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.shift_project_release_month(1, cx);
-                            }),
-                        )
-                        .child("›"),
-                ),
-        )
-        .child(div().flex().children(WEEKDAY_LABELS.iter().map(|label| {
-            div()
-                .flex_1()
-                .h(px(18.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(theme.font_px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_muted)
-                .child(*label)
-        })))
-        .children((0..6_i64).map(|week| {
-            div().flex().children((0..7_i64).map(|dow| {
-                let idx = week * 7 + dow;
-                let day = grid_start.add_days(idx);
-                let in_month = day.month() == first.month() && day.year() == first.year();
-                let is_selected = selected == Some(day);
-                let is_today = day == today;
-
-                div()
-                    .id(("release-cal-day", u64::try_from(idx).unwrap_or(0)))
-                    .flex_1()
-                    .h(px(24.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(theme.font_px(11.0))
-                    .cursor_pointer()
-                    .when(is_selected, |el| {
-                        el.bg(theme.accent_fill)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.on_accent)
-                    })
-                    .when(!is_selected && is_today, |el| {
-                        el.border_1()
-                            .border_color(theme.accent)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.accent_text)
-                    })
-                    .when(!is_selected && !is_today, |el| {
-                        el.text_color(if in_month {
-                            theme.text_primary
-                        } else {
-                            theme.text_muted.opacity(0.45)
-                        })
-                    })
-                    .when(!is_selected, |el| {
-                        el.hover(move |s| s.bg(theme.surface_hover))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.pick_project_release_date(Some(day), cx);
-                        }),
-                    )
-                    .child(format!("{}", day.day()))
-            }))
-        }))
-        .child(
-            div()
-                .pt_1()
-                .border_t_1()
-                .border_color(theme.border)
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .id("release-cal-today")
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .text_size(theme.font_px(11.0))
-                        .text_color(theme.accent_text)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.pick_project_release_date(Some(today), cx);
-                            }),
-                        )
-                        .child("今天"),
-                )
-                .child(
-                    div()
-                        .id("release-cal-clear")
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .text_size(theme.font_px(11.0))
-                        .text_color(theme.text_muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.pick_project_release_date(None, cx);
-                            }),
-                        )
-                        .child("清除"),
-                ),
-        )
 }

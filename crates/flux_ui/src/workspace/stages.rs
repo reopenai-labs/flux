@@ -9,11 +9,10 @@ use super::StageWriteJob;
 use super::StageWriteKind;
 use super::WorkspaceView;
 use super::calendar::noon_timestamp;
-use super::undo::UndoOp;
+use super::task_queue::TaskWriteOp;
 use crate::text_input::TextInput;
 use crate::text_input::TextInputEvent;
 use flux_core::CivilDate;
-use flux_core::ProjectId;
 use flux_core::StageAction;
 use flux_core::StageId;
 use flux_core::StageState;
@@ -31,7 +30,6 @@ use gpui::Pixels;
 use gpui::Point;
 use gpui::Window;
 use gpui::prelude::*;
-use tracing::error;
 
 impl WorkspaceView {
     pub(crate) fn set_stage_planned_end(
@@ -48,6 +46,7 @@ impl WorkspaceView {
         });
         if planned_end.is_some() {
             self.selected_task_id = Some(task_id);
+            self.sync_inspector_inputs(cx);
         }
         self.update_stage_plan_async(task_id, stage_id, planned_end, cx);
     }
@@ -149,8 +148,16 @@ impl WorkspaceView {
                 &assignees_input,
                 window,
                 |this, _, event, window, cx| match event {
-                    TextInputEvent::Submit => this.submit_stage_editor(cx),
-                    TextInputEvent::Cancel => this.close_stage_editor(cx),
+                    TextInputEvent::Submit => {
+                        this.submit_stage_editor(cx);
+                        if this.stage_editor().is_none() {
+                            window.focus(&this.focus_handle, cx);
+                        }
+                    }
+                    TextInputEvent::Cancel => {
+                        this.close_stage_editor(cx);
+                        window.focus(&this.focus_handle, cx);
+                    }
                     TextInputEvent::NextField => {
                         this.focus_stage_editor_input(
                             StageEditorField::Assignees,
@@ -167,34 +174,53 @@ impl WorkspaceView {
                             cx,
                         );
                     }
+                    _ => {}
                 },
             ),
             cx.subscribe_in(
                 &note_input,
                 window,
                 |this, _, event, window, cx| match event {
-                    TextInputEvent::Submit => this.submit_stage_editor(cx),
-                    TextInputEvent::Cancel => this.close_stage_editor(cx),
+                    TextInputEvent::Submit => {
+                        this.submit_stage_editor(cx);
+                        if this.stage_editor().is_none() {
+                            window.focus(&this.focus_handle, cx);
+                        }
+                    }
+                    TextInputEvent::Cancel => {
+                        this.close_stage_editor(cx);
+                        window.focus(&this.focus_handle, cx);
+                    }
                     TextInputEvent::NextField => {
                         this.focus_stage_editor_input(StageEditorField::Note, true, window, cx);
                     }
                     TextInputEvent::PrevField => {
                         this.focus_stage_editor_input(StageEditorField::Note, false, window, cx);
                     }
+                    _ => {}
                 },
             ),
             cx.subscribe_in(
                 &wait_input,
                 window,
                 |this, _, event, window, cx| match event {
-                    TextInputEvent::Submit => this.submit_stage_editor(cx),
-                    TextInputEvent::Cancel => this.close_stage_editor(cx),
+                    TextInputEvent::Submit => {
+                        this.submit_stage_editor(cx);
+                        if this.stage_editor().is_none() {
+                            window.focus(&this.focus_handle, cx);
+                        }
+                    }
+                    TextInputEvent::Cancel => {
+                        this.close_stage_editor(cx);
+                        window.focus(&this.focus_handle, cx);
+                    }
                     TextInputEvent::NextField => {
                         this.focus_stage_editor_input(StageEditorField::Wait, true, window, cx);
                     }
                     TextInputEvent::PrevField => {
                         this.focus_stage_editor_input(StageEditorField::Wait, false, window, cx);
                     }
+                    _ => {}
                 },
             ),
         ];
@@ -483,6 +509,7 @@ impl WorkspaceView {
                 TextInputEvent::NextField | TextInputEvent::PrevField => {
                     this.submit_stage_wait_editor(cx);
                 }
+                _ => {}
             });
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
@@ -610,7 +637,7 @@ impl WorkspaceView {
     }
 
     fn enqueue_stage_write(&mut self, mut job: StageWriteJob, cx: &mut Context<'_, Self>) {
-        if self.pending_stage_tasks.contains(&job.task_id) {
+        if self.undo_stack.is_in_flight() || self.pending_stage_tasks.contains(&job.task_id) {
             return;
         }
         job.before = self
@@ -620,102 +647,10 @@ impl WorkspaceView {
             .cloned();
         self.pending_stage_tasks.insert(job.task_id);
         self.status_message = None;
-        self.stage_write_queue.push_back(job);
+        self.task_write_queue
+            .push_back(TaskWriteOp::Stage(Box::new(job)));
         cx.notify();
-        self.pump_stage_write_queue(cx);
-    }
-
-    fn pump_stage_write_queue(&mut self, cx: &mut Context<'_, Self>) {
-        if self.stage_write_in_flight {
-            return;
-        }
-        let Some(mut job) = self.stage_write_queue.pop_front() else {
-            return;
-        };
-        self.stage_write_in_flight = true;
-        let task_id = job.task_id;
-        let project_id = job.project_id;
-        let error_message = job.error_message();
-        let undo_label = job.undo_label();
-        let before = job.before.take();
-        let task_repo = self.task_repo.clone();
-        let epoch = self.next_tasks_epoch();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { execute_stage_write_job(&task_repo, job) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_stage_write_job(
-                    task_id,
-                    project_id,
-                    epoch,
-                    undo_label,
-                    before,
-                    result,
-                    error_message,
-                    cx,
-                );
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn finish_stage_write_job(
-        &mut self,
-        task_id: TaskId,
-        project_id: ProjectId,
-        epoch: u64,
-        undo_label: &'static str,
-        before: Option<Task>,
-        result: Result<Task, flux_storage::StorageError>,
-        error_message: &'static str,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let has_queued_same_task = self
-            .stage_write_queue
-            .iter()
-            .any(|job| job.task_id == task_id);
-        if !has_queued_same_task {
-            self.pending_stage_tasks.remove(&task_id);
-        }
-        self.stage_write_in_flight = false;
-        let same_project = self.selected_project_id == Some(project_id);
-        match result {
-            Ok(task) => {
-                if same_project
-                    && let Some(before) = before
-                    && before != task
-                {
-                    self.push_undo(
-                        undo_label,
-                        UndoOp::TaskSnapshot {
-                            before: Box::new(before),
-                            after: Box::new(task.clone()),
-                        },
-                    );
-                }
-                if same_project && self.tasks_epoch == epoch {
-                    if self.tasks.iter().any(|existing| existing.id == task.id) {
-                        self.apply_task_update_and_adapt_timeline(task);
-                    } else {
-                        self.reload_tasks_for(project_id, cx);
-                    }
-                    self.status_message = None;
-                } else if same_project && self.stage_write_queue.is_empty() {
-                    self.reload_tasks_for(project_id, cx);
-                }
-            }
-            Err(err) => {
-                error!(error = %err, "failed to update task stage");
-                if same_project {
-                    self.status_message = Some(error_message.into());
-                }
-            }
-        }
-        self.pump_stage_write_queue(cx);
+        self.pump_write_queue(cx);
     }
 
     fn begin_stage_popover_rollback_confirm(
@@ -1205,7 +1140,7 @@ impl WorkspaceView {
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 TextInputEvent::Submit => this.submit_stage_reason_inline(window, cx),
                 TextInputEvent::Cancel => this.cancel_stage_reason_inline(window, cx),
-                TextInputEvent::NextField | TextInputEvent::PrevField => {}
+                _ => {}
             });
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
@@ -1306,7 +1241,7 @@ impl WorkspaceView {
     }
 }
 
-fn execute_stage_write_job(
+pub(super) fn execute_stage_write_job(
     repo: &flux_storage::TaskRepository,
     job: StageWriteJob,
 ) -> Result<Task, flux_storage::StorageError> {

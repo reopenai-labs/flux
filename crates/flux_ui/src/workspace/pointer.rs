@@ -10,12 +10,13 @@ use super::StageDragState;
 use super::WorkspaceView;
 use super::calendar::noon_timestamp;
 use super::compute_default_left_date;
-use super::update_payload_from;
 use crate::gantt::ProgressBucket;
+use crate::gantt::{INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH, clamp_inspector_width};
 use flux_core::CivilDate;
 use flux_core::StageId;
 use flux_core::StageState;
 use flux_core::TaskId;
+use flux_core::TaskPatch;
 use flux_core::TaskStatus;
 use flux_core::UpdateStage;
 use gpui::Context;
@@ -28,21 +29,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Computes the maximum table-pane width while dragging the split divider.
-/// A trailing `备注` column may stretch to the available window space; other
-/// trailing columns stop at the fixed total width of the visible columns.
+/// The pane always stops at the summed width of the visible columns (and the
+/// available window space).
 pub(super) fn max_split_pane_width(
     total_cols_width: f32,
-    remarks_last: bool,
     sidebar_reserved: f32,
     viewport_width: f32,
 ) -> f32 {
     let available_max = (viewport_width - sidebar_reserved - 240.0)
         .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
-    if remarks_last {
-        available_max
-    } else {
-        total_cols_width.clamp(MIN_TABLE_PANE_WIDTH, available_max)
-    }
+    total_cols_width.clamp(MIN_TABLE_PANE_WIDTH, available_max)
 }
 
 impl WorkspaceView {
@@ -56,6 +52,19 @@ impl WorkspaceView {
 
     pub(crate) fn start_split_resize(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
         self.set_resizing_split(Some((start_x, self.table_pane_width)));
+        cx.notify();
+    }
+
+    pub(crate) fn start_inspector_resize(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        self.set_resizing_inspector(Some((start_x, self.inspector_width)));
+        cx.notify();
+    }
+
+    pub(crate) fn start_inspector_desc_resize(&mut self, start_y: f32, cx: &mut Context<'_, Self>) {
+        let (min_h, max_h) = self.inspector_notes_bounds;
+        let current_h = self.inspector_desc_height.clamp(min_h, max_h);
+        self.inspector_desc_height = current_h;
+        self.set_resizing_inspector_desc_height(Some((start_y, current_h)));
         cx.notify();
     }
 
@@ -303,8 +312,10 @@ impl WorkspaceView {
         );
         let original_calendar_days = original_start.days_between(original_end) + 1;
         self.clear_all_popovers();
+        self.selected_group_id = None;
         self.selected_task_id = Some(task_id);
         self.selected_task_ids = vec![task_id];
+        self.sync_inspector_inputs(cx);
         self.set_bar_drag(Some(BarDragState {
             task_id,
             mode,
@@ -349,8 +360,10 @@ impl WorkspaceView {
         let max_start = CivilDate::today().max(original_start);
 
         self.clear_all_popovers();
+        self.selected_group_id = None;
         self.selected_task_id = Some(task_id);
         self.selected_task_ids = vec![task_id];
+        self.sync_inspector_inputs(cx);
         self.set_stage_drag(Some(StageDragState {
             task_id,
             stage_id,
@@ -496,6 +509,25 @@ impl WorkspaceView {
             }
             return;
         }
+        if let Some((start_x, start_width)) = self.resizing_inspector() {
+            let sidebar_reserved = if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+            let target = start_width + (start_x - current_x);
+            self.inspector_width = clamp_inspector_width(target, viewport_width, sidebar_reserved);
+            cx.notify();
+            return;
+        }
+        if let Some((start_y, start_height)) = self.resizing_inspector_desc_height() {
+            let current_y: f32 = event.position.y.into();
+            let (min_h, max_h) = self.inspector_notes_bounds;
+            self.inspector_desc_height = (start_height + (current_y - start_y)).clamp(min_h, max_h);
+            self.inspector_desc_resized = true;
+            cx.notify();
+            return;
+        }
         if let Some((start_x, start_width)) = self.resizing_sidebar() {
             let available_max = (viewport_width - MIN_TABLE_PANE_WIDTH - 240.0)
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
@@ -512,7 +544,6 @@ impl WorkspaceView {
             };
             let max_w = max_split_pane_width(
                 self.total_table_columns_width(),
-                self.last_visible_is_remarks(),
                 sidebar_reserved,
                 viewport_width,
             );
@@ -575,8 +606,9 @@ impl WorkspaceView {
             } else {
                 0.0
             };
-            let available_max = (viewport_width - sidebar_reserved - 240.0)
-                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            let available_max =
+                (viewport_width - sidebar_reserved - INSPECTOR_RAIL_WIDTH - MIN_TIMELINE_WIDTH)
+                    .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
             let max_w = self.max_col_width(resize.col_index);
             let new_width = (resize.start_width + delta).clamp(min_w, max_w);
             let frame_delta = new_width - prev_width;
@@ -626,16 +658,25 @@ impl WorkspaceView {
                     .find(|task| task.id == drag.task_id)
                     .cloned()
             {
-                let mut payload = update_payload_from(&task);
-                payload.start_date = drag.current_start;
-                payload.end_date = drag.current_end;
-                self.update_task_async(drag.task_id, payload, "拖拽排期", cx);
+                let _ = task;
+                self.queue_task_patch(
+                    drag.task_id,
+                    TaskPatch {
+                        start_date: Some(drag.current_start),
+                        end_date: Some(drag.current_end),
+                        ..TaskPatch::default()
+                    },
+                    "拖拽排期",
+                    cx,
+                );
             }
             changed = true;
         }
         if let Some(drag) = self.take_expected_marker_drag() {
             if drag.current_date != drag.original_date {
+                self.selected_group_id = None;
                 self.selected_task_id = Some(drag.task_id);
+                self.sync_inspector_inputs(cx);
                 self.update_stage_plan_async(
                     drag.task_id,
                     drag.stage_id,
@@ -655,6 +696,14 @@ impl WorkspaceView {
             layout_changed = true;
         }
         if self.take_resizing_split().is_some() {
+            changed = true;
+            layout_changed = true;
+        }
+        if self.take_resizing_inspector().is_some() {
+            changed = true;
+            layout_changed = true;
+        }
+        if self.take_resizing_inspector_desc_height().is_some() {
             changed = true;
             layout_changed = true;
         }
@@ -685,13 +734,10 @@ mod tests {
     use super::max_split_pane_width;
 
     #[test]
-    fn split_resize_caps_regular_last_column_but_stretches_remarks() {
-        // Regular trailing column (e.g. 结束日期): pane cannot grow past the
-        // summed column widths.
-        assert_eq!(max_split_pane_width(804.0, false, 256.0, 1600.0), 804.0);
+    fn split_resize_caps_at_total_columns_width() {
+        // Pane cannot grow past the summed column widths.
+        assert_eq!(max_split_pane_width(804.0, 256.0, 1600.0), 804.0);
         // Narrower window still caps at the window-derived maximum.
-        assert_eq!(max_split_pane_width(804.0, false, 256.0, 1200.0), 704.0);
-        // Trailing 备注 column: pane may grow to the available window space.
-        assert_eq!(max_split_pane_width(804.0, true, 256.0, 1600.0), 1104.0);
+        assert_eq!(max_split_pane_width(804.0, 256.0, 1200.0), 704.0);
     }
 }

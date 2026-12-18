@@ -4,6 +4,7 @@ use crate::actions::SHORTCUT_SPECS;
 use crate::actions::effective_key_for;
 use crate::actions::keystroke_to_spec;
 use crate::actions::register_keybindings;
+use crate::gantt::{INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH, compute_effective_pane_width};
 use gpui::Context;
 use gpui::KeyDownEvent;
 use gpui::Window;
@@ -84,12 +85,28 @@ impl WorkspaceView {
         if event.keystroke.key != "escape" {
             return;
         }
+        self.handle_escape_key(window, cx);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_escape_key(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.settings_open {
             self.close_settings(cx);
+            window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             return;
         }
-        if self.take_bar_drag().is_some() || self.take_stage_drag().is_some() {
+        let mut cancelled_drag = false;
+        if self.take_bar_drag().is_some() {
+            cancelled_drag = true;
+        }
+        if self.take_stage_drag().is_some() {
+            cancelled_drag = true;
+        }
+        if self.take_expected_marker_drag().is_some() {
+            cancelled_drag = true;
+        }
+        if cancelled_drag {
             cx.notify();
             cx.stop_propagation();
             return;
@@ -101,45 +118,82 @@ impl WorkspaceView {
             || self.header_context_menu().is_some()
             || self.filter_menu_open().is_some()
             || self.date_cell_menu().is_some()
+            || self.task_links_popover().is_some()
+            || self.assignee_picker.is_some()
         {
             self.clear_all_popovers();
+            self.close_assignee_picker(cx);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.markdown_edit.is_some() {
+            self.cancel_markdown_edit(cx);
+            window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             return;
         }
         if self.group_name_edit().is_some() {
             self.cancel_group_name_edit(cx);
+            window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             return;
         }
         if self.stage_wait_editor().is_some() {
             self.close_stage_wait_editor(cx);
+            window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             return;
         }
         if self.stage_editor().is_some() {
             self.close_stage_editor(cx);
+            window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             return;
         }
         if self.take_duplicate_prompt().is_some() {
+            window.focus(&self.focus_handle, cx);
             cx.notify();
             cx.stop_propagation();
             return;
         }
         if self.active_cell_edit().is_some() {
             self.cancel_cell_edit(cx);
+            window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             return;
         }
         if self.project_form().is_some() {
             self.close_project_form(cx);
+            window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             return;
         }
-        if self.selected_task_id.is_some() || !self.selected_task_ids.is_empty() {
-            self.close_inspector(cx);
+        if self.selected_task_id.is_some()
+            || !self.selected_task_ids.is_empty()
+            || self.selected_group_id.is_some()
+        {
+            self.clear_task_selection(cx);
             cx.stop_propagation();
+            return;
+        }
+        if self.inspector_tab.is_some() {
+            let window_width: f32 = window.viewport_size().width.into();
+            let reserved_sidebar = if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+            let main_area_width =
+                (window_width - reserved_sidebar - INSPECTOR_RAIL_WIDTH).max(320.0);
+            let docked_available = main_area_width - compute_effective_pane_width(self);
+            let overlay_mode = docked_available < MIN_TIMELINE_WIDTH + self.inspector_width;
+            if overlay_mode {
+                self.close_inspector_drawer(cx);
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+            }
         }
     }
 }

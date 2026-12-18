@@ -5,14 +5,15 @@ use super::layout::{
 };
 use super::stage_popover::render_stage_menu;
 use crate::Theme;
+use crate::text_input::TextInput;
 use crate::workspace::{
     CellEditTarget, DateField, DraggedColumn, DraggedGroup, DraggedTask, DropdownKind,
     EditableField, WorkspaceView,
 };
-use flux_core::{Task, TaskGroup, TaskId, TaskPriority, format_assignees};
+use flux_core::{Task, TaskGroup, TaskId, TaskLink, TaskPriority, format_assignees};
 use gpui::{
-    Context, Div, FontWeight, Hsla, IntoElement, MouseButton, SharedString, Stateful, anchored,
-    deferred, div, point, prelude::*, px, rgb,
+    Context, Div, Entity, FontWeight, Hsla, IntoElement, MouseButton, SharedString, Stateful,
+    anchored, deferred, div, point, prelude::*, px, rgb,
 };
 use std::sync::Arc;
 
@@ -198,7 +199,7 @@ pub(super) fn render_table_group_box(
         .group_name_edit()
         .is_some_and(|edit| edit.group_id == group_id);
     let display_name: SharedString = if group.name.trim().is_empty() {
-        "点击命名分组…".into()
+        "未命名分组".into()
     } else {
         group.name.clone().into()
     };
@@ -227,9 +228,8 @@ pub(super) fn render_table_group_box(
         .hover(move |s| s.text_color(theme.text_primary))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _event, _window, cx| {
+            cx.listener(|_this, _event, _window, cx| {
                 cx.stop_propagation();
-                this.select_group_tasks(group_id, cx);
             }),
         )
         .on_drag(drag_payload, |payload, _offset, _window, cx| {
@@ -257,7 +257,7 @@ pub(super) fn render_table_group_box(
             MouseButton::Left,
             cx.listener(move |this, _event, _window, cx| {
                 cx.stop_propagation();
-                this.select_group_tasks(group_id, cx);
+                this.select_group(group_id, cx);
             }),
         )
         .on_mouse_down(
@@ -534,6 +534,7 @@ pub(super) fn render_task_table_row(
                         task_id,
                         widths[0],
                         title_text.clone(),
+                        &task.links,
                         drag_payload.clone(),
                         theme,
                         cx,
@@ -548,16 +549,7 @@ pub(super) fn render_task_table_row(
                         cx,
                     )
                     .into_any_element(),
-                    2 => render_multi_tag_cell(
-                        view,
-                        task_id,
-                        EditableField::Assignees,
-                        &task.assignees,
-                        widths[2],
-                        theme,
-                        cx,
-                    )
-                    .into_any_element(),
+                    2 => render_assignees_cell(view, task, widths[2], theme, cx).into_any_element(),
                     3 => render_stage_dropdown_cell(view, task, widths[3], theme, cx)
                         .into_any_element(),
                     4 => render_date_picker_cell(
@@ -566,7 +558,6 @@ pub(super) fn render_task_table_row(
                             task_id,
                             field: DateField::ExpectedLaunch,
                             selected_date: task.expected_launch_date,
-                            min_date: None,
                             is_danger: at_risk,
                             width: widths[4],
                             theme,
@@ -580,7 +571,6 @@ pub(super) fn render_task_table_row(
                             task_id,
                             field: DateField::StartDate,
                             selected_date: Some(task.start_date),
-                            min_date: None,
                             is_danger: false,
                             width: widths[5],
                             theme,
@@ -594,7 +584,6 @@ pub(super) fn render_task_table_row(
                             task_id,
                             field: DateField::EndDate,
                             selected_date: Some(task.end_date),
-                            min_date: Some(task.start_date),
                             is_danger: false,
                             width: widths[6],
                             theme,
@@ -602,16 +591,7 @@ pub(super) fn render_task_table_row(
                         cx,
                     )
                     .into_any_element(),
-                    _ => render_multi_tag_cell(
-                        view,
-                        task_id,
-                        EditableField::Remarks,
-                        &task.remarks,
-                        widths[7],
-                        theme,
-                        cx,
-                    )
-                    .into_any_element(),
+                    _ => div().into_any_element(),
                 }),
         )
         .when(is_dragging, |el| {
@@ -669,11 +649,13 @@ pub(super) fn render_task_table_row(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_title_cell_with_drag_handle(
     view: &WorkspaceView,
     task_id: TaskId,
     width: f32,
     display_text: SharedString,
+    links: &[TaskLink],
     drag_payload: DraggedTask,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
@@ -686,8 +668,37 @@ pub(super) fn render_title_cell_with_drag_handle(
             None
         }
     });
+    let drag_handle = render_drag_handle(task_id, raw_id, drag_payload, theme, cx);
+    let content_area = render_title_content(
+        task_id,
+        raw_id,
+        width,
+        display_text,
+        links,
+        active_input,
+        theme,
+        cx,
+    );
+    div()
+        .w(px(width))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .border_r_1()
+        .border_color(theme.grid_line)
+        .child(drag_handle)
+        .child(content_area)
+}
 
-    let drag_handle = div()
+fn render_drag_handle(
+    task_id: TaskId,
+    raw_id: u64,
+    drag_payload: DraggedTask,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> gpui::Stateful<Div> {
+    div()
         .id(("drag-handle", raw_id))
         .w(px(24.0))
         .h_full()
@@ -719,8 +730,20 @@ pub(super) fn render_title_cell_with_drag_handle(
             let title = dragged.title.clone();
             cx.new(|_| DragTaskPreview { title })
         })
-        .child("⋮⋮");
+        .child("⋮⋮")
+}
 
+#[allow(clippy::too_many_arguments)]
+fn render_title_content(
+    task_id: TaskId,
+    raw_id: u64,
+    width: f32,
+    display_text: SharedString,
+    links: &[TaskLink],
+    active_input: Option<Entity<TextInput>>,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Stateful<Div> {
     let content_area = div()
         .id(("title-cell", raw_id))
         .flex_1()
@@ -729,88 +752,351 @@ pub(super) fn render_title_cell_with_drag_handle(
         .pr_1p5()
         .flex()
         .items_center();
-
-    let content_area = if let Some(input) = active_input {
-        content_area
+    if let Some(input) = active_input {
+        return content_area
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_this, _event, _window, cx| {
                     cx.stop_propagation();
                 }),
             )
-            .child(input)
-    } else {
-        content_area
+            .child(input);
+    }
+    let first_link = (width >= 96.0).then(|| links.first().cloned()).flatten();
+    content_area
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if event.modifiers.platform || event.modifiers.shift {
+                    this.click_task_row(
+                        task_id,
+                        event.modifiers.platform,
+                        event.modifiers.shift,
+                        cx,
+                    );
+                } else {
+                    this.begin_task_cell_edit(task_id, EditableField::Title, window, cx);
+                }
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .px_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme.font_px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(display_text),
+                )
+                .when_some(first_link, |el, link| {
+                    el.child(render_title_link_pill(
+                        task_id,
+                        &link,
+                        links.len(),
+                        raw_id,
+                        theme,
+                        cx,
+                    ))
+                }),
+        )
+}
+
+struct LinkBadgeTooltip {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl gpui::Render for LinkBadgeTooltip {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .bg(self.theme.surface_elevated)
+            .border_1()
+            .border_color(self.theme.border)
+            .shadow_md()
+            .text_size(self.theme.font_px(11.0))
+            .text_color(self.theme.text_primary)
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
+fn render_title_link_pill(
+    task_id: TaskId,
+    first_link: &TaskLink,
+    total_links: usize,
+    raw_id: u64,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> gpui::Stateful<Div> {
+    if total_links <= 1 {
+        let tooltip_text: SharedString = format!("{} ↗", first_link.display_title()).into();
+        let url = first_link.url.clone();
+        div()
+            .id(("task-link-pill", raw_id))
+            .group("title-link-icon-group")
+            .flex_shrink_0()
+            .size(px(20.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(theme.surface_hover))
+            .tooltip(move |_window, cx| {
+                cx.new(|_| LinkBadgeTooltip {
+                    text: tooltip_text.clone(),
+                    theme,
+                })
+                .into()
+            })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.listener(move |this, _event, _window, cx| {
                     cx.stop_propagation();
-                    if event.modifiers.platform || event.modifiers.shift {
-                        this.click_task_row(
-                            task_id,
-                            event.modifiers.platform,
-                            event.modifiers.shift,
-                            cx,
-                        );
-                    } else {
-                        this.begin_task_cell_edit(task_id, EditableField::Title, window, cx);
-                    }
+                    crate::markdown::open_validated_url(this, &url, cx);
                 }),
             )
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px_1()
-                    .text_size(theme.font_px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_primary)
-                    .truncate()
-                    .child(display_text),
+                gpui::svg()
+                    .path("link.svg")
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(theme.text_muted.opacity(0.55))
+                    .group_hover("title-link-icon-group", move |s| {
+                        s.text_color(theme.text_primary)
+                    }),
             )
-    };
-
-    div()
-        .w(px(width))
-        .h_full()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .border_r_1()
-        .border_color(theme.grid_line)
-        .child(drag_handle)
-        .child(content_area)
+    } else {
+        let tooltip_text: SharedString = format!("{total_links} 个关联单据").into();
+        div()
+            .id(("task-link-pill", raw_id))
+            .group("title-link-icon-group")
+            .flex_shrink_0()
+            .h(px(20.0))
+            .px_1()
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .tooltip(move |_window, cx| {
+                cx.new(|_| LinkBadgeTooltip {
+                    text: tooltip_text.clone(),
+                    theme,
+                })
+                .into()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    let pos = point(event.position.x - px(40.0), event.position.y + px(14.0));
+                    this.open_task_links_popover(task_id, pos, cx);
+                }),
+            )
+            .child(
+                gpui::svg()
+                    .path("link.svg")
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(theme.text_muted.opacity(0.60))
+                    .group_hover("title-link-icon-group", move |s| {
+                        s.text_color(theme.text_primary)
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(theme.font_px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_muted.opacity(0.60))
+                    .group_hover("title-link-icon-group", move |s| {
+                        s.text_color(theme.text_primary)
+                    })
+                    .child(format!("{total_links}")),
+            )
+    }
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn render_multi_tag_cell(
+pub(super) fn render_task_links_popover(
     view: &WorkspaceView,
-    task_id: TaskId,
-    field: EditableField,
-    items: &[String],
+    popover: crate::workspace::TaskLinksPopover,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Option<gpui::AnyElement> {
+    let task = view.tasks.iter().find(|t| t.id == popover.task_id)?;
+    let task_id = task.id;
+    let links = task.links.clone();
+    if links.is_empty() {
+        return None;
+    }
+
+    let mut list = div().flex().flex_col().gap(px(2.0));
+    for (idx, link) in links.into_iter().enumerate() {
+        let title = link.display_title();
+        let url = link.url;
+        list = list.child(
+            div()
+                .id(("task-links-pop-row", idx))
+                .w_full()
+                .h(px(28.0))
+                .px_2()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.clear_all_popovers();
+                        crate::markdown::open_validated_url(this, &url, cx);
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            gpui::svg()
+                                .path("link.svg")
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(theme.accent_text),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme.font_px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(title),
+                        ),
+                )
+                .child(
+                    gpui::svg()
+                        .path("external-link.svg")
+                        .size(px(11.0))
+                        .flex_shrink_0()
+                        .text_color(theme.text_muted),
+                ),
+        );
+    }
+
+    Some(
+        gpui::deferred(
+            gpui::anchored()
+                .position(popover.position)
+                .snap_to_window_with_margin(px(8.0))
+                .child(
+                    div()
+                        .id("task-links-popover")
+                        .w(px(240.0))
+                        .p_1p5()
+                        .rounded(px(9.0))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
+                        )
+                        .child(list)
+                        .child(div().h(px(1.0)).mx_1().bg(theme.grid_line))
+                        .child(
+                            div()
+                                .id("task-links-pop-manage")
+                                .w_full()
+                                .h(px(26.0))
+                                .px_2()
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(theme.font_px(11.5))
+                                .text_color(theme.text_muted)
+                                .hover(move |s| {
+                                    s.bg(theme.surface_hover).text_color(theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_task_links_in_inspector(
+                                            task_id, true, window, cx,
+                                        );
+                                    }),
+                                )
+                                .child("+ 管理 / 添加单据…"),
+                        ),
+                ),
+        )
+        .with_priority(3)
+        .into_any_element(),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_assignees_cell(
+    view: &WorkspaceView,
+    task: &Task,
     width: f32,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
+    let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
-    let field_tag = match field {
-        EditableField::Assignees => "assignees",
-        EditableField::Remarks => "remarks",
-        EditableField::Title => "title",
+    let display_text: SharedString = if task.assignees.is_empty() {
+        "".into()
+    } else {
+        format_assignees(&task.assignees).into()
     };
-
-    let active_edit = view.active_cell_edit().and_then(|edit| {
-        if edit.target == CellEditTarget::Existing(task_id, field) {
-            Some(edit.input.clone())
-        } else {
-            None
-        }
-    });
-
-    let cell = div()
-        .id((field_tag, raw_id))
+    let departed: Vec<String> = view
+        .project_members
+        .iter()
+        .filter(|member| member.status == flux_core::MemberStatus::Departed)
+        .map(|member| member.name.clone())
+        .collect();
+    let has_departed = task.status != flux_core::TaskStatus::Done
+        && task
+            .assignees
+            .iter()
+            .any(|name| departed.iter().any(|item| item.eq_ignore_ascii_case(name)));
+    div()
+        .id(("assignees", raw_id))
         .relative()
         .w(px(width))
         .h_full()
@@ -819,125 +1105,58 @@ pub(super) fn render_multi_tag_cell(
         .flex()
         .items_center()
         .border_r_1()
-        .border_color(theme.grid_line);
-
-    if let Some(input) = active_edit {
-        let tags_owned: Vec<String> = items.to_vec();
-        cell.on_mouse_down(
+        .border_color(theme.grid_line)
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|_this, _event, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
+                if event.modifiers.platform || event.modifiers.shift {
+                    this.click_task_row(
+                        task_id,
+                        event.modifiers.platform,
+                        event.modifiers.shift,
+                        cx,
+                    );
+                } else {
+                    this.open_assignee_picker(
+                        task_id,
+                        point(event.position.x, event.position.y + px(18.0)),
+                        window,
+                        cx,
+                    );
+                }
             }),
         )
-        .child(input)
-        .when(!tags_owned.is_empty(), |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(6.0))
-                    .top(px(ROW_HEIGHT + 2.0))
-                    .child(
-                        deferred(
-                            anchored().snap_to_window_with_margin(px(8.0)).child(
-                                div()
-                                    .max_w(px(260.0))
-                                    .p_1p5()
-                                    .rounded(px(10.0))
-                                    .bg(theme.surface_elevated)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .shadow_lg()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|_this, _event, _window, cx| {
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .children(tags_owned.into_iter().enumerate().map(
-                                        |(idx, tag)| {
-                                            div()
-                                                .h(px(24.0))
-                                                .px_2()
-                                                .rounded(px(5.0))
-                                                .bg(theme.surface_selected)
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_size(theme.font_px(11.0))
-                                                .text_color(theme.text_primary)
-                                                .child(tag)
-                                                .child(
-                                                    div()
-                                                        .id((field_tag, idx))
-                                                        .size(px(24.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded(px(3.0))
-                                                        .text_color(theme.text_muted)
-                                                        .cursor_pointer()
-                                                        .hover(move |s| s.text_color(theme.danger))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _e, _w, cx| {
-                                                                cx.stop_propagation();
-                                                                this.remove_task_tag(
-                                                                    task_id, field, idx, cx,
-                                                                );
-                                                            }),
-                                                        )
-                                                        .child("×"),
-                                                )
-                                        },
-                                    )),
-                            ),
-                        )
-                        .with_priority(2),
-                    ),
-            )
-        })
-    } else {
-        let display_text: SharedString = if items.is_empty() {
-            "".into()
-        } else {
-            format_assignees(items).into()
-        };
-        cell.cursor_pointer()
-            .hover(move |s| s.bg(theme.surface_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if event.modifiers.platform || event.modifiers.shift {
-                        this.click_task_row(
-                            task_id,
-                            event.modifiers.platform,
-                            event.modifiers.shift,
-                            cx,
-                        );
-                    } else {
-                        this.begin_task_cell_edit(task_id, field, window, cx);
-                    }
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_1()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(theme.font_px(13.0))
+                .text_color(if task.assignees.is_empty() {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                })
+                .child(div().min_w_0().truncate().child(display_text))
+                .when(has_departed, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.0))
+                            .bg(theme.surface_hover)
+                            .text_size(theme.font_px(9.5))
+                            .text_color(theme.text_muted)
+                            .child("离职"),
+                    )
                 }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px_1()
-                    .text_size(theme.font_px(13.0))
-                    .text_color(if items.is_empty() {
-                        theme.text_muted
-                    } else {
-                        theme.text_primary
-                    })
-                    .truncate()
-                    .child(display_text),
-            )
-    }
+        )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1087,7 +1306,7 @@ pub(super) fn render_priority_dropdown_cell(
                                 )),
                         ),
                 )
-                .with_priority(1),
+                .with_priority(2),
             )
         })
 }

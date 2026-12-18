@@ -19,9 +19,12 @@ pub use pipeline::{
     now_unix_seconds, unix_day_start,
 };
 pub use project::{
-    NewProject, PROJECT_COLORS, Project, ProjectId, ProjectTaskSummary, UpdateProject,
+    MemberStatus, NewProject, PROJECT_COLORS, Project, ProjectId, ProjectMember, ProjectRelease,
+    ProjectReleaseId, ProjectTaskSummary, UpdateProject, upcoming_release,
 };
 pub use task::{
-    GROUP_COLORS, NewTask, Task, TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStatus,
-    UpdateTask, format_assignees, parse_assignees,
+    GROUP_COLORS, MAX_EXTERNAL_URL_LEN, MAX_TASK_LINKS, NewTask, Task, TaskFieldSlice, TaskGroup,
+    TaskGroupId, TaskId, TaskLink, TaskPatch, TaskPriority, TaskStatus, UrlError,
+    derive_link_title, fnv1a_64, format_assignees, normalize_assignees, parse_assignees,
+    validate_external_url,
 };

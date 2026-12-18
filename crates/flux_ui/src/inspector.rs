@@ -1,0 +1,2148 @@
+mod project_panel;
+mod task_panel;
+
+use std::time::Duration;
+
+use flux_core::{
+    CivilDate, MemberStatus, MilestoneKey, ProjectId, ProjectMember, ProjectReleaseId,
+    TaskFieldSlice, TaskId, TaskPatch, TaskPriority, UpdateProject, WorkScope, normalize_assignees,
+};
+use gpui::{
+    Context, Div, Entity, Focusable, FontWeight, MouseButton, Pixels, Point, Window, div, point,
+    prelude::*, px, svg,
+};
+
+use crate::Theme;
+use crate::multiline_input::{MultilineInput, MultilineInputEvent};
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::workspace::{
+    DatePickerTarget, InspectorTab, MarkdownEditState, MarkdownTarget, MemberRenameState,
+    WorkspaceView,
+};
+
+pub(crate) use project_panel::render_project_panel;
+pub(crate) use task_panel::render_task_panel;
+
+/// How the right-hand inspector drawer is attached relative to the Gantt content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectorMode {
+    Docked,
+    Overlay,
+}
+
+pub(crate) fn render_tool_rail(
+    view: &WorkspaceView,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> gpui::AnyElement {
+    let active_tab = view.inspector_tab;
+    let rail_button = |id: &'static str,
+                       icon: &'static str,
+                       _label: &'static str,
+                       tab: InspectorTab,
+                       cx: &mut Context<'_, WorkspaceView>| {
+        let active = active_tab == Some(tab);
+        div()
+            .id(id)
+            .group(id)
+            .relative()
+            .size(px(28.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .when(active, |el| {
+                el.bg(theme.accent.opacity(0.14))
+                    .text_color(theme.accent_text)
+            })
+            .when(!active, |el| {
+                el.text_color(theme.text_muted)
+                    .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_inspector_tab(tab, cx);
+                }),
+            )
+            .child(
+                svg()
+                    .path(icon)
+                    .size(px(18.0))
+                    .text_color(if active {
+                        theme.accent_text
+                    } else {
+                        theme.text_muted
+                    })
+                    .when(!active, |el| {
+                        el.group_hover(id, move |s| s.text_color(theme.text_primary))
+                    }),
+            )
+            .when(active, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(2.0))
+                        .top(px(7.0))
+                        .h(px(14.0))
+                        .w(px(2.0))
+                        .rounded_full()
+                        .bg(theme.accent),
+                )
+            })
+    };
+
+    div()
+        .id("inspector-tool-rail")
+        .w(px(crate::gantt::INSPECTOR_RAIL_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .bg(theme.sidebar)
+        .border_l_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(6.0))
+        .gap(px(4.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(rail_button(
+            "rail-project",
+            "inspector-project.svg",
+            "项目详情",
+            InspectorTab::Project,
+            cx,
+        ))
+        .child(rail_button(
+            "rail-task",
+            "inspector-task.svg",
+            "任务详情",
+            InspectorTab::Task,
+            cx,
+        ))
+        .into_any_element()
+}
+
+pub(crate) fn render_inspector_resize_handle(
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement {
+    div()
+        .id("inspector-resize-handle")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .w(px(6.0))
+        .cursor_col_resize()
+        .hover(move |s| s.bg(theme.accent.opacity(0.35)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                let start_x: f32 = event.position.x.into();
+                this.start_inspector_resize(start_x, cx);
+            }),
+        )
+}
+
+pub(crate) const NOTES_HARD_MIN_H: f32 = 88.0;
+pub(crate) const NOTES_HARD_MAX_H: f32 = 1600.0;
+const INSPECTOR_FOOTER_H: f32 = 40.0;
+
+/// Computes `(min_h, max_h)` for the inline Markdown notes box: `min_h` fills
+/// remaining viewport space without leaving a bottom void, while `max_h` lets
+/// the user freely drag the notes box taller as needed.
+pub(crate) fn compute_notes_height_bounds(
+    body_viewport_h: f32,
+    other_sections_h: f32,
+) -> (f32, f32) {
+    let fit_h = (body_viewport_h - other_sections_h).max(NOTES_HARD_MIN_H);
+    let min_h = fit_h.min(NOTES_HARD_MAX_H);
+    (min_h, NOTES_HARD_MAX_H)
+}
+
+pub(crate) fn render_save_feedback(view: &WorkspaceView, theme: Theme) -> Div {
+    if !view.inspector_save_feedback_visible {
+        return div();
+    }
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .size(px(5.0))
+                .rounded_full()
+                .bg(theme.success.opacity(0.85)),
+        )
+        .child(
+            div()
+                .text_size(theme.font_px(11.0))
+                .text_color(theme.text_muted)
+                .child("已自动保存"),
+        )
+}
+
+pub(crate) fn render_inspector(
+    view: &mut WorkspaceView,
+    window: &mut Window,
+    theme: Theme,
+    _mode: InspectorMode,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let Some(tab) = view.inspector_tab else {
+        return div();
+    };
+    let window_h: f32 = window.viewport_size().height.into();
+    let status_banner_h = if view.status_message.is_some() {
+        34.0
+    } else {
+        0.0
+    };
+    // Toolbar (52px) + optional status banner + fixed footer (40px) + body vertical padding (24px).
+    let body_viewport_h =
+        (window_h - 52.0 - status_banner_h - INSPECTOR_FOOTER_H - 24.0).max(180.0);
+    let (body, footer, needs_scroll) = match tab {
+        InspectorTab::Project => render_project_panel(view, window, body_viewport_h, theme, cx),
+        InspectorTab::Task => render_task_panel(view, window, body_viewport_h, theme, cx),
+    };
+    let drawer_bg = if theme.is_dark {
+        theme.sidebar.blend(gpui::white().opacity(0.025))
+    } else {
+        theme.sidebar
+    };
+    let mut body_container = div()
+        .id("inspector-body")
+        .flex_1()
+        .min_h_0()
+        .px_4()
+        .py_3()
+        .flex()
+        .flex_col();
+    body_container = if needs_scroll {
+        body_container.overflow_y_scroll()
+    } else {
+        body_container.overflow_hidden()
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(drawer_bg)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, window, cx| {
+                cx.stop_propagation();
+                this.clear_all_popovers();
+                this.close_assignee_picker(cx);
+                this.inspector_color_picker_open = false;
+                this.inspector_group_picker_open = false;
+                if this.markdown_edit.is_some() {
+                    this.commit_markdown_edit(cx);
+                }
+                this.commit_or_cancel_release_draft(cx);
+                this.commit_or_cancel_link_draft(cx);
+                window.focus(&this.focus_handle, cx);
+            }),
+        )
+        .child(body_container.child(body))
+        .when_some(footer, |el, footer_content| {
+            el.child(
+                div()
+                    .h(px(INSPECTOR_FOOTER_H))
+                    .flex_shrink_0()
+                    .px_4()
+                    .border_t_1()
+                    .border_color(theme.grid_line)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(footer_content),
+            )
+        })
+}
+
+pub(crate) fn render_inspector_close_button(
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id("inspector-close-btn")
+        .size(px(22.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .text_size(theme.font_px(14.0))
+        .text_color(theme.text_muted)
+        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, window, cx| {
+                cx.stop_propagation();
+                this.close_inspector_drawer(cx);
+                window.focus(&this.focus_handle, cx);
+            }),
+        )
+        .child("×")
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_inline_markdown_section(
+    view: &mut WorkspaceView,
+    target: MarkdownTarget,
+    source: &str,
+    placeholder: &'static str,
+    notes_bounds: (f32, f32),
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let editing = view
+        .markdown_edit
+        .as_ref()
+        .is_some_and(|edit| edit.target == target);
+    let (min_h, max_h) = notes_bounds;
+    view.inspector_notes_bounds = (min_h, max_h);
+    let height = if view.inspector_desc_resized {
+        view.inspector_desc_height.clamp(min_h, max_h)
+    } else {
+        min_h
+    };
+    let is_resizing = view.resizing_inspector_desc_height().is_some();
+    let (id_prefix, task_id, entity_key) = match target {
+        MarkdownTarget::Project(project_id) => (
+            "project-desc",
+            None,
+            crate::markdown::MarkdownEntityKey::Project(project_id),
+        ),
+        MarkdownTarget::Task(task_id) => (
+            "task-desc",
+            Some(task_id),
+            crate::markdown::MarkdownEntityKey::Task(task_id),
+        ),
+    };
+
+    let content: gpui::AnyElement = if editing {
+        if let Some(edit) = view.markdown_edit.as_ref() {
+            div()
+                .size_full()
+                .p_2()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
+                )
+                .child(edit.input.clone())
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        }
+    } else if source.trim().is_empty() {
+        div()
+            .id((id_prefix, 1_u64))
+            .size_full()
+            .p_2p5()
+            .cursor_text()
+            .text_size(theme.font_px(12.5))
+            .text_color(theme.text_muted)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.start_markdown_edit(target, window, cx);
+                }),
+            )
+            .child(placeholder)
+            .into_any_element()
+    } else {
+        let rendered =
+            crate::markdown::render_markdown(view, task_id, source, entity_key, theme, cx);
+        div()
+            .id((id_prefix, 2_u64))
+            .size_full()
+            .overflow_y_scroll()
+            .p_2p5()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.start_markdown_edit(target, window, cx);
+                }),
+            )
+            .child(rendered)
+            .into_any_element()
+    };
+
+    let action_btn = if editing {
+        div()
+            .id((id_prefix, 3_u64))
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_size(theme.font_px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.accent_text)
+            .hover(move |s| s.bg(theme.surface_hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.commit_markdown_edit(cx);
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .child("完成")
+    } else {
+        div()
+            .id((id_prefix, 4_u64))
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_size(theme.font_px(11.5))
+            .text_color(theme.text_muted)
+            .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.start_markdown_edit(target, window, cx);
+                }),
+            )
+            .child("编辑")
+    };
+
+    div()
+        .w_full()
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(theme.grid_line)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(theme.font_px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("备注"),
+                )
+                .child(action_btn),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(height))
+                        .rounded(px(8.0))
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(if editing {
+                            theme.accent
+                        } else {
+                            theme.grid_line
+                        })
+                        .overflow_hidden()
+                        .child(content),
+                )
+                .child(
+                    div()
+                        .id((id_prefix, 5_u64))
+                        .w_full()
+                        .h(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_ns_resize()
+                        .group("desc-resize-handle")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                let start_y: f32 = event.position.y.into();
+                                this.start_inspector_desc_resize(start_y, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(if is_resizing { 36.0 } else { 24.0 }))
+                                .h(px(if is_resizing { 2.5 } else { 2.0 }))
+                                .rounded_full()
+                                .bg(if is_resizing {
+                                    theme.accent
+                                } else {
+                                    theme.border.opacity(0.45)
+                                })
+                                .group_hover("desc-resize-handle", move |s| {
+                                    s.w(px(36.0)).h(px(2.5)).bg(theme.accent)
+                                }),
+                        ),
+                ),
+        )
+}
+
+/// 由项目任务空间链接与单据号拼接默认单据 URL。
+pub(crate) fn compose_task_space_url(base: &str, ticket: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    let ticket = ticket.trim().trim_start_matches('/');
+    if base.is_empty() || ticket.is_empty() {
+        return String::new();
+    }
+    format!("{base}/{ticket}")
+}
+
+impl WorkspaceView {
+    pub(crate) fn reset_project_inspector_transient_state(&mut self, cx: &mut Context<'_, Self>) {
+        self.inspector_project_name_error = None;
+        self.inspector_task_space_error = None;
+        self.inspector_error = None;
+        self.inspector_color_picker_open = false;
+        self.inspector_adding_release = false;
+        self.inspector_adding_member = false;
+        self.inspector_member_rename = None;
+        self.inspector_save_feedback_visible = false;
+        self.inspector_member_search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.inspector_project_name_input
+            .update(cx, |input, cx| input.set_error_highlight(false, cx));
+        self.inspector_project_task_space_input
+            .update(cx, |input, cx| input.set_error_highlight(false, cx));
+        if let Some(project) = self.selected_project().cloned() {
+            self.inspector_project_name_input
+                .update(cx, |input, cx| input.set_value(&project.name, cx));
+            self.inspector_project_version_input
+                .update(cx, |input, cx| {
+                    input.set_value(&project.current_version, cx);
+                });
+            self.inspector_project_task_space_input
+                .update(cx, |input, cx| input.set_value(&project.task_space_url, cx));
+        } else {
+            self.inspector_project_name_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            self.inspector_project_version_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            self.inspector_project_task_space_input
+                .update(cx, |input, cx| input.set_value("", cx));
+        }
+    }
+
+    pub(crate) fn toggle_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<'_, Self>) {
+        self.dismiss_inspector_transient_state(cx);
+        self.reset_project_inspector_transient_state(cx);
+        if self.inspector_tab == Some(tab) {
+            self.inspector_tab = None;
+        } else {
+            self.inspector_tab = Some(tab);
+            if tab == InspectorTab::Project {
+                self.scroll_releases_to_current_version(cx);
+            }
+        }
+        self.sync_inspector_inputs(cx);
+        self.persist_ui_state(cx);
+        self.schedule_timeline_scroll_clamp(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_inspector_save_feedback(&mut self, cx: &mut Context<'_, Self>) {
+        if self.inspector_tab.is_none() {
+            return;
+        }
+        self.inspector_save_feedback_seq = self.inspector_save_feedback_seq.wrapping_add(1);
+        let seq = self.inspector_save_feedback_seq;
+        self.inspector_save_feedback_visible = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.inspector_save_feedback_seq == seq && this.inspector_save_feedback_visible {
+                    this.inspector_save_feedback_visible = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn scroll_releases_to_current_version(&self, cx: &mut Context<'_, Self>) {
+        const ROW_STRIDE: f32 = 31.0; // 29px row + 2px gap_0p5
+        let anchor_idx =
+            release_list_anchor_index(&self.project_releases, flux_core::CivilDate::today());
+        #[allow(clippy::cast_precision_loss)]
+        let target_y = (anchor_idx as f32) * ROW_STRIDE;
+        let current_y = (-f32::from(self.inspector_releases_scroll.offset().y)).max(0.0);
+        // Already at the first row with anchor at index 0 — skip redundant scroll/re-render.
+        if anchor_idx == 0 && current_y < 0.5 {
+            return;
+        }
+        self.inspector_releases_scroll
+            .set_offset(point(px(0.0), px(-target_y)));
+        if anchor_idx == 0 {
+            return;
+        }
+        // Re-apply after the drawer finishes its first layout pass so GPUI's
+        // ScrollHandle has a non-zero max_offset when reopening a closed drawer.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(24))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.inspector_tab != Some(InspectorTab::Project) {
+                    return;
+                }
+                let latest_idx = release_list_anchor_index(
+                    &this.project_releases,
+                    flux_core::CivilDate::today(),
+                );
+                #[allow(clippy::cast_precision_loss)]
+                let desired_y = (latest_idx as f32) * ROW_STRIDE;
+                let max_scroll = f32::from(this.inspector_releases_scroll.max_offset().y).max(0.0);
+                let clamped_y = desired_y.min(max_scroll);
+                let now_y = (-f32::from(this.inspector_releases_scroll.offset().y)).max(0.0);
+                if (now_y - clamped_y).abs() > 0.5 {
+                    this.inspector_releases_scroll
+                        .set_offset(point(px(0.0), px(-clamped_y)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn schedule_timeline_scroll_clamp(&mut self, cx: &mut Context<'_, Self>) {
+        self.pending_timeline_scroll_clamp = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(24))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.pending_timeline_scroll_clamp {
+                    return;
+                }
+                this.pending_timeline_scroll_clamp = false;
+                let max_scroll = f32::from(this.timeline_h_scroll.max_offset().x).max(0.0);
+                let current = (-f32::from(this.timeline_h_scroll.offset().x)).max(0.0);
+                if current > max_scroll {
+                    this.timeline_h_scroll
+                        .set_offset(point(px(-max_scroll), px(0.0)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reset_task_link_draft(&mut self, cx: &mut Context<'_, Self>) {
+        self.inspector_link_title_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.inspector_link_url_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.inspector_link_edit_index = None;
+        self.inspector_link_url_manual = false;
+        self.inspector_link_error = None;
+        self.inspector_adding_link = false;
+        self.inspector_link_custom_mode = false;
+    }
+
+    pub(crate) fn sync_inspector_inputs(&mut self, cx: &mut Context<'_, Self>) {
+        if self.selected_task_id != self.last_synced_task_id {
+            self.last_synced_task_id = self.selected_task_id;
+            self.reset_task_link_draft(cx);
+            self.inspector_error = None;
+            self.inspector_group_picker_open = false;
+            self.inspector_desc_resized = false;
+        }
+        if let Some(project) = self.selected_project().cloned() {
+            set_input_if_changed_unfocused(&self.inspector_project_name_input, &project.name, cx);
+            set_input_if_changed_unfocused(
+                &self.inspector_project_version_input,
+                &project.current_version,
+                cx,
+            );
+            set_input_if_changed_unfocused(
+                &self.inspector_project_task_space_input,
+                &project.task_space_url,
+                cx,
+            );
+        }
+        if let Some(group_id) = self.selected_group_id
+            && let Some(group) = self.task_groups.iter().find(|group| group.id == group_id)
+        {
+            set_input_if_changed_unfocused(&self.inspector_group_name_input, &group.name, cx);
+        }
+        if let Some(task_id) = self.selected_task_id
+            && let Some(task) = self.tasks.iter().find(|task| task.id == task_id)
+        {
+            set_input_if_changed_unfocused(&self.inspector_task_title_input, &task.title, cx);
+        }
+    }
+
+    pub(crate) fn submit_task_title_from_inspector(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(task_id) = self.selected_task_id else {
+            return;
+        };
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let title = self
+            .inspector_task_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            self.inspector_error = Some("任务名称不能为空".into());
+            cx.notify();
+            return;
+        }
+        if title == task.title {
+            return;
+        }
+        self.inspector_error = None;
+        self.queue_task_patch(
+            task_id,
+            TaskPatch {
+                title: Some(title),
+                ..TaskPatch::default()
+            },
+            "编辑任务",
+            cx,
+        );
+    }
+
+    // ── Markdown editor lifecycle ─────────────────────────────────────────────
+
+    pub(crate) fn open_task_links_in_inspector(
+        &mut self,
+        task_id: TaskId,
+        expand_add: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.tasks.iter().any(|task| task.id == task_id) {
+            return;
+        }
+        self.clear_all_popovers();
+        self.selected_group_id = None;
+        self.selected_task_id = Some(task_id);
+        self.selected_task_ids = vec![task_id];
+        self.inspector_tab = Some(InspectorTab::Task);
+        self.sync_inspector_inputs(cx);
+        self.persist_ui_state(cx);
+        self.schedule_timeline_scroll_clamp(cx);
+        if expand_add {
+            self.inspector_adding_link = true;
+            self.inspector_link_custom_mode = false;
+            let handle = self.inspector_link_title_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_markdown_edit(
+        &mut self,
+        target: MarkdownTarget,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self
+            .markdown_edit
+            .as_ref()
+            .is_some_and(|edit| edit.target == target)
+        {
+            if let Some(edit) = self.markdown_edit.as_ref() {
+                let handle = edit.input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+            return;
+        }
+        if self.markdown_edit.is_some() {
+            self.commit_markdown_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.inspector_color_picker_open = false;
+        self.inspector_group_picker_open = false;
+        if self.inspector_adding_link || self.inspector_link_edit_index.is_some() {
+            self.reset_task_link_draft(cx);
+        }
+        let content = match target {
+            MarkdownTarget::Task(task_id) => self
+                .tasks
+                .iter()
+                .find(|task| task.id == task_id)
+                .map(|task| task.description.clone()),
+            MarkdownTarget::Project(project_id) => self
+                .projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .map(|project| project.description.clone()),
+        };
+        let Some(content) = content else {
+            return;
+        };
+        let placeholder = match target {
+            MarkdownTarget::Project(_) => "添加项目备注…",
+            MarkdownTarget::Task(_) => "添加备注…",
+        };
+        let input = cx.new(|cx| {
+            let mut input = MultilineInput::new(placeholder, cx);
+            input.set_value(content.clone(), cx);
+            input
+        });
+        let focus_handle = input.read(cx).focus_handle(cx);
+        let input_subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, event, window, cx| match event {
+                MultilineInputEvent::Changed => cx.notify(),
+                MultilineInputEvent::Submit => {
+                    this.commit_markdown_edit(cx);
+                    window.focus(&this.focus_handle, cx);
+                }
+                MultilineInputEvent::Cancel => {
+                    this.cancel_markdown_edit(cx);
+                    window.focus(&this.focus_handle, cx);
+                }
+            },
+        );
+        let blur_subscription = cx.on_blur(&focus_handle, window, move |this, _window, cx| {
+            let should_commit = this
+                .markdown_edit
+                .as_ref()
+                .is_some_and(|edit| edit.target == target && !edit.discarding);
+            if should_commit {
+                this.commit_markdown_edit(cx);
+            }
+        });
+        window.focus(&focus_handle, cx);
+        self.markdown_edit = Some(MarkdownEditState {
+            target,
+            input,
+            discarding: false,
+            _blur_subscription: blur_subscription,
+            _input_subscription: input_subscription,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_markdown_edit(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(edit) = self.markdown_edit.take() else {
+            return;
+        };
+        if edit.discarding {
+            cx.notify();
+            return;
+        }
+        let value = edit.input.read(cx).value().to_string();
+        match edit.target {
+            MarkdownTarget::Task(task_id) => {
+                let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+                    cx.notify();
+                    return;
+                };
+                if value != task.description {
+                    self.queue_task_patch(
+                        task_id,
+                        TaskPatch {
+                            description: Some(value),
+                            ..TaskPatch::default()
+                        },
+                        "编辑描述",
+                        cx,
+                    );
+                }
+            }
+            MarkdownTarget::Project(project_id) => {
+                let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned()
+                else {
+                    cx.notify();
+                    return;
+                };
+                if value != project.description {
+                    let payload = UpdateProject {
+                        name: project.name,
+                        description: value,
+                        color_hex: project.color_hex,
+                        current_version: project.current_version,
+                        task_space_url: project.task_space_url,
+                    };
+                    self.persist_project_update(project_id, payload, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_markdown_edit(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(edit) = self.markdown_edit.as_mut() {
+            edit.discarding = true;
+        }
+        self.markdown_edit = None;
+        cx.notify();
+    }
+
+    // ── Project panel actions ─────────────────────────────────────────────────
+
+    pub(crate) fn submit_project_info(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned() else {
+            return;
+        };
+        let name = self
+            .inspector_project_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.inspector_project_name_error = Some("项目名称不能为空".into());
+            self.inspector_project_name_input
+                .update(cx, |input, cx| input.set_error_highlight(true, cx));
+            cx.notify();
+            return;
+        }
+        self.inspector_project_name_error = None;
+        self.inspector_project_name_input
+            .update(cx, |input, cx| input.set_error_highlight(false, cx));
+        let current_version = self
+            .inspector_project_version_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let task_space_url = self
+            .inspector_project_task_space_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !task_space_url.is_empty() && flux_core::validate_external_url(&task_space_url).is_err()
+        {
+            self.inspector_task_space_error = Some("请输入有效的 http:// 或 https:// 链接".into());
+            self.inspector_project_task_space_input
+                .update(cx, |input, cx| input.set_error_highlight(true, cx));
+            cx.notify();
+            return;
+        }
+        self.inspector_task_space_error = None;
+        self.inspector_project_task_space_input
+            .update(cx, |input, cx| input.set_error_highlight(false, cx));
+        if name == project.name
+            && current_version == project.current_version
+            && task_space_url == project.task_space_url
+        {
+            return;
+        }
+        self.inspector_error = None;
+        self.persist_project_update(
+            project_id,
+            UpdateProject {
+                name,
+                description: project.description,
+                color_hex: project.color_hex,
+                current_version,
+                task_space_url,
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn set_project_color_from_inspector(
+        &mut self,
+        color_hex: u32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned() else {
+            return;
+        };
+        if project.color_hex == color_hex {
+            return;
+        }
+        self.persist_project_update(
+            project_id,
+            UpdateProject {
+                name: project.name,
+                description: project.description,
+                color_hex,
+                current_version: project.current_version,
+                task_space_url: project.task_space_url,
+            },
+            cx,
+        );
+    }
+
+    fn persist_project_update(
+        &mut self,
+        project_id: ProjectId,
+        payload: UpdateProject,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            project.name.clone_from(&payload.name);
+            project.description.clone_from(&payload.description);
+            project.color_hex = payload.color_hex;
+            project.current_version.clone_from(&payload.current_version);
+            project.task_space_url.clone_from(&payload.task_space_url);
+            self.project_meta_version = self.project_meta_version.wrapping_add(1);
+            self.bump_sidebar_version();
+        }
+        if self.project_update_in_flight {
+            self.pending_project_update = Some((project_id, payload));
+            cx.notify();
+            return;
+        }
+        self.project_update_in_flight = true;
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let updated = project_repo.update(project_id, &payload)?;
+                    let list = project_repo.list()?;
+                    Ok::<_, flux_storage::StorageError>((updated, list))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.project_update_in_flight = false;
+                if let Some((next_id, next_payload)) = this.pending_project_update.take() {
+                    this.persist_project_update(next_id, next_payload, cx);
+                    return;
+                }
+                match result {
+                    Ok((_updated, list)) => {
+                        this.projects = list;
+                        this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                        this.bump_sidebar_version();
+                        this.inspector_error = None;
+                        this.sync_inspector_inputs(cx);
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to update project");
+                        this.inspector_error = Some("更新项目失败，请重试".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn submit_new_member(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let name = self
+            .inspector_new_member_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return;
+        }
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    project_repo.add_member(project_id, &name)?;
+                    project_repo.list_members(project_id)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(members) => {
+                        if this.selected_project_id == Some(project_id) {
+                            this.project_members = members;
+                        }
+                        let input = this.inspector_new_member_input.clone();
+                        input.update(cx, |input, cx| input.set_value("", cx));
+                        this.inspector_adding_member = false;
+                        this.inspector_error = None;
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to add project member");
+                        this.inspector_error = Some("添加成员失败，请重试".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_member_rename(
+        &mut self,
+        member: &ProjectMember,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("成员姓名", cx);
+            input.set_value(member.name.clone(), cx);
+            input
+        });
+        let member_id = member.id;
+        let subscription =
+            cx.subscribe_in(
+                &input,
+                window,
+                move |this, _, event, _window, cx| match event {
+                    TextInputEvent::Submit => this.commit_member_rename(cx),
+                    TextInputEvent::Cancel => this.cancel_member_rename(cx),
+                    _ => {}
+                },
+            );
+        let focus_handle = input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        self.inspector_member_rename = Some(MemberRenameState {
+            member_id,
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_member_rename(&mut self, cx: &mut Context<'_, Self>) {
+        self.inspector_member_rename = None;
+        cx.notify();
+    }
+
+    pub(crate) fn commit_member_rename(&mut self, cx: &mut Context<'_, Self>) {
+        if self.task_write_in_flight || !self.task_write_queue.is_empty() {
+            self.inspector_error = Some("正在保存任务变更，请稍后重试".into());
+            cx.notify();
+            return;
+        }
+        let Some(rename) = self.inspector_member_rename.take() else {
+            return;
+        };
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let new_name = rename.input.read(cx).value().trim().to_string();
+        if new_name.is_empty() {
+            self.inspector_error = Some("成员姓名不能为空".into());
+            cx.notify();
+            return;
+        }
+        if !self.acquire_data_write_guard() {
+            return;
+        }
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    project_repo.rename_member(project_id, rename.member_id, &new_name)?;
+                    let members = project_repo.list_members(project_id)?;
+                    Ok::<_, flux_storage::StorageError>(members)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
+                match result {
+                    Ok(members) => {
+                        if this.selected_project_id == Some(project_id) {
+                            this.project_members = members;
+                            this.clear_undo_stack();
+                            this.resync_tasks_preserving_view(project_id, cx);
+                        }
+                        this.inspector_error = None;
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to rename project member");
+                        this.inspector_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_member_status(
+        &mut self,
+        member_id: i64,
+        status: MemberStatus,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    project_repo.set_member_status(project_id, member_id, status)?;
+                    project_repo.list_members(project_id)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(members) = result
+                    && this.selected_project_id == Some(project_id)
+                {
+                    this.project_members = members;
+                    this.trigger_inspector_save_feedback(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn commit_or_cancel_release_draft(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.inspector_adding_release {
+            return;
+        }
+        let version = self
+            .inspector_new_release_version_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if version.is_empty() || self.inspector_new_release_date.is_none() {
+            self.inspector_new_release_version_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            self.inspector_new_release_date = None;
+            self.inspector_adding_release = false;
+            self.inspector_error = None;
+            cx.notify();
+        } else {
+            self.submit_new_release(cx);
+        }
+    }
+
+    pub(crate) fn commit_or_cancel_link_draft(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.inspector_adding_link && self.inspector_link_edit_index.is_none() {
+            return;
+        }
+        let task_space_url = self.selected_project_task_space_url();
+        let has_valid_space =
+            !task_space_url.is_empty() && flux_core::validate_external_url(&task_space_url).is_ok();
+        let single_line_mode = has_valid_space
+            && !self.inspector_link_custom_mode
+            && self.inspector_link_edit_index.is_none();
+        let raw_title = self
+            .inspector_link_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let raw_url = self
+            .inspector_link_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if single_line_mode {
+            if raw_title.is_empty() {
+                self.reset_task_link_draft(cx);
+            } else {
+                self.submit_link_from_inspector(cx);
+            }
+        } else if raw_url.is_empty() {
+            self.reset_task_link_draft(cx);
+        } else {
+            self.submit_link_from_inspector(cx);
+        }
+    }
+
+    pub(crate) fn submit_new_release(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let version = self
+            .inspector_new_release_version_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if version.is_empty() {
+            self.inspector_error = Some("版本号不能为空".into());
+            cx.notify();
+            return;
+        }
+        let release_date = self.inspector_new_release_date;
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    project_repo.create_release(project_id, &version, release_date)?;
+                    Ok::<_, flux_storage::StorageError>(())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        let input = this.inspector_new_release_version_input.clone();
+                        input.update(cx, |input, cx| input.set_value("", cx));
+                        this.inspector_new_release_date = None;
+                        this.inspector_adding_release = false;
+                        this.inspector_error = None;
+                        this.refresh_project_releases_for(project_id, cx);
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    Err(err) => {
+                        this.inspector_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_project_release(
+        &mut self,
+        release_id: ProjectReleaseId,
+        released: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some(release) = self
+            .project_releases
+            .iter()
+            .find(|item| item.id == release_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.persist_release_update(
+            project_id,
+            release_id,
+            &release.version,
+            release.release_date,
+            released,
+            cx,
+        );
+    }
+
+    pub(crate) fn update_project_release_date(
+        &mut self,
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+        release_date: Option<CivilDate>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.selected_project_id != Some(project_id) {
+            return;
+        }
+        let Some(release) = self
+            .project_releases
+            .iter()
+            .find(|item| item.id == release_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.persist_release_update(
+            project_id,
+            release_id,
+            &release.version,
+            release_date,
+            release.released,
+            cx,
+        );
+    }
+
+    fn persist_release_update(
+        &mut self,
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+        version: &str,
+        release_date: Option<CivilDate>,
+        released: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project_repo = self.project_repo.clone();
+        let version = version.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    project_repo.update_release(
+                        project_id,
+                        release_id,
+                        &version,
+                        release_date,
+                        released,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.inspector_error = None;
+                        this.refresh_project_releases_for(project_id, cx);
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    Err(err) => {
+                        this.inspector_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_project_release(
+        &mut self,
+        release_id: ProjectReleaseId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let project_repo = self.project_repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { project_repo.delete_release(project_id, release_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if this.active_date_picker().is_some_and(|picker| {
+                            picker.target
+                                == DatePickerTarget::ProjectRelease {
+                                    project_id,
+                                    release_id,
+                                }
+                        }) {
+                            this.set_active_date_picker(None);
+                        }
+                        this.inspector_error = None;
+                        this.refresh_project_releases_for(project_id, cx);
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    Err(err) => {
+                        this.inspector_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ── Task panel actions ────────────────────────────────────────────────────
+
+    pub(crate) fn submit_group_rename_from_inspector(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(group_id) = self.selected_group_id else {
+            return;
+        };
+        let new_name = self
+            .inspector_group_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.rename_group_guarded(group_id, new_name, cx);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn submit_link_from_inspector(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(task_id) = self.selected_task_id else {
+            return;
+        };
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        if task.links_raw_corrupted.is_some() {
+            self.inspector_link_error = Some("关联单据数据损坏，已锁定为只读".into());
+            cx.notify();
+            return;
+        }
+        let task_space_url = self.selected_project_task_space_url();
+        let has_valid_space =
+            !task_space_url.is_empty() && flux_core::validate_external_url(&task_space_url).is_ok();
+        let single_line_mode = has_valid_space
+            && !self.inspector_link_custom_mode
+            && self.inspector_link_edit_index.is_none();
+
+        let (title, url) = if single_line_mode {
+            let raw = self
+                .inspector_link_title_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                self.inspector_link_error = Some("请输入单号或链接".into());
+                cx.notify();
+                return;
+            }
+            let lower = raw.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                match flux_core::validate_external_url(&raw) {
+                    Ok(valid_url) => (flux_core::derive_link_title(&valid_url), valid_url),
+                    Err(err) => {
+                        self.inspector_link_error = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                let composed = compose_task_space_url(&task_space_url, &raw);
+                match flux_core::validate_external_url(&composed) {
+                    Ok(valid_url) => (raw, valid_url),
+                    Err(err) => {
+                        self.inspector_link_error = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        } else {
+            let raw_title = self
+                .inspector_link_title_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            let raw_url = self.inspector_link_url_input.read(cx).value().to_string();
+            let valid_url = match flux_core::validate_external_url(&raw_url) {
+                Ok(url) => url,
+                Err(err) => {
+                    self.inspector_link_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let title = if raw_title.is_empty() {
+                flux_core::derive_link_title(&valid_url)
+            } else {
+                raw_title
+            };
+            (title, valid_url)
+        };
+
+        let mut links = task.links;
+        let link = flux_core::TaskLink { title, url };
+        if let Some(index) = self.inspector_link_edit_index {
+            if index >= links.len() {
+                self.inspector_link_error = Some("要编辑的单据不存在".into());
+                cx.notify();
+                return;
+            }
+            links[index] = link;
+        } else {
+            if links.len() >= flux_core::MAX_TASK_LINKS {
+                self.inspector_link_error = Some(format!(
+                    "单个任务最多关联 {} 条单据",
+                    flux_core::MAX_TASK_LINKS
+                ));
+                cx.notify();
+                return;
+            }
+            links.push(link);
+        }
+        self.reset_task_link_draft(cx);
+        self.queue_task_patch(
+            task_id,
+            TaskPatch {
+                links: Some(links),
+                ..TaskPatch::default()
+            },
+            "编辑关联单据",
+            cx,
+        );
+    }
+
+    pub(crate) fn start_task_link_edit(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(task_id) = self.selected_task_id else {
+            return;
+        };
+        let Some(link) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .and_then(|task| task.links.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let base = self.selected_project_task_space_url();
+        let expected = compose_task_space_url(&base, &link.title);
+        self.inspector_link_url_manual = link.url != expected;
+        self.inspector_link_title_input
+            .update(cx, |input, cx| input.set_value(link.title, cx));
+        self.inspector_link_url_input
+            .update(cx, |input, cx| input.set_value(link.url, cx));
+        self.inspector_link_edit_index = Some(index);
+        self.inspector_adding_link = true;
+        self.inspector_link_custom_mode = true;
+        self.inspector_link_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_task_link_edit(&mut self, cx: &mut Context<'_, Self>) {
+        self.reset_task_link_draft(cx);
+        cx.notify();
+    }
+
+    fn selected_project_task_space_url(&self) -> String {
+        self.selected_project()
+            .map_or_else(String::new, |project| project.task_space_url.clone())
+    }
+
+    /// 当用户输入单据名称/单号且未手动改写过 URL 时，自动按项目任务空间拼接 URL。
+    pub(crate) fn sync_link_url_from_title(&mut self, cx: &mut Context<'_, Self>) {
+        if self.inspector_link_url_manual {
+            return;
+        }
+        let ticket = self.inspector_link_title_input.read(cx).value().to_string();
+        let expected = compose_task_space_url(&self.selected_project_task_space_url(), &ticket);
+        if self.inspector_link_url_input.read(cx).value() != expected {
+            self.inspector_link_url_input
+                .update(cx, |input, cx| input.set_value(expected, cx));
+        }
+    }
+
+    /// 记录用户是否手动覆盖了自动拼接的 URL；清空 URL 时恢复自动模式。
+    pub(crate) fn note_link_url_edited(&mut self, cx: &mut Context<'_, Self>) {
+        let ticket = self.inspector_link_title_input.read(cx).value().to_string();
+        let expected = compose_task_space_url(&self.selected_project_task_space_url(), &ticket);
+        let current = self.inspector_link_url_input.read(cx).value().to_string();
+        self.inspector_link_url_manual = !current.is_empty() && current != expected;
+    }
+
+    pub(crate) fn delete_task_link(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(task_id) = self.selected_task_id else {
+            return;
+        };
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        if index >= task.links.len() {
+            return;
+        }
+        let mut links = task.links;
+        links.remove(index);
+        if self.inspector_link_edit_index == Some(index) {
+            self.cancel_task_link_edit(cx);
+        } else if let Some(edit_idx) = self.inspector_link_edit_index
+            && edit_idx > index
+        {
+            self.inspector_link_edit_index = Some(edit_idx - 1);
+        }
+        self.queue_task_patch(
+            task_id,
+            TaskPatch {
+                links: Some(links),
+                ..TaskPatch::default()
+            },
+            "删除关联单据",
+            cx,
+        );
+    }
+
+    pub(crate) fn move_task_to_group(
+        &mut self,
+        task_id: TaskId,
+        group_id: Option<flux_core::TaskGroupId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        if task.group_id == group_id {
+            return;
+        }
+        match group_id {
+            Some(group_id) => {
+                let target = self
+                    .tasks
+                    .iter()
+                    .rev()
+                    .find(|candidate| {
+                        candidate.group_id == Some(group_id) && candidate.id != task_id
+                    })
+                    .map(|candidate| candidate.id);
+                if let Some(target_id) = target {
+                    self.selected_task_ids = vec![task_id];
+                    self.selected_task_id = Some(task_id);
+                    self.move_tasks_to_target(&[task_id], target_id, true, cx);
+                }
+            }
+            None => {
+                self.remove_task_from_group(task_id, cx);
+            }
+        }
+    }
+
+    pub(crate) fn move_selected_tasks_to_group(
+        &mut self,
+        group_id: Option<flux_core::TaskGroupId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(group_id) = group_id else {
+            self.remove_selected_tasks_from_group(cx);
+            return;
+        };
+        let ids: Vec<TaskId> = self
+            .selected_task_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.tasks
+                    .iter()
+                    .find(|task| task.id == *id)
+                    .is_some_and(|task| task.group_id != Some(group_id))
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Some(target_id) = self
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| task.group_id == Some(group_id) && !ids.contains(&task.id))
+            .map(|task| task.id)
+        else {
+            return;
+        };
+        self.move_tasks_to_target(&ids, target_id, true, cx);
+    }
+
+    pub(crate) fn submit_batch_assignee_add(&mut self, cx: &mut Context<'_, Self>) {
+        let ids = self.selected_task_ids.clone();
+        if ids.is_empty() {
+            return;
+        }
+        let raw = self
+            .inspector_batch_assignee_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let additions = flux_core::parse_assignees(&raw);
+        if additions.is_empty() {
+            return;
+        }
+        let before = self.slices_for_tasks(&ids);
+        let after: Vec<TaskFieldSlice> = before
+            .iter()
+            .cloned()
+            .map(|mut slice| {
+                let mut assignees = slice.assignees;
+                for name in &additions {
+                    if !assignees
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(name))
+                    {
+                        assignees.push(name.clone());
+                    }
+                }
+                slice.assignees = normalize_assignees(&assignees);
+                slice
+            })
+            .collect();
+        self.inspector_batch_assignee_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.apply_batch_slices(before, after, "批量追加负责人", cx);
+    }
+
+    pub(crate) fn batch_remove_common_assignee(&mut self, name: &str, cx: &mut Context<'_, Self>) {
+        let ids = self.selected_task_ids.clone();
+        if ids.is_empty() {
+            return;
+        }
+        let before = self.slices_for_tasks(&ids);
+        let after: Vec<TaskFieldSlice> = before
+            .iter()
+            .cloned()
+            .map(|mut slice| {
+                slice
+                    .assignees
+                    .retain(|existing| !existing.eq_ignore_ascii_case(name));
+                slice
+            })
+            .collect();
+        self.apply_batch_slices(before, after, "批量移除负责人", cx);
+    }
+
+    pub(crate) fn batch_set_priority(
+        &mut self,
+        priority: TaskPriority,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let ids = self.selected_task_ids.clone();
+        if ids.is_empty() {
+            return;
+        }
+        let before = self.slices_for_tasks(&ids);
+        let after: Vec<TaskFieldSlice> = before
+            .iter()
+            .cloned()
+            .map(|mut slice| {
+                slice.priority = priority;
+                slice
+            })
+            .collect();
+        self.apply_batch_slices(before, after, "批量修改优先级", cx);
+    }
+
+    pub(crate) fn submit_batch_shift(&mut self, cx: &mut Context<'_, Self>) {
+        let raw = self
+            .inspector_batch_shift_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Ok(delta) = raw.parse::<i64>() else {
+            self.inspector_error = Some("请输入整数天数".into());
+            cx.notify();
+            return;
+        };
+        if !(-365..=365).contains(&delta) {
+            self.inspector_error = Some("平移天数需在 -365 至 365 之间".into());
+            cx.notify();
+            return;
+        }
+        self.inspector_error = None;
+        self.inspector_batch_shift_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        let ids = if let Some(group_id) = self.selected_group_id {
+            self.tasks
+                .iter()
+                .filter(|task| task.group_id == Some(group_id))
+                .map(|task| task.id)
+                .collect()
+        } else {
+            self.selected_task_ids.clone()
+        };
+        if ids.is_empty() || delta == 0 {
+            return;
+        }
+        self.shift_tasks_schedule(&ids, delta, self.inspector_shift_workdays, cx);
+    }
+
+    pub(crate) fn shift_group_schedule(
+        &mut self,
+        group_id: flux_core::TaskGroupId,
+        delta: i64,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|task| task.group_id == Some(group_id))
+            .map(|task| task.id)
+            .collect();
+        if ids.is_empty() || delta == 0 {
+            return;
+        }
+        self.shift_tasks_schedule(&ids, delta, self.inspector_shift_workdays, cx);
+    }
+
+    pub(crate) fn shift_tasks_schedule(
+        &mut self,
+        ids: &[TaskId],
+        delta: i64,
+        workdays: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let before = self.slices_for_tasks(ids);
+        let mut after = Vec::with_capacity(before.len());
+        for slice in &before {
+            let Some(task) = self.tasks.iter().find(|task| task.id == slice.task_id) else {
+                continue;
+            };
+            let scope = WorkScope::task(task.project_id, task.id);
+            let mut next = slice.clone();
+            if workdays {
+                let duration = self
+                    .calendar
+                    .workdays_inclusive(task.start_date, task.end_date.max(task.start_date), scope)
+                    .max(1);
+                let new_start = self.calendar.shift_workdays(task.start_date, delta, scope);
+                let new_end = self
+                    .calendar
+                    .shift_workdays(new_start, duration.saturating_sub(1), scope)
+                    .max(new_start);
+                next.start_date = new_start;
+                next.end_date = new_end;
+                next.expected_launch_date = task
+                    .expected_launch_date
+                    .map(|date| self.calendar.shift_workdays(date, delta, scope));
+                next.stage_planned_ends = task
+                    .stages
+                    .iter()
+                    .map(|stage| {
+                        if stage.skipped || stage.completed_at.is_some() {
+                            (stage.id, stage.planned_end)
+                        } else {
+                            let shifted = stage
+                                .planned_end
+                                .map(|date| self.calendar.shift_workdays(date, delta, scope));
+                            let clamped = match (shifted, stage.started_date()) {
+                                (Some(date), Some(started)) => Some(date.max(started)),
+                                (date, _) => date,
+                            };
+                            (stage.id, clamped)
+                        }
+                    })
+                    .collect();
+            } else {
+                next.start_date = task.start_date.add_days(delta);
+                next.end_date = task.end_date.add_days(delta).max(next.start_date);
+                next.expected_launch_date = task.expected_launch_date.map(|d| d.add_days(delta));
+                next.stage_planned_ends = task
+                    .stages
+                    .iter()
+                    .map(|stage| {
+                        if stage.skipped || stage.completed_at.is_some() {
+                            (stage.id, stage.planned_end)
+                        } else {
+                            let shifted = stage.planned_end.map(|date| date.add_days(delta));
+                            let clamped = match (shifted, stage.started_date()) {
+                                (Some(date), Some(started)) => Some(date.max(started)),
+                                (date, _) => date,
+                            };
+                            (stage.id, clamped)
+                        }
+                    })
+                    .collect();
+            }
+            after.push(next);
+        }
+        self.apply_batch_slices(before, after, "平移排期", cx);
+    }
+
+    pub(crate) fn slices_for_tasks(&self, ids: &[TaskId]) -> Vec<TaskFieldSlice> {
+        ids.iter()
+            .filter_map(|id| self.tasks.iter().find(|task| task.id == *id))
+            .map(TaskFieldSlice::from_task)
+            .collect()
+    }
+
+    fn apply_batch_slices(
+        &mut self,
+        before: Vec<TaskFieldSlice>,
+        after: Vec<TaskFieldSlice>,
+        label: &'static str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        if before.is_empty() || before == after || !self.acquire_data_write_guard() {
+            return;
+        }
+        self.apply_field_slices_locally(&after, cx);
+        let task_repo = self.task_repo.clone();
+        let after_bg = after.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { task_repo.apply_batch_task_fields(project_id, &after_bg) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.push_undo(
+                            label,
+                            crate::workspace::UndoOp::BatchTaskFields { before, after },
+                        );
+                        this.status_message = None;
+                        this.refresh_project_members_for(project_id, cx);
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to apply batch task changes");
+                        this.status_message = Some("批量更新失败，请重试".into());
+                        this.resync_tasks_preserving_view(project_id, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_field_slices_locally(
+        &mut self,
+        slices: &[TaskFieldSlice],
+        _cx: &mut Context<'_, Self>,
+    ) {
+        for slice in slices {
+            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == slice.task_id) {
+                task.priority = slice.priority;
+                task.assignees.clone_from(&slice.assignees);
+                task.start_date = slice.start_date;
+                task.end_date = slice.end_date;
+                task.expected_launch_date = slice.expected_launch_date;
+                for (stage_id, planned_end) in &slice.stage_planned_ends {
+                    if let Some(stage) = task.stages.iter_mut().find(|stage| stage.id == *stage_id)
+                    {
+                        stage.planned_end = *planned_end;
+                    }
+                }
+                if let Some(milestone) = task
+                    .milestones
+                    .iter_mut()
+                    .find(|milestone| milestone.key == MilestoneKey::Release)
+                {
+                    milestone.planned_date = slice.expected_launch_date;
+                }
+            }
+        }
+        self.bump_tasks_version();
+        self.adapt_timeline_window();
+        if let Some(project_id) = self.selected_project_id {
+            self.project_summaries
+                .insert(project_id, crate::workspace::summarize_tasks(&self.tasks));
+        }
+        self.bump_sidebar_version();
+    }
+
+    pub(crate) fn open_release_date_picker(
+        &mut self,
+        release_id: ProjectReleaseId,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.open_project_release_date_picker(release_id, position, cx);
+    }
+}
+
+fn set_input_if_changed_unfocused(
+    input: &Entity<TextInput>,
+    value: &str,
+    cx: &mut Context<'_, WorkspaceView>,
+) {
+    let state = input.read(cx);
+    if !state.is_focused_cached() && state.value() != value {
+        input.update(cx, |input, cx| input.set_value(value, cx));
+    }
+}
+
+/// Picks the initial top row index for the project releases list: the most
+/// recent past (or today's) release (`release_date <= today`), falling back to
+/// `0` when all planned releases are in the future or undated.
+pub(crate) fn release_list_anchor_index(
+    releases: &[flux_core::ProjectRelease],
+    today: flux_core::CivilDate,
+) -> usize {
+    releases
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, release)| {
+            release
+                .release_date
+                .filter(|&date| date <= today)
+                .map(|date| (idx, date))
+        })
+        .max_by_key(|&(idx, date)| (date, idx))
+        .map_or(0, |(idx, _)| idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        NOTES_HARD_MAX_H, NOTES_HARD_MIN_H, compose_task_space_url, compute_notes_height_bounds,
+        release_list_anchor_index,
+    };
+
+    #[test]
+    fn notes_height_bounds_fill_viewport_and_clamp_safely() {
+        // Plenty of room: fit_h = 700 - 460 = 240, max_h stays open up to NOTES_HARD_MAX_H.
+        let (min_h, max_h) = compute_notes_height_bounds(700.0, 460.0);
+        assert!((min_h - 240.0).abs() < f32::EPSILON);
+        assert!((max_h - NOTES_HARD_MAX_H).abs() < f32::EPSILON);
+
+        // Small viewport where other sections already exceed viewport: falls back to hard min 88px.
+        let (min_small, max_small) = compute_notes_height_bounds(360.0, 500.0);
+        assert!((min_small - NOTES_HARD_MIN_H).abs() < f32::EPSILON);
+        assert!((max_small - NOTES_HARD_MAX_H).abs() < f32::EPSILON);
+
+        // Huge viewport clamps min_h at hard max.
+        let (min_huge, max_huge) = compute_notes_height_bounds(2400.0, 200.0);
+        assert!((min_huge - NOTES_HARD_MAX_H).abs() < f32::EPSILON);
+        assert!((max_huge - NOTES_HARD_MAX_H).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn composes_task_space_url_without_duplicate_slashes() {
+        assert_eq!(
+            compose_task_space_url("https://jira.example.com/browse/", " PROJ-123 "),
+            "https://jira.example.com/browse/PROJ-123"
+        );
+        assert_eq!(
+            compose_task_space_url("https://jira.example.com/browse", "/PROJ-123"),
+            "https://jira.example.com/browse/PROJ-123"
+        );
+        assert_eq!(compose_task_space_url("", "PROJ-123"), "");
+        assert_eq!(compose_task_space_url("https://jira.example.com", "  "), "");
+    }
+
+    #[test]
+    fn release_list_anchors_at_latest_past_or_today_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let today = flux_core::CivilDate::new(2026, 12, 18).ok_or("valid date")?;
+        let make = |id: i64, ver: &str, date: Option<(i32, u8, u8)>| flux_core::ProjectRelease {
+            id: flux_core::ProjectReleaseId(id),
+            project_id: flux_core::ProjectId(1),
+            version: ver.into(),
+            release_date: date.and_then(|(y, m, d)| flux_core::CivilDate::new(y, m, d)),
+            released: false,
+        };
+        let releases = vec![
+            make(1, "1.0.0", Some((2026, 10, 1))),
+            make(2, "1.1.0", Some((2026, 11, 15))),
+            make(3, "1.2.0", Some((2026, 12, 10))),
+            make(4, "1.3.0", Some((2026, 12, 25))),
+            make(5, "1.4.0", None),
+        ];
+        assert_eq!(release_list_anchor_index(&releases, today), 2);
+
+        let future_only = vec![
+            make(4, "1.3.0", Some((2026, 12, 25))),
+            make(5, "1.4.0", None),
+        ];
+        assert_eq!(release_list_anchor_index(&future_only, today), 0);
+        Ok(())
+    }
+}

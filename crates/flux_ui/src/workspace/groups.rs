@@ -29,7 +29,7 @@ impl WorkspaceView {
             self.commit_group_name_edit(cx);
         }
         self.clear_all_popovers();
-        self.clear_task_selection();
+        self.clear_task_selection(cx);
         self.set_group_context_menu(Some(GroupContextMenu { group_id, position }));
         cx.notify();
     }
@@ -60,6 +60,9 @@ impl WorkspaceView {
             .map(|t| t.id)
             .collect();
         if member_ids.len() < 2 {
+            return;
+        }
+        if !self.acquire_data_write_guard() {
             return;
         }
         self.clear_all_popovers();
@@ -112,6 +115,7 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -147,7 +151,7 @@ impl WorkspaceView {
             self.commit_cell_edit(cx);
         }
         self.clear_all_popovers();
-        self.clear_task_selection();
+        self.clear_task_selection(cx);
         let current_name = self
             .task_groups
             .iter()
@@ -159,13 +163,16 @@ impl WorkspaceView {
             ti
         });
         let focus_handle = input.read(cx).focus_handle(cx);
-        let sub = cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             TextInputEvent::Submit | TextInputEvent::NextField | TextInputEvent::PrevField => {
                 this.commit_group_name_edit(cx);
+                window.focus(&this.focus_handle, cx);
             }
             TextInputEvent::Cancel => {
                 this.cancel_group_name_edit(cx);
+                window.focus(&this.focus_handle, cx);
             }
+            _ => {}
         });
         window.focus(&focus_handle, cx);
         self.set_group_name_edit(Some(GroupNameEditState {
@@ -177,11 +184,26 @@ impl WorkspaceView {
     }
 
     pub(crate) fn commit_group_name_edit(&mut self, cx: &mut Context<'_, Self>) {
+        if self.undo_stack.is_in_flight() {
+            return;
+        }
         let Some(edit) = self.take_group_name_edit() else {
             return;
         };
         let group_id = edit.group_id;
         let new_name = edit.input.read(cx).value().trim().to_string();
+        self.rename_group_guarded(group_id, new_name, cx);
+    }
+
+    pub(crate) fn rename_group_guarded(
+        &mut self,
+        group_id: TaskGroupId,
+        new_name: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.undo_stack.is_in_flight() {
+            return;
+        }
         let Some(previous) = self.task_groups.iter().find(|g| g.id == group_id).cloned() else {
             cx.notify();
             return;
@@ -190,10 +212,15 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
             group.name.clone_from(&new_name);
         }
         self.bump_filter_version();
+        self.bump_tasks_version();
+        self.sync_inspector_inputs(cx);
         let project_id = self.selected_project_id;
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
@@ -205,7 +232,8 @@ impl WorkspaceView {
             match result {
                 Ok(updated) => {
                     let _ = this.update(cx, |this, cx| {
-                        if this.tasks_epoch != epoch {
+                        this.release_data_write_guard();
+                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
                             return;
                         }
                         this.push_undo(
@@ -218,13 +246,16 @@ impl WorkspaceView {
                                 after_color: updated.color_hex,
                             },
                         );
+                        this.sync_inspector_inputs(cx);
+                        this.trigger_inspector_save_feedback(cx);
                         cx.notify();
                     });
                 }
                 Err(err) => {
                     error!(error = %err, "failed to rename task group");
                     let _ = this.update(cx, |this, cx| {
-                        if this.tasks_epoch != epoch {
+                        this.release_data_write_guard();
+                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
                             return;
                         }
                         this.status_message = Some("更新分组名称失败，请重试".into());
@@ -252,11 +283,15 @@ impl WorkspaceView {
         color_hex: u32,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         self.clear_all_popovers();
         let previous = self.task_groups.iter().find(|g| g.id == group_id).cloned();
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
             group.color_hex = color_hex;
         }
+        self.bump_tasks_version();
         let project_id = self.selected_project_id;
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
@@ -268,6 +303,7 @@ impl WorkspaceView {
             match result {
                 Ok(updated) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.release_data_write_guard();
                         if this.tasks_epoch != epoch {
                             return;
                         }
@@ -291,6 +327,7 @@ impl WorkspaceView {
                 Err(err) => {
                     error!(error = %err, "failed to update task group color");
                     let _ = this.update(cx, |this, cx| {
+                        this.release_data_write_guard();
                         if this.tasks_epoch != epoch {
                             return;
                         }
@@ -308,6 +345,9 @@ impl WorkspaceView {
     }
 
     pub(crate) fn dissolve_group(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         self.clear_all_popovers();
         if self
             .group_name_edit()
@@ -322,6 +362,12 @@ impl WorkspaceView {
                 task.group_id = None;
             }
         }
+        if self.selected_group_id == Some(group_id) {
+            self.selected_group_id = None;
+        }
+        self.bump_filter_version();
+        self.bump_tasks_version();
+        self.sync_inspector_inputs(cx);
         let project_id = self.selected_project_id;
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
@@ -333,6 +379,7 @@ impl WorkspaceView {
             match result {
                 Ok(()) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.release_data_write_guard();
                         if this.tasks_epoch != epoch {
                             return;
                         }
@@ -343,6 +390,7 @@ impl WorkspaceView {
                 Err(err) => {
                     error!(error = %err, "failed to dissolve task group");
                     let _ = this.update(cx, |this, cx| {
+                        this.release_data_write_guard();
                         if this.tasks_epoch != epoch {
                             return;
                         }
@@ -397,6 +445,9 @@ impl WorkspaceView {
         if target_ids.is_empty() {
             return;
         }
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let shared_group = self
             .tasks
             .iter()
@@ -426,6 +477,8 @@ impl WorkspaceView {
 
         self.prune_small_groups_in_memory();
         self.selected_task_ids.clear();
+        self.bump_filter_version();
+        self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
         let epoch = self.next_tasks_epoch();
@@ -438,6 +491,7 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -469,6 +523,9 @@ impl WorkspaceView {
         let Some(old_group_id) = self.tasks[idx].group_id else {
             return;
         };
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         self.clear_all_popovers();
         let before_organization = self.capture_organization_snapshot();
 
@@ -482,6 +539,8 @@ impl WorkspaceView {
             .map_or(idx.min(self.tasks.len()), |last| last + 1);
         self.tasks.insert(insert_pos, task);
         self.prune_small_groups_in_memory();
+        self.bump_filter_version();
+        self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
         let epoch = self.next_tasks_epoch();
@@ -494,6 +553,7 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -525,6 +585,9 @@ impl WorkspaceView {
         insert_after: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.undo_stack.is_in_flight() {
+            return;
+        }
         if source_ids.is_empty() || source_ids.contains(&target_id) {
             return;
         }
@@ -535,6 +598,9 @@ impl WorkspaceView {
             return;
         };
         let target_group_id = target_task.group_id;
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let before_organization = self.capture_organization_snapshot();
 
         let mut moved = Vec::with_capacity(source_ids.len());
@@ -549,6 +615,7 @@ impl WorkspaceView {
         }
         if moved.is_empty() {
             self.tasks = remaining;
+            self.release_data_write_guard();
             return;
         }
         let base_idx = remaining
@@ -567,6 +634,8 @@ impl WorkspaceView {
         rebuilt.extend(remaining);
         self.tasks = rebuilt;
         self.prune_small_groups_in_memory();
+        self.bump_filter_version();
+        self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
         let epoch = self.next_tasks_epoch();
@@ -586,6 +655,7 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -620,6 +690,9 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let before_organization = self.capture_organization_snapshot();
         let mut moved = Vec::with_capacity(source_ids.len());
         let mut remaining = Vec::with_capacity(self.tasks.len());
@@ -633,12 +706,15 @@ impl WorkspaceView {
         }
         if moved.is_empty() {
             self.tasks = remaining;
+            self.release_data_write_guard();
             return;
         }
         let moved_ids: Vec<TaskId> = moved.iter().map(|t| t.id).collect();
         remaining.extend(moved);
         self.tasks = remaining;
         self.prune_small_groups_in_memory();
+        self.bump_filter_version();
+        self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
         let epoch = self.next_tasks_epoch();
@@ -656,6 +732,7 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -682,6 +759,9 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let before_organization = self.capture_organization_snapshot();
         let mut group_tasks = Vec::new();
         let mut others = Vec::with_capacity(self.tasks.len());
@@ -694,10 +774,12 @@ impl WorkspaceView {
         }
         if group_tasks.is_empty() {
             self.tasks = others;
+            self.release_data_write_guard();
             return;
         }
         others.extend(group_tasks);
         self.tasks = others;
+        self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
         let epoch = self.next_tasks_epoch();
@@ -708,6 +790,7 @@ impl WorkspaceView {
                 .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -753,6 +836,9 @@ impl WorkspaceView {
             .iter()
             .find(|t| t.id == target_task_id)
             .and_then(|t| t.group_id);
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let before_organization = self.capture_organization_snapshot();
 
         let mut group_tasks = Vec::new();
@@ -766,6 +852,7 @@ impl WorkspaceView {
         }
         if group_tasks.is_empty() {
             self.tasks = others;
+            self.release_data_write_guard();
             return;
         }
         let insert_pos = match target_group {
@@ -791,6 +878,7 @@ impl WorkspaceView {
         rebuilt.extend(group_tasks);
         rebuilt.extend(others);
         self.tasks = rebuilt;
+        self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
         let epoch = self.next_tasks_epoch();
@@ -801,6 +889,7 @@ impl WorkspaceView {
                 .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }

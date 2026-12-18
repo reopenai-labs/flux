@@ -1,12 +1,26 @@
 use crate::Theme;
 use crate::workspace::WorkspaceView;
 use flux_core::{
-    CalendarSpan, CivilDate, DayKind, Project, Task, TaskGroup, TaskId, WorkdayOverride,
+    CalendarSpan, CivilDate, DayKind, Project, ProjectRelease, Task, TaskGroup, TaskId,
+    WorkdayOverride,
 };
 use gpui::{
     Context, FontWeight, Hsla, IntoElement, Render, SharedString, Window, div, prelude::*, px, rgb,
 };
 use std::collections::HashMap;
+
+pub(crate) const INSPECTOR_RAIL_WIDTH: f32 = 36.0;
+pub(crate) const INSPECTOR_DRAWER_WIDTH: f32 = 340.0;
+pub(crate) const MIN_INSPECTOR_WIDTH: f32 = 280.0;
+pub(crate) const MAX_INSPECTOR_WIDTH: f32 = 640.0;
+pub(crate) const MIN_TIMELINE_WIDTH: f32 = 240.0;
+
+/// Clamps the inspector drawer width so the timeline and sidebar keep usable space.
+pub(crate) fn clamp_inspector_width(width: f32, viewport_width: f32, sidebar_reserved: f32) -> f32 {
+    let available = (viewport_width - sidebar_reserved - INSPECTOR_RAIL_WIDTH - 160.0).max(0.0);
+    let max = MAX_INSPECTOR_WIDTH.min(available).max(MIN_INSPECTOR_WIDTH);
+    width.clamp(MIN_INSPECTOR_WIDTH, max)
+}
 
 pub(super) const HEADER_HEIGHT: f32 = 46.0;
 
@@ -27,13 +41,8 @@ pub(super) const H_SCROLLBAR_HEIGHT: f32 = 14.0;
 /// Height of the macOS-style horizontal scrollbar track and thumb.
 pub(super) const H_SCROLLBAR_THUMB_HEIGHT: f32 = 8.0;
 
-pub(super) fn header_height_with_track(has_track: bool) -> f32 {
-    HEADER_HEIGHT
-        + if has_track {
-            MILESTONE_TRACK_HEIGHT
-        } else {
-            0.0
-        }
+pub(super) fn header_height_with_track(_has_track: bool) -> f32 {
+    HEADER_HEIGHT + MILESTONE_TRACK_HEIGHT
 }
 
 /// Horizontal padding between the date range edges and the outer capsule.
@@ -306,17 +315,20 @@ pub(super) fn timeline_date_at_x(
     timeline_start.add_days(offset)
 }
 
-pub(super) fn build_project_release_summary(project: &Project) -> Option<String> {
+pub(super) fn build_project_release_summary(
+    project: &Project,
+    upcoming: Option<&ProjectRelease>,
+) -> Option<String> {
     let cur = project.current_version.trim();
-    let nxt = project.next_version.trim();
+    let next = upcoming.map_or("", |release| release.version.trim());
     let mut parts = Vec::new();
-    match (cur.is_empty(), nxt.is_empty()) {
-        (false, false) => parts.push(format!("{cur} → {nxt}")),
+    match (cur.is_empty(), next.is_empty()) {
+        (false, false) => parts.push(format!("{cur} → {next}")),
         (false, true) => parts.push(format!("当前 {cur}")),
-        (true, false) => parts.push(format!("下版 {nxt}")),
+        (true, false) => parts.push(format!("下版 {next}")),
         (true, true) => {}
     }
-    if let Some(date) = project.next_release_date {
+    if let Some(date) = upcoming.and_then(|release| release.release_date) {
         parts.push(format!("预计发布 {}", date.format_iso()));
     }
     if parts.is_empty() {
@@ -324,6 +336,15 @@ pub(super) fn build_project_release_summary(project: &Project) -> Option<String>
     } else {
         Some(parts.join(" · "))
     }
+}
+
+/// Computes the exact rendered table-pane width (0 when calendar-only mode is active).
+pub(crate) fn compute_effective_pane_width(view: &WorkspaceView) -> f32 {
+    if view.calendar_only {
+        return 0.0;
+    }
+    let base_total = view.total_table_columns_width();
+    view.table_pane_width.min(base_total)
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -342,6 +363,7 @@ pub(super) struct TimelineRenderCtx<'a> {
     pub(super) timeline_start: CivilDate,
     pub(super) total_days: usize,
     pub(super) day_width: f32,
+    pub(super) timeline_viewport_width: f32,
     pub(super) today: CivilDate,
     pub(super) theme: Theme,
     pub(super) task_overrides: &'a HashMap<TaskId, Vec<usize>>,
@@ -355,4 +377,28 @@ pub(super) struct GanttBodyProps<'a> {
     pub(super) day_kinds: &'a [DayKind],
     pub(super) calendar_spans: &'a [CalendarSpan],
     pub(super) gantt_width: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        INSPECTOR_RAIL_WIDTH, MAX_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH, clamp_inspector_width,
+    };
+
+    #[test]
+    fn clamps_inspector_width_to_bounds_and_viewport() {
+        assert_eq!(clamp_inspector_width(340.0, 1400.0, 250.0), 340.0);
+        assert_eq!(
+            clamp_inspector_width(100.0, 1400.0, 250.0),
+            MIN_INSPECTOR_WIDTH
+        );
+        assert_eq!(
+            clamp_inspector_width(900.0, 1400.0, 250.0),
+            MAX_INSPECTOR_WIDTH
+        );
+        let narrow = clamp_inspector_width(600.0, 700.0, 0.0);
+        let expected_available = 700.0 - INSPECTOR_RAIL_WIDTH - 160.0;
+        assert!((narrow - expected_available).abs() < f32::EPSILON);
+        assert!(narrow >= MIN_INSPECTOR_WIDTH);
+    }
 }

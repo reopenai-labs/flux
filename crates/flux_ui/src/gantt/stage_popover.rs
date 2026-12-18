@@ -357,7 +357,7 @@ pub(super) fn render_stage_menu(
                 .snap_to_window_with_margin(px(8.0))
                 .child(render_stage_confirm_card(confirm, raw_id, theme, cx)),
         )
-        .with_priority(1);
+        .with_priority(2);
     }
     let pending = view.pending_stage_tasks.contains(&task_id);
     let actions = WorkspaceView::stage_popover_actions(task);
@@ -413,7 +413,7 @@ pub(super) fn render_stage_menu(
                 .snap_to_window_with_margin(px(8.0))
                 .child(panel),
         )
-        .with_priority(1);
+        .with_priority(2);
     }
 
     let current = task.current_stage();
@@ -938,7 +938,7 @@ pub(super) fn render_stage_menu(
             .snap_to_window_with_margin(px(8.0))
             .child(panel),
     )
-    .with_priority(1)
+    .with_priority(2)
 }
 
 fn has_jump_action(actions: &[StagePopoverAction], stage_id: StageId) -> bool {

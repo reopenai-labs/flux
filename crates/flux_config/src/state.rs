@@ -37,6 +37,9 @@ pub struct AppState {
     pub col_order: Option<[usize; 8]>,
     pub timeline_scale: Option<String>,
     pub calendar_only: Option<bool>,
+    pub inspector_tab: Option<String>,
+    pub inspector_width: Option<f32>,
+    pub inspector_desc_height: Option<f32>,
 }
 
 impl AppState {
@@ -88,6 +91,9 @@ mod tests {
                 height: 820.0,
             },
             last_project_id: Some(42),
+            inspector_tab: Some("task".into()),
+            inspector_width: Some(420.0),
+            inspector_desc_height: Some(180.0),
             ..Default::default()
         };
         state.save(&path)?;

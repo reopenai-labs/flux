@@ -645,7 +645,6 @@ mod tests {
             title: "Task".into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: CivilDate::from_epoch_days(0),
             end_date: CivilDate::from_epoch_days(5),
@@ -654,6 +653,9 @@ mod tests {
             group_id: None,
             stages,
             milestones,
+            description: String::new(),
+            links: Vec::new(),
+            links_raw_corrupted: None,
         }
     }
 

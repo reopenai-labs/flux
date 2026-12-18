@@ -26,4 +26,8 @@ pub enum StorageError {
     /// Corrupted or invalid value stored in a database column.
     #[error("invalid stored data: {0}")]
     InvalidData(String),
+
+    /// Optimistic concurrency conflict while applying a write.
+    #[error("write conflict: {0}")]
+    Conflict(String),
 }

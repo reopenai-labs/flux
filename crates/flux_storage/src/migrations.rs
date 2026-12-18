@@ -1,4 +1,6 @@
-use rusqlite_migration::{M, Migrations};
+use flux_core::{CivilDate, parse_assignees};
+use rusqlite::Transaction;
+use rusqlite_migration::{HookError, HookResult, M, Migrations};
 
 /// Returns the immutable, ordered list of SQLite schema migrations.
 ///
@@ -24,7 +26,170 @@ pub fn migrations() -> Migrations<'static> {
             "migrations/014_drop_unused_calendar_index.sql"
         )),
         M::up(include_str!("migrations/015_app_meta.sql")),
+        M::up_with_hook(
+            include_str!("migrations/016_inspector_and_metadata.sql"),
+            backfill_inspector_metadata,
+        ),
+        M::up(include_str!("migrations/017_project_task_space.sql")),
     ])
+}
+
+/// Backfills project releases, project members and task descriptions from legacy columns.
+fn backfill_inspector_metadata(tx: &Transaction<'_>) -> HookResult {
+    backfill_releases(tx)?;
+    backfill_members(tx)?;
+    backfill_descriptions(tx)?;
+    Ok(())
+}
+
+fn backfill_releases(tx: &Transaction<'_>) -> HookResult {
+    let mut stmt =
+        tx.prepare("SELECT id, next_version, next_release_date FROM projects ORDER BY id ASC")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let (project_id, next_version, next_release_date) = row?;
+        let version = next_version.trim();
+        let date = next_release_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .and_then(CivilDate::parse_iso);
+        if version.is_empty() && date.is_none() {
+            continue;
+        }
+        let version = if version.is_empty() {
+            "待发布"
+        } else {
+            version
+        };
+        pending.push((
+            project_id,
+            version.to_string(),
+            date.map(CivilDate::format_iso),
+        ));
+    }
+    let mut insert = tx.prepare(
+        "INSERT OR IGNORE INTO project_releases
+            (project_id, version, release_date, released)
+         VALUES (?1, ?2, ?3, 0)",
+    )?;
+    for (project_id, version, date) in pending {
+        insert.execute(rusqlite::params![project_id, version, date])?;
+    }
+    Ok(())
+}
+
+fn backfill_members(tx: &Transaction<'_>) -> HookResult {
+    let project_by_task = {
+        let mut stmt = tx.prepare("SELECT id, project_id FROM gantt_tasks ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (task_id, project_id) = row?;
+            map.insert(task_id, project_id);
+        }
+        map
+    };
+    let mut insert_member = tx.prepare(
+        "INSERT OR IGNORE INTO project_members (project_id, name, status)
+         VALUES (?1, ?2, 'active')",
+    )?;
+    let mut collect = |project_id: i64, raw: &str| -> Result<(), HookError> {
+        let Ok(items) = serde_json::from_str::<Vec<String>>(raw) else {
+            return Ok(());
+        };
+        for item in items {
+            for name in parse_assignees(&item) {
+                insert_member.execute(rusqlite::params![project_id, name])?;
+            }
+        }
+        Ok(())
+    };
+    {
+        let mut stmt =
+            tx.prepare("SELECT project_id, assignees_json FROM gantt_tasks ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (project_id, raw) = row?;
+            collect(project_id, &raw)?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "SELECT task_id, assignees_json FROM task_stages ORDER BY task_id ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (task_id, raw) = row?;
+            if let Some(project_id) = project_by_task.get(&task_id) {
+                collect(*project_id, &raw)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn backfill_descriptions(tx: &Transaction<'_>) -> HookResult {
+    let mut stmt =
+        tx.prepare("SELECT id, remarks_json, description FROM gantt_tasks ORDER BY id ASC")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let (task_id, raw, description) = row?;
+        if !description.trim().is_empty() {
+            continue;
+        }
+        let Ok(items) = serde_json::from_str::<Vec<String>>(&raw) else {
+            continue;
+        };
+        let lines: Vec<String> = items
+            .iter()
+            .map(|item| item.trim())
+            .filter(|item| !item.is_empty())
+            .map(|item| format!("- {}", escape_markdown_line(item)))
+            .collect();
+        if !lines.is_empty() {
+            pending.push((task_id, lines.join("\n")));
+        }
+    }
+    let mut update = tx.prepare(
+        "UPDATE gantt_tasks SET description = ?1
+         WHERE id = ?2 AND description = ''",
+    )?;
+    for (task_id, description) in pending {
+        update.execute(rusqlite::params![description, task_id])?;
+    }
+    Ok(())
+}
+
+fn escape_markdown_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 1);
+    let mut chars = text.chars();
+    if let Some(first) = chars.next() {
+        if matches!(first, '#' | '>' | '-' | '+' | '*' | '\\') {
+            out.push('\\');
+        }
+        out.push(first);
+        out.extend(chars);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -284,6 +449,91 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(stale_index, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_migration_backfills_metadata_and_task_space_column()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut conn = rusqlite::Connection::open_in_memory()?;
+        migrations().to_version(&mut conn, 15)?;
+        conn.execute_batch(
+            r##"INSERT INTO projects (id, name, sort_order, next_version, next_release_date)
+             VALUES (1, 'P1', 0, '2.0.0', '2026-05-01'),
+                    (2, 'P2', 1, '', NULL),
+                    (3, 'P3', 2, '', '2026-06-01');
+             INSERT INTO gantt_tasks
+                (id, project_id, title, start_date, end_date, sort_order, assignees_json, remarks_json)
+             VALUES
+                (1, 1, 'T1', '2026-01-01', '2026-01-02', 0,
+                 '["Alice", "Bob, alice"]', '["# heading", "note"]'),
+                (2, 1, 'T2', '2026-01-01', '2026-01-02', 1, '[]', '[]');
+             INSERT INTO task_stages (task_id, stage_key, sort_order, assignees_json)
+             VALUES (1, 'design', 0, '["Carol", "alice"]');"##,
+        )?;
+
+        migrations().to_latest(&mut conn)?;
+
+        let project_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(projects)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        assert!(project_columns.iter().any(|name| name == "task_space_url"));
+        let task_space: String = conn.query_row(
+            "SELECT task_space_url FROM projects WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(task_space, "");
+
+        let releases: Vec<(i64, String, Option<String>)> = conn
+            .prepare(
+                "SELECT project_id, version, release_date
+                 FROM project_releases ORDER BY project_id ASC",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            releases,
+            vec![
+                (1, "2.0.0".to_string(), Some("2026-05-01".to_string())),
+                (3, "待发布".to_string(), Some("2026-06-01".to_string())),
+            ]
+        );
+        let duplicate_date = conn.execute(
+            "INSERT INTO project_releases (project_id, version, release_date)
+             VALUES (1, '2.1.0', '2026-05-01')",
+            [],
+        );
+        assert!(duplicate_date.is_err());
+
+        let members: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM project_members
+                 WHERE project_id = 1 AND status = 'active' ORDER BY name COLLATE NOCASE",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(members, vec!["Alice", "Bob", "Carol"]);
+
+        let description: String = conn.query_row(
+            "SELECT description FROM gantt_tasks WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(description, "- \\# heading\n- note");
+        let empty_description: String = conn.query_row(
+            "SELECT description FROM gantt_tasks WHERE id = 2",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(empty_description, "");
+        let links: String = conn.query_row(
+            "SELECT links_json FROM gantt_tasks WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(links, "[]");
         Ok(())
     }
 }

@@ -10,6 +10,7 @@ use flux_core::StageKey;
 use flux_core::Task;
 use flux_core::TaskGroupId;
 use flux_core::TaskId;
+use flux_core::TaskLink;
 use flux_core::TaskMilestone;
 use flux_core::TaskPriority;
 use flux_core::TaskStage;
@@ -23,6 +24,17 @@ use std::collections::HashMap;
 pub(super) fn serialize_string_list(items: &[String], field: &str) -> Result<String, StorageError> {
     serde_json::to_string(items)
         .map_err(|err| StorageError::InvalidData(format!("failed to encode {field}: {err}")))
+}
+
+pub(super) fn serialize_links(
+    links: &[TaskLink],
+    raw_corrupted: Option<&str>,
+) -> Result<String, StorageError> {
+    if let Some(raw) = raw_corrupted {
+        return Ok(raw.to_string());
+    }
+    serde_json::to_string(links)
+        .map_err(|err| StorageError::InvalidData(format!("failed to encode links: {err}")))
 }
 
 pub(super) fn conversion_error(
@@ -69,6 +81,7 @@ pub(super) fn parse_optional_date(
 }
 
 pub(super) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
+    let id = TaskId(row.get(0)?);
     let priority_raw: String = row.get(3)?;
     let priority = TaskPriority::parse(&priority_raw).ok_or_else(|| {
         conversion_error(
@@ -81,56 +94,68 @@ pub(super) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     let assignees_raw: String = row.get(4)?;
     let assignees = parse_json_list(&assignees_raw, 4, "assignees_json")?;
 
-    let remarks_raw: String = row.get(5)?;
-    let remarks = parse_json_list(&remarks_raw, 5, "remarks_json")?;
-
-    let expected_launch_raw: Option<String> = row.get(6)?;
+    let expected_launch_raw: Option<String> = row.get(5)?;
     let expected_launch_date =
-        parse_optional_date(expected_launch_raw.as_deref(), 6, "expected_launch_date")?;
+        parse_optional_date(expected_launch_raw.as_deref(), 5, "expected_launch_date")?;
 
-    let start_str: String = row.get(7)?;
-    let end_str: String = row.get(8)?;
+    let start_str: String = row.get(6)?;
+    let end_str: String = row.get(7)?;
     let start_date = CivilDate::parse_iso(&start_str).ok_or_else(|| {
         conversion_error(
-            7,
+            6,
             rusqlite::types::Type::Text,
             format!("invalid start_date `{start_str}`"),
         )
     })?;
     let end_date = CivilDate::parse_iso(&end_str).ok_or_else(|| {
         conversion_error(
-            8,
+            7,
             rusqlite::types::Type::Text,
             format!("invalid end_date `{end_str}`"),
         )
     })?;
 
-    let status_raw: String = row.get(9)?;
+    let status_raw: String = row.get(8)?;
     let status = TaskStatus::parse(&status_raw).ok_or_else(|| {
         conversion_error(
-            9,
+            8,
             rusqlite::types::Type::Text,
             format!("invalid status `{status_raw}`"),
         )
     })?;
 
-    let group_id_raw: Option<i64> = row.get(11)?;
+    let group_id_raw: Option<i64> = row.get(10)?;
+    let description: String = row.get(11)?;
+    let links_raw: String = row.get(12)?;
+    let (links, links_raw_corrupted) = match serde_json::from_str::<Vec<TaskLink>>(&links_raw) {
+        Ok(links) => (links, None),
+        Err(err) => {
+            tracing::warn!(
+                task_id = id.as_i64(),
+                error = %err,
+                "failed to parse task links_json; preserving raw value"
+            );
+            (Vec::new(), Some(links_raw))
+        }
+    };
 
     Ok(Task {
-        id: TaskId(row.get(0)?),
+        id,
         project_id: ProjectId(row.get(1)?),
         title: row.get(2)?,
         priority,
         assignees,
-        remarks,
         expected_launch_date,
         start_date,
         end_date,
         status,
-        sort_order: row.get(10)?,
+        sort_order: row.get(9)?,
         group_id: group_id_raw.map(TaskGroupId),
         stages: Vec::new(),
         milestones: Vec::new(),
+        description,
+        links,
+        links_raw_corrupted,
     })
 }
 

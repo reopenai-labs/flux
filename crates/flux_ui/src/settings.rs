@@ -111,41 +111,48 @@ pub(crate) fn render_settings_page(
     cx: &ViewActions,
 ) -> impl IntoElement {
     let tab = view.settings_tab;
-    let nav_item = |target: SettingsTab, id: &'static str, label: &'static str| {
-        let active = tab == target;
-        div()
-            .id(id)
-            .h(px(32.0))
-            .px_2p5()
-            .rounded(px(7.0))
-            .flex()
-            .items_center()
-            .text_size(theme.font_px(13.0))
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .when(active, |el| {
-                el.bg(theme.sidebar_selected)
-                    .border_1()
-                    .border_color(theme.accent.opacity(0.28))
-                    .text_color(theme.accent_text)
-            })
-            .when(!active, |el| {
-                el.text_color(theme.text_secondary)
-                    .hover(move |s| s.bg(theme.sidebar_hover).text_color(theme.text_primary))
-            })
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.set_settings_tab(target, cx);
-                }),
-            )
-            .child(label)
-    };
+    let nav_item =
+        |target: SettingsTab, id: &'static str, icon: &'static str, label: &'static str| {
+            let active = tab == target;
+            div()
+                .id(id)
+                .h(px(32.0))
+                .px_2p5()
+                .rounded(px(7.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(theme.font_px(13.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .when(active, |el| {
+                    el.bg(theme.sidebar_selected)
+                        .border_1()
+                        .border_color(theme.accent.opacity(0.28))
+                        .text_color(theme.accent_text)
+                })
+                .when(!active, |el| {
+                    el.text_color(theme.text_secondary)
+                        .hover(move |s| s.bg(theme.sidebar_hover).text_color(theme.text_primary))
+                })
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.set_settings_tab(target, cx);
+                    }),
+                )
+                .child(gpui::svg().path(icon).size(px(15.0)).text_color(if active {
+                    theme.accent_text
+                } else {
+                    theme.text_muted
+                }))
+                .child(label)
+        };
 
     div()
         .id("settings-page-root")
@@ -216,9 +223,10 @@ pub(crate) fn render_settings_page(
                         .active(move |s| s.bg(theme.sidebar_active))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
+                            cx.listener(|this, _event, window, cx| {
                                 cx.stop_propagation();
                                 this.close_settings(cx);
+                                window.focus(&this.focus_handle, cx);
                             }),
                         )
                         .child("← 返回工作区")
@@ -252,16 +260,19 @@ pub(crate) fn render_settings_page(
                         .child(nav_item(
                             SettingsTab::Appearance,
                             "settings-tab-appearance",
-                            "外观与字体",
+                            "settings-appearance.svg",
+                            "外观",
                         ))
                         .child(nav_item(
                             SettingsTab::Shortcuts,
                             "settings-tab-shortcuts",
+                            "settings-shortcuts.svg",
                             "快捷键",
                         ))
                         .child(nav_item(
                             SettingsTab::Calendar,
                             "settings-tab-calendar",
+                            "settings-calendar.svg",
                             "日历",
                         )),
                 ),
@@ -436,22 +447,10 @@ fn render_appearance_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) 
         .gap_5()
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(theme.font_px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child("外观与字体"),
-                )
-                .child(
-                    div()
-                        .text_size(theme.font_px(12.5))
-                        .text_color(theme.text_muted)
-                        .child("自定义 Flux 的明暗外观与全局界面字体大小，修改后立即生效。"),
-                ),
+                .text_size(theme.font_px(18.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child("外观"),
         )
         .child(
             div()
@@ -529,22 +528,10 @@ fn render_appearance_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) 
                         .gap_2()
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_size(theme.font_px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .child("透明度"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.font_px(12.0))
-                                        .text_color(theme.text_muted)
-                                        .child("调整系统透明度。"),
-                                ),
+                                .text_size(theme.font_px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child("侧边栏透明度"),
                         )
                         .child(
                             div()
@@ -797,13 +784,13 @@ fn render_appearance_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) 
                                 .text_size(theme.font_px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
-                                .child("界面字体大小"),
+                                .child("字体大小"),
                         )
                         .child(
                             div()
                                 .text_size(theme.font_px(12.0))
                                 .text_color(theme.text_muted)
-                                .child("同步调整侧边栏、任务表格、工具栏与详情浮窗的文字大小。"),
+                                .child("同步调整侧边栏、表格、工具栏与详情面板字号"),
                         ),
                 )
                 .child(
@@ -945,30 +932,18 @@ fn render_calendar_add_card(view: &WorkspaceView, theme: Theme, cx: &ViewActions
         .id("settings-calendar-add-card")
         .p_4()
         .rounded(px(10.0))
-        .bg(theme.surface)
+        .bg(theme.surface_elevated)
         .border_1()
-        .border_color(theme.accent.opacity(0.6))
+        .border_color(theme.border)
         .flex()
         .flex_col()
         .gap_3()
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_size(theme.font_px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child("添加日历"),
-                )
-                .child(
-                    div()
-                        .text_size(theme.font_px(12.0))
-                        .text_color(theme.text_muted)
-                        .child("填写名称与地址，添加后将同步到工作区。"),
-                ),
+                .text_size(theme.font_px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child("添加日历"),
         )
         .child(render_settings_field(
             "名称",
@@ -976,7 +951,7 @@ fn render_calendar_add_card(view: &WorkspaceView, theme: Theme, cx: &ViewActions
             theme,
         ))
         .child(render_settings_field(
-            "地址或路径",
+            "订阅链接",
             view.calendar_url_input.clone(),
             theme,
         ))
@@ -1057,7 +1032,7 @@ fn render_calendar_edit_card(
             theme,
         ))
         .child(render_settings_field(
-            "地址或路径",
+            "订阅链接",
             view.calendar_url_input.clone(),
             theme,
         ))
@@ -1403,7 +1378,7 @@ fn render_calendar_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) ->
                         div()
                             .text_size(theme.font_px(12.5))
                             .text_color(theme.text_muted)
-                            .child("管理日历订阅，将相关日期信息同步到工作区。"),
+                            .child("同步节假日与调休安排至时间轴"),
                     ),
             )
             .child(

@@ -123,10 +123,12 @@ pub(super) fn build_pipeline_fills(
         view,
         timeline_start,
         day_width,
+        timeline_viewport_width,
         today,
         theme,
         ..
     } = *ctx;
+    let visible_right = visible_left + timeline_viewport_width;
     let calendar = view.calendar.as_ref();
     let origin_x = &view.timeline_origin_x;
     let white: Hsla = theme.on_accent;
@@ -153,18 +155,23 @@ pub(super) fn build_pipeline_fills(
                     + SEGMENT_INSET_X;
                 let width =
                     (f32_from_i64(calendar_days) * day_width - SEGMENT_INSET_X * 2.0).max(4.0);
-                let clipped_left = (visible_left - (bar_left + left)).max(0.0);
-                let visible_width = (width - clipped_left).max(0.0);
+                let seg_abs_left = bar_left + left;
+                let clipped_left = (visible_left - seg_abs_left).max(0.0);
+                let clipped_right = (seg_abs_left + width - visible_right).max(0.0);
+                let visible_width = (width - clipped_left - clipped_right).max(0.0);
                 let (wait_label, is_compact_wait): (Option<String>, bool) = if workdays <= 0 {
                     (None, true)
                 } else if visible_width >= 64.0 {
                     (Some(format!("等待{workdays}天")), false)
                 } else if visible_width >= 40.0 {
-                    (Some(format!("等{workdays}天")), clipped_left == 0.0)
+                    (
+                        Some(format!("等{workdays}天")),
+                        clipped_left == 0.0 && clipped_right == 0.0,
+                    )
                 } else {
                     (None, true)
                 };
-                let wait_label_pad_left = clipped_left + 6.0;
+                let stick_right = clipped_right > 0.0 && clipped_left == 0.0;
                 let stage_id = stage.id;
                 let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
                 let origin_cell = Rc::clone(origin_x);
@@ -228,20 +235,33 @@ pub(super) fn build_pipeline_fills(
                             }),
                         )
                         .when_some(wait_label, |el, text| {
+                            let mut label_wrap = div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(clipped_left))
+                                .w(px(visible_width))
+                                .overflow_hidden()
+                                .flex()
+                                .items_center();
+                            label_wrap = if is_compact_wait {
+                                label_wrap.justify_center().px_1()
+                            } else if stick_right {
+                                label_wrap.justify_end().pl_1().pr(px(6.0))
+                            } else {
+                                label_wrap.justify_start().pl(px(6.0)).pr_1()
+                            };
                             el.child(
-                                div()
-                                    .when(!is_compact_wait, |d| {
-                                        d.w_full()
-                                            .min_w_0()
-                                            .pl(px(wait_label_pad_left))
-                                            .pr_1()
-                                            .truncate()
-                                    })
-                                    .when(is_compact_wait, |d| d.px_1().whitespace_nowrap())
-                                    .text_size(theme.font_px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.warning.text)
-                                    .child(text),
+                                label_wrap.child(
+                                    div()
+                                        .min_w_0()
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_size(theme.font_px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.warning.text)
+                                        .child(text),
+                                ),
                             )
                         }),
                 );
@@ -321,25 +341,42 @@ pub(super) fn build_pipeline_fills(
                         );
                     }),
                 );
-            let clipped_left = (visible_left - (bar_left + left)).max(0.0);
-            let visible_width = (width - clipped_left).max(0.0);
-            if visible_width >= 46.0 {
-                let label: SharedString = if is_active {
+            let seg_abs_left = bar_left + left;
+            let clipped_left = (visible_left - seg_abs_left).max(0.0);
+            let clipped_right = (seg_abs_left + width - visible_right).max(0.0);
+            let visible_width = (width - clipped_left - clipped_right).max(0.0);
+            if visible_width >= 24.0 {
+                let label: SharedString = if is_active && visible_width >= 46.0 {
                     format!("{}中", stage.stage_key.label()).into()
                 } else {
                     stage.stage_key.label().to_string().into()
                 };
+                let stick_right = clipped_right > 0.0 && clipped_left == 0.0;
+                let mut label_wrap = div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(clipped_left))
+                    .w(px(visible_width))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center();
+                label_wrap = if stick_right {
+                    label_wrap.justify_end().pl_1().pr(px(6.0))
+                } else {
+                    label_wrap.justify_start().pl(px(6.0)).pr_1()
+                };
                 block = block.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .pl(px(clipped_left + 6.0))
-                        .pr_1()
-                        .truncate()
-                        .text_size(theme.font_px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(white)
-                        .child(label),
+                    label_wrap.child(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(white)
+                            .child(label),
+                    ),
                 );
             }
             views.push(block);

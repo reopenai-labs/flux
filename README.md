@@ -12,7 +12,7 @@
 </div>
 
 <!-- 建议放一张 2x Retina 浅色或深色主界面截图，例如 docs/assets/preview.png -->
-<!-- [docs/assets/preview.png] -->
+<!-- ![preview](docs/assets/preview.png) -->
 
 Flux 将电子表格的编辑效率与甘特图的时间轴视图合二为一，围绕研发交付流程构建轻量、即开即用的桌面体验。基于 **Rust + GPUI** 原生渲染，无 Electron、无账号绑定、无云端依赖，所有数据安全保存在本地 SQLite 中。
 

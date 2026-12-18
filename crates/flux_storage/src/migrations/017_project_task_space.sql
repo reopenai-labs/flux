@@ -1,0 +1,1 @@
+ALTER TABLE projects ADD COLUMN task_space_url TEXT NOT NULL DEFAULT '';

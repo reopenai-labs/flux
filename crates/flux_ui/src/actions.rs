@@ -11,6 +11,8 @@ actions!(
         NewProjectAction,
         NewTaskAction,
         ToggleSidebar,
+        ToggleProjectInspector,
+        ToggleTaskInspector,
         ToggleCalendarOnly,
         AutoFitColumns,
         UndoAction,
@@ -32,7 +34,6 @@ actions!(
         ToggleColExpectedLaunch,
         ToggleColStartDate,
         ToggleColEndDate,
-        ToggleColRemarks,
     ]
 );
 
@@ -130,6 +131,20 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: "视图",
         label: "切换侧边栏",
         default_key: "cmd-ctrl-s",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "toggle_project_inspector",
+        category: "视图",
+        label: "切换项目详情面板",
+        default_key: "cmd-shift-p",
+        editable: true,
+    },
+    ShortcutSpec {
+        id: "toggle_task_inspector",
+        category: "视图",
+        label: "切换任务详情面板",
+        default_key: "cmd-shift-i",
         editable: true,
     },
     ShortcutSpec {
@@ -231,6 +246,16 @@ pub fn register_keybindings(cx: &mut App, overrides: &BTreeMap<String, String>) 
         KeyBinding::new(key("new_task", "cmd-n"), NewTaskAction, None),
         KeyBinding::new(key("toggle_sidebar", "cmd-ctrl-s"), ToggleSidebar, None),
         KeyBinding::new(
+            key("toggle_project_inspector", "cmd-shift-p"),
+            ToggleProjectInspector,
+            None,
+        ),
+        KeyBinding::new(
+            key("toggle_task_inspector", "cmd-shift-i"),
+            ToggleTaskInspector,
+            None,
+        ),
+        KeyBinding::new(
             key("toggle_calendar_only", "cmd-\\"),
             ToggleCalendarOnly,
             None,
@@ -317,7 +342,6 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
                         MenuItem::action(col_label(4, "预计上线"), ToggleColExpectedLaunch),
                         MenuItem::action(col_label(5, "开始日期"), ToggleColStartDate),
                         MenuItem::action(col_label(6, "结束日期"), ToggleColEndDate),
-                        MenuItem::action(col_label(7, "备注"), ToggleColRemarks),
                     ],
                     disabled: false,
                 }),

@@ -1,20 +1,21 @@
 use crate::Theme;
-use crate::workspace::{DraggedGroup, DraggedTask, REMARKS_COL_INDEX, WorkspaceView};
+use crate::workspace::{DraggedGroup, DraggedTask, WorkspaceView};
 use flux_core::{
     CivilDate, DayKind, ExpectedDeliveryStatus, Project, ProjectId, StageKey, StageState, Task,
-    TaskId, TaskStatus, WorkCalendar, WorkScope, format_assignees,
+    TaskId, TaskStatus, WorkCalendar, WorkScope, format_assignees, upcoming_release,
 };
 use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, Window,
     WindowControlArea, canvas, div, img, point, prelude::*, px, rgb, svg,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 mod date_picker;
 mod dialogs;
 mod hover_card;
+pub(crate) use date_picker::render_calendar_popover;
 pub(crate) use hover_card::HoverCardView;
 mod layout;
 mod menus;
@@ -32,6 +33,10 @@ use layout::{
     TimelineRenderCtx, VisualBlock, blocks_total_height, build_project_release_summary,
     build_visual_blocks, compute_visible_block_range, compute_visible_day_range, f32_from_usize,
     header_height_with_track,
+};
+pub(crate) use layout::{
+    INSPECTOR_DRAWER_WIDTH, INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH, clamp_inspector_width,
+    compute_effective_pane_width,
 };
 use menus::{
     render_date_cell_menu, render_filter_popover, render_group_context_menu,
@@ -110,11 +115,10 @@ pub(crate) fn render_gantt(
     let project_scope = WorkScope::project(project_id);
     let today = CivilDate::today();
     view.ensure_gantt_cache(today);
-    let Some(gantt_cache) = view.derived_gantt_cache.as_ref() else {
-        return div();
+    let (timeline_start, total_days) = match view.derived_gantt_cache.as_ref() {
+        Some(cache) => (cache.timeline_start, cache.total_days),
+        None => return div(),
     };
-    let timeline_start = gantt_cache.timeline_start;
-    let total_days = gantt_cache.total_days;
     let day_width = view.day_width();
     let cache_matches = view.calendar_render_cache.as_ref().is_some_and(|cache| {
         Arc::ptr_eq(&cache.calendar, &view.calendar)
@@ -148,34 +152,92 @@ pub(crate) fn render_gantt(
             spans,
         });
     }
-    let (day_kinds, calendar_spans) = match view.calendar_render_cache.as_ref() {
-        Some(cache) => (cache.day_kinds.as_slice(), cache.spans.as_slice()),
-        None => (&[][..], &[][..]),
-    };
 
     let is_fullscreen = window.is_fullscreen();
     let window_width: f32 = window.viewport_size().width.into();
     let window_height: f32 = window.viewport_size().height.into();
     let reserve_traffic_lights = !view.sidebar_visible && !is_fullscreen;
-    let toolbar_width = if view.sidebar_visible {
-        (window_width - view.sidebar_width).max(320.0)
+    let reserved_sidebar = if view.sidebar_visible {
+        view.sidebar_width
     } else {
-        (window_width - if reserve_traffic_lights { 64.0 } else { 0.0 }).max(320.0)
+        0.0
     };
-    let visible_tasks: Vec<&Task> = gantt_cache
-        .visible_task_indices
-        .iter()
-        .filter_map(|&index| view.tasks.get(index))
-        .collect();
+    let traffic_lights_pad = if reserve_traffic_lights { 64.0 } else { 0.0 };
+    let toolbar_width = (window_width - reserved_sidebar - traffic_lights_pad).max(320.0);
+    let main_area_width = (window_width - reserved_sidebar - INSPECTOR_RAIL_WIDTH).max(320.0);
+    let effective_pane_w = compute_effective_pane_width(view);
+    let inspector_width = view.inspector_width;
+    let docked_available = main_area_width - effective_pane_w;
+    let inspector_mode = if docked_available >= MIN_TIMELINE_WIDTH + inspector_width {
+        crate::inspector::InspectorMode::Docked
+    } else {
+        crate::inspector::InspectorMode::Overlay
+    };
+    let inspector_open = view.inspector_tab.is_some();
+    let body_gantt_width =
+        if inspector_open && inspector_mode == crate::inspector::InspectorMode::Docked {
+            (main_area_width - inspector_width).max(MIN_TIMELINE_WIDTH)
+        } else {
+            main_area_width
+        };
+    let upcoming = upcoming_release(&view.project_releases, today);
+    let release_summary = build_project_release_summary(&project, upcoming);
+    let inspector_element = if inspector_open {
+        Some(crate::inspector::render_inspector(
+            view,
+            window,
+            theme,
+            inspector_mode,
+            cx,
+        ))
+    } else {
+        None
+    };
+    let rail_element = crate::inspector::render_tool_rail(view, theme, cx);
+    let assignee_picker_element = view
+        .assignee_picker
+        .as_ref()
+        .map(|_| crate::assignee_picker::render_assignee_picker(view, theme, cx));
+
+    let project_desc: SharedString = view
+        .markdown_cache
+        .get_or_parse(
+            crate::markdown::MarkdownEntityKey::Project(project.id),
+            &project.description,
+        )
+        .first_line
+        .clone();
+
+    let (day_kinds, calendar_spans) = match view.calendar_render_cache.as_ref() {
+        Some(cache) => (cache.day_kinds.as_slice(), cache.spans.as_slice()),
+        None => (&[][..], &[][..]),
+    };
+    let visible_tasks: Vec<&Task> =
+        view.derived_gantt_cache
+            .as_ref()
+            .map_or_else(Vec::new, |cache| {
+                cache
+                    .visible_task_indices
+                    .iter()
+                    .filter_map(|&index| view.tasks.get(index))
+                    .collect()
+            });
     let visible_count = visible_tasks.len();
+    let empty_overrides: HashMap<TaskId, Vec<usize>> = HashMap::new();
+    let task_overrides_ref = view
+        .derived_gantt_cache
+        .as_ref()
+        .map_or(&empty_overrides, |cache| &cache.task_override_indices);
+    let timeline_viewport_width = (body_gantt_width - effective_pane_w).max(120.0);
     let timeline_ctx = TimelineRenderCtx {
         view,
         timeline_start,
         total_days,
         day_width,
+        timeline_viewport_width,
         today,
         theme,
-        task_overrides: &gantt_cache.task_override_indices,
+        task_overrides: task_overrides_ref,
         calendar_overrides: &view.calendar_overrides,
     };
     let body_props = GanttBodyProps {
@@ -183,7 +245,7 @@ pub(crate) fn render_gantt(
         visible_tasks: &visible_tasks,
         day_kinds,
         calendar_spans,
-        gantt_width: toolbar_width,
+        gantt_width: body_gantt_width,
     };
 
     div()
@@ -196,6 +258,8 @@ pub(crate) fn render_gantt(
         .child(render_gantt_toolbar(
             view,
             &project,
+            project_desc,
+            release_summary,
             toolbar_width,
             reserve_traffic_lights,
             visible_count,
@@ -207,11 +271,55 @@ pub(crate) fn render_gantt(
         })
         .child(
             div()
+                .relative()
                 .flex()
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .child(render_gantt_body(&timeline_ctx, &body_props, cx)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .child(render_gantt_body(&timeline_ctx, &body_props, cx)),
+                )
+                .when_some(inspector_element, |el, inspector| match inspector_mode {
+                    crate::inspector::InspectorMode::Docked => el.child(
+                        div()
+                            .relative()
+                            .w(px(inspector_width))
+                            .h_full()
+                            .flex_shrink_0()
+                            .border_l_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .child(inspector)
+                            .child(crate::inspector::render_inspector_resize_handle(theme, cx)),
+                    ),
+                    crate::inspector::InspectorMode::Overlay => el.child(
+                        div()
+                            .relative()
+                            .absolute()
+                            .right(px(INSPECTOR_RAIL_WIDTH))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(inspector_width))
+                            .shadow(vec![BoxShadow {
+                                color: gpui::black().opacity(0.18),
+                                offset: point(px(-2.0), px(0.0)),
+                                blur_radius: px(18.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }])
+                            .border_l_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .child(inspector)
+                            .child(crate::inspector::render_inspector_resize_handle(theme, cx)),
+                    ),
+                })
+                .child(rail_element),
         )
         .when_some(view.context_menu().copied(), |el, menu| {
             el.child(render_task_context_menu(view, menu, theme, cx))
@@ -244,12 +352,22 @@ pub(crate) fn render_gantt(
         .when_some(view.date_cell_menu().copied(), |el, menu| {
             el.child(render_date_cell_menu(view, menu, theme, cx))
         })
+        .when_some(
+            view.task_links_popover()
+                .copied()
+                .and_then(|popover| table::render_task_links_popover(view, popover, theme, cx)),
+            gpui::ParentElement::child,
+        )
+        .when_some(assignee_picker_element, gpui::ParentElement::child)
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn render_gantt_toolbar(
     view: &WorkspaceView,
     project: &Project,
+    project_desc: SharedString,
+    release_summary: Option<String>,
     toolbar_width: f32,
     reserve_traffic_lights: bool,
     visible_count: usize,
@@ -258,14 +376,12 @@ fn render_gantt_toolbar(
 ) -> Div {
     let project_color: Hsla = rgb(project.color_hex).into();
     let project_name: SharedString = project.name.clone().into();
-    let project_desc: SharedString = project.description.clone().into();
     let total_count = view.tasks.len();
     let count_label = if visible_count == total_count {
         format!("{total_count} 个任务")
     } else {
         format!("{visible_count}/{total_count} 个任务")
     };
-    let release_summary = build_project_release_summary(project);
     let filters_active = view.filters_active();
     let show_legend = toolbar_width >= 760.0;
     let show_release_summary = toolbar_width >= 700.0;
@@ -326,7 +442,7 @@ fn render_gantt_toolbar(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(7.0))
+                            .rounded(px(6.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.surface_hover))
                             .active(move |s| s.bg(theme.surface_active))
@@ -340,7 +456,7 @@ fn render_gantt_toolbar(
                             .child(
                                 svg()
                                     .path("sidebar.svg")
-                                    .size(px(15.0))
+                                    .size(px(17.5))
                                     .text_color(theme.text_secondary),
                             ),
                     )
@@ -459,11 +575,15 @@ fn render_gantt_toolbar(
                         .hover(move |s| s.bg(theme.surface_hover))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 let pos =
                                     point(event.position.x - px(36.0), event.position.y + px(16.0));
+                                let opening = this.filter_menu_open().is_none();
                                 this.toggle_filter_menu(pos, cx);
+                                if opening {
+                                    window.focus(&this.focus_handle, cx);
+                                }
                             }),
                         )
                         .child("筛选 ▾"),
@@ -561,17 +681,19 @@ fn render_gantt_body(
         None
     };
     let filters_active = view.filters_active();
-    let release_milestone = view.selected_project().and_then(|project| {
-        let date = project.next_release_date?;
-        let ver = project.next_version.trim();
-        let label: SharedString = if ver.is_empty() {
-            "◆ 预计发布".into()
-        } else {
-            format!("◆ {ver} 发布").into()
-        };
-        Some(ProjectReleaseMilestone { date, label })
-    });
-    let has_release_track = release_milestone.is_some();
+    let release_milestones: Vec<ProjectReleaseMilestone> = view
+        .project_releases
+        .iter()
+        .filter(|release| !release.released)
+        .filter_map(|release| {
+            release.release_date.map(|date| ProjectReleaseMilestone {
+                date,
+                label: format!("◆ {}", release.version).into(),
+            })
+        })
+        .collect();
+    let release_dates: Vec<CivilDate> = release_milestones.iter().map(|m| m.date).collect();
+    let has_release_track = !release_milestones.is_empty();
     let header_h = header_height_with_track(has_release_track);
     let content_height = blocks_total_height(&visual_blocks, 0);
     let status_banner_h = if view.status_message.is_some() {
@@ -585,25 +707,11 @@ fn render_gantt_body(
     let (blank_rows, rows_height) =
         vertical_scroll_metrics(content_height, available_body_h, filters_active);
 
-    let mut widths = view.col_widths;
+    let widths = view.col_widths;
     let visible = view.col_visible;
-    let base_total_cols_width = view.total_table_columns_width();
-    let last_visible_col = view.last_visible_column();
-    let stretch_remarks = last_visible_col == Some(REMARKS_COL_INDEX);
-    let pane_width = if stretch_remarks {
-        view.table_pane_width
-    } else {
-        view.table_pane_width.min(base_total_cols_width)
-    };
+    let total_cols_width = view.total_table_columns_width();
+    let pane_width = view.table_pane_width.min(total_cols_width);
     let summary_available_width = (pane_width - BOTTOM_SUMMARY_HORIZONTAL_INSET).max(0.0);
-    let total_cols_width = if stretch_remarks && pane_width > base_total_cols_width {
-        if let Some(last_col) = last_visible_col {
-            widths[last_col] += pane_width - base_total_cols_width;
-        }
-        pane_width
-    } else {
-        base_total_cols_width
-    };
     let max_table_h_scroll = (total_cols_width - pane_width).max(0.0);
     let has_table_h_overflow = max_table_h_scroll > 1.0;
     let table_header_scroll_left =
@@ -695,9 +803,11 @@ fn render_gantt_body(
                                 .child(render_timeline_header(
                                     ctx,
                                     timeline_scroll_left,
+                                    timeline_viewport_width,
                                     visible_days,
-                                    release_milestone.as_ref(),
+                                    &release_milestones,
                                     day_kinds,
+                                    cx,
                                 )),
                         ),
                 ),
@@ -746,7 +856,7 @@ fn render_gantt_body(
                                         .child(render_empty_timeline_row(
                                             ctx,
                                             visible_days,
-                                            release_milestone.as_ref().map(|m| m.date),
+                                            &release_dates,
                                             day_kinds,
                                         )),
                                 ),
@@ -1150,6 +1260,10 @@ fn render_gantt_body(
                     ),
             )
         })
+        .when_some(
+            date_picker::render_active_task_date_picker(view, theme, cx),
+            gpui::ParentElement::child,
+        )
 }
 
 /// Computes the blank filler rows and scrollable content height for the Gantt body.
@@ -1412,6 +1526,8 @@ const PROGRESS_BLOCK_COMPACT_GAP: f32 = 1.0;
 const PROGRESS_BLOCK_BORDER_X: f32 = 2.0;
 const PROGRESS_BLOCK_MIN_DIGITS: usize = 2;
 const PROGRESS_BLOCK_COMPACT_MIN_DIGITS: usize = 1;
+const PROGRESS_SEPARATOR_WIDTH: f32 = 1.0;
+const PROGRESS_SEPARATOR_MARGIN_X: f32 = 2.0;
 const BOTTOM_SUMMARY_HORIZONTAL_INSET: f32 = 26.0;
 
 const VISIBLE_PROGRESS_BUCKETS: [ProgressBucket; 8] = [
@@ -1453,6 +1569,12 @@ fn progress_block_text_width(label: &str, font_px: f32) -> f32 {
         .sum()
 }
 
+fn digit_count(value: usize) -> usize {
+    value
+        .checked_ilog10()
+        .map_or(1, |digits| digits as usize + 1)
+}
+
 fn progress_block_number_width(
     counts: &[usize; PROGRESS_BUCKET_COUNT],
     theme: &Theme,
@@ -1463,43 +1585,47 @@ fn progress_block_number_width(
         .map(|bucket| counts[bucket.index()])
         .max()
         .unwrap_or(0);
-    let digits = u16::try_from(max_count.to_string().len().max(min_digits)).unwrap_or(2);
-    f32::from(digits) * f32::from(theme.font_px(10.5)) * 0.62
+    let digits = digit_count(max_count).max(min_digits);
+    f32_from_usize(digits) * f32::from(theme.font_px(10.5)) * 0.62
 }
 
 fn progress_block_basis(
     bucket: ProgressBucket,
-    counts: &[usize; PROGRESS_BUCKET_COUNT],
     theme: &Theme,
     compact: bool,
+    number_width: f32,
 ) -> f32 {
-    let (label, padding, gap, min_digits) = if compact {
+    let (label, padding, gap) = if compact {
         (
             bucket.compact_label(),
             PROGRESS_BLOCK_COMPACT_PADDING_X,
             PROGRESS_BLOCK_COMPACT_GAP,
-            PROGRESS_BLOCK_COMPACT_MIN_DIGITS,
         )
     } else {
         (
             bucket.label(),
             PROGRESS_BLOCK_PADDING_X,
             PROGRESS_BLOCK_CONTENT_GAP,
-            PROGRESS_BLOCK_MIN_DIGITS,
         )
     };
     let label_font = f32::from(theme.font_px(10.0));
     progress_block_text_width(label, label_font)
         + gap
-        + progress_block_number_width(counts, theme, min_digits)
+        + number_width
         + padding * 2.0
         + PROGRESS_BLOCK_BORDER_X
 }
 
-fn progress_block_number_only_basis(counts: &[usize; PROGRESS_BUCKET_COUNT], theme: &Theme) -> f32 {
-    progress_block_number_width(counts, theme, PROGRESS_BLOCK_COMPACT_MIN_DIGITS)
-        + PROGRESS_BLOCK_COMPACT_PADDING_X * 2.0
-        + PROGRESS_BLOCK_BORDER_X
+fn progress_block_number_only_basis(number_width: f32) -> f32 {
+    number_width + PROGRESS_BLOCK_COMPACT_PADDING_X * 2.0 + PROGRESS_BLOCK_BORDER_X
+}
+
+fn progress_bar_separator_width(compact: bool) -> f32 {
+    if compact {
+        PROGRESS_SEPARATOR_WIDTH
+    } else {
+        PROGRESS_SEPARATOR_WIDTH + PROGRESS_SEPARATOR_MARGIN_X * 2.0
+    }
 }
 
 fn progress_bar_total_width(
@@ -1512,11 +1638,19 @@ fn progress_bar_total_width(
     } else {
         PROGRESS_BLOCK_CONTENT_GAP
     };
+    let min_digits = if compact {
+        PROGRESS_BLOCK_COMPACT_MIN_DIGITS
+    } else {
+        PROGRESS_BLOCK_MIN_DIGITS
+    };
+    let number_width = progress_block_number_width(counts, theme, min_digits);
     let blocks_width: f32 = visible_progress_buckets()
         .iter()
-        .map(|bucket| progress_block_basis(*bucket, counts, theme, compact))
+        .map(|bucket| progress_block_basis(*bucket, theme, compact, number_width))
         .sum();
-    blocks_width + gap * f32_from_usize(VISIBLE_PROGRESS_BUCKETS.len().saturating_sub(1))
+    let separator_width = progress_bar_separator_width(compact);
+    // Eight blocks plus one separator produce eight flex gaps.
+    blocks_width + separator_width + gap * f32_from_usize(VISIBLE_PROGRESS_BUCKETS.len())
 }
 
 fn progress_bar_density(
@@ -1574,7 +1708,16 @@ fn render_stage_progress_bar(
         .gap(px(gap))
         .h(px(20.0))
         .flex_shrink_0()
-        .children(visible_progress_buckets().into_iter().map(|bucket| {
+        .children(visible_progress_buckets().into_iter().flat_map(|bucket| {
+            let separator = (bucket == ProgressBucket::Waiting).then(|| {
+                div()
+                    .w(px(PROGRESS_SEPARATOR_WIDTH))
+                    .h(px(12.0))
+                    .flex_shrink_0()
+                    .bg(theme.border)
+                    .when(!compact, |el| el.mx(px(PROGRESS_SEPARATOR_MARGIN_X)))
+                    .into_any_element()
+            });
             let count = counts[bucket.index()];
             let tint = bucket.block_tint(&theme);
             let is_selected = if bucket == ProgressBucket::Delayed {
@@ -1583,15 +1726,16 @@ fn render_stage_progress_bar(
                 active_bucket == Some(bucket)
             };
             let dimmed = any_block_selected && !is_selected;
+            let zero_muted = count == 0 && !is_selected && !any_block_selected;
             let label = if compact {
                 bucket.compact_label()
             } else {
                 bucket.label()
             };
             let basis = if show_labels {
-                progress_block_basis(bucket, counts, &theme, compact)
+                progress_block_basis(bucket, &theme, compact, number_width)
             } else {
-                progress_block_number_only_basis(counts, &theme)
+                progress_block_number_only_basis(number_width)
             };
             let number_text = div()
                 .text_size(theme.font_px(10.5))
@@ -1643,7 +1787,7 @@ fn render_stage_progress_bar(
                     .justify_center()
                     .child(number_text)
             };
-            div()
+            let block = div()
                 .id(("footer-progress-block", bucket.index()))
                 .flex_basis(px(basis))
                 .flex_grow(1.0)
@@ -1658,7 +1802,8 @@ fn render_stage_progress_bar(
                 } else {
                     tint.opacity(border_alpha)
                 })
-                .when(dimmed, |el| el.opacity(0.45))
+                .when(dimmed || zero_muted, |el| el.opacity(0.42))
+                .when(zero_muted, |el| el.hover(|s| s.opacity(1.0)))
                 .bg(tint.opacity(if is_selected {
                     selected_alpha
                 } else {
@@ -1677,7 +1822,8 @@ fn render_stage_progress_bar(
                     }),
                 )
                 .child(content)
-                .into_any_element()
+                .into_any_element();
+            separator.into_iter().chain(std::iter::once(block))
         }))
 }
 
@@ -1711,7 +1857,7 @@ fn render_selected_status(
             theme,
             cx,
             |this, _window, cx| {
-                this.clear_task_selection();
+                this.clear_task_selection(cx);
                 cx.notify();
             },
         ))
@@ -1804,7 +1950,6 @@ mod tests {
             title: "Task".into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: day(0),
             end_date: day(10),
@@ -1813,6 +1958,9 @@ mod tests {
             group_id: None,
             stages,
             milestones: Vec::new(),
+            description: String::new(),
+            links: Vec::new(),
+            links_raw_corrupted: None,
         }
     }
 
@@ -1956,6 +2104,17 @@ mod tests {
         assert!(compact <= 260.0);
         counts[ProgressBucket::Dev.index()] = 123;
         assert!(progress_bar_total_width(&counts, &theme, false) > full);
+    }
+
+    #[test]
+    fn digit_count_handles_zero_and_powers_of_ten() {
+        use super::digit_count;
+
+        assert_eq!(digit_count(0), 1);
+        assert_eq!(digit_count(9), 1);
+        assert_eq!(digit_count(10), 2);
+        assert_eq!(digit_count(999), 3);
+        assert_eq!(digit_count(1000), 4);
     }
 
     #[test]

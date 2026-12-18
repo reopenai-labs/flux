@@ -37,8 +37,7 @@ pub struct Project {
     pub description: String,
     pub color_hex: u32,
     pub current_version: String,
-    pub next_version: String,
-    pub next_release_date: Option<CivilDate>,
+    pub task_space_url: String,
     pub sort_order: i64,
 }
 
@@ -49,8 +48,6 @@ pub struct NewProject {
     pub description: String,
     pub color_hex: u32,
     pub current_version: String,
-    pub next_version: String,
-    pub next_release_date: Option<CivilDate>,
 }
 
 /// Payload for updating an existing project's metadata.
@@ -60,6 +57,94 @@ pub struct UpdateProject {
     pub description: String,
     pub color_hex: u32,
     pub current_version: String,
-    pub next_version: String,
-    pub next_release_date: Option<CivilDate>,
+    pub task_space_url: String,
+}
+
+/// Active or archived state of a project member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberStatus {
+    Active,
+    Departed,
+}
+
+impl MemberStatus {
+    /// Canonical storage identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Departed => "departed",
+        }
+    }
+
+    /// Parses a stored member status string.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "active" => Some(Self::Active),
+            "departed" => Some(Self::Departed),
+            _ => None,
+        }
+    }
+
+    /// Human-readable Chinese label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Active => "在职",
+            Self::Departed => "已离职",
+        }
+    }
+}
+
+/// A member in a project's assignee directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectMember {
+    pub id: i64,
+    pub project_id: ProjectId,
+    pub name: String,
+    pub status: MemberStatus,
+}
+
+/// Strongly typed identifier for a project release milestone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProjectReleaseId(pub i64);
+
+impl ProjectReleaseId {
+    /// Returns the underlying integer value.
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+}
+
+/// A planned or released project version milestone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRelease {
+    pub id: ProjectReleaseId,
+    pub project_id: ProjectId,
+    pub version: String,
+    pub release_date: Option<CivilDate>,
+    pub released: bool,
+}
+
+/// Selects the nearest unreleased version for sidebar/toolbar display.
+///
+/// Ordering: upcoming dated versions first (earliest date), then overdue dated
+/// versions (earliest date), then undated versions by id.
+pub fn upcoming_release(releases: &[ProjectRelease], today: CivilDate) -> Option<&ProjectRelease> {
+    releases
+        .iter()
+        .filter(|release| {
+            !release.released && release.release_date.is_some_and(|date| date >= today)
+        })
+        .min_by_key(|release| (release.release_date, release.id))
+        .or_else(|| {
+            releases
+                .iter()
+                .filter(|release| !release.released && release.release_date.is_some())
+                .min_by_key(|release| (release.release_date, release.id))
+        })
+        .or_else(|| {
+            releases
+                .iter()
+                .filter(|release| !release.released && release.release_date.is_none())
+                .min_by_key(|release| release.id)
+        })
 }

@@ -1,4 +1,3 @@
-use super::DropdownKind;
 use super::TimelineScale;
 use super::WorkspaceView;
 use crate::Theme;
@@ -18,10 +17,11 @@ use crate::actions::ToggleColAssignee;
 use crate::actions::ToggleColEndDate;
 use crate::actions::ToggleColExpectedLaunch;
 use crate::actions::ToggleColPriority;
-use crate::actions::ToggleColRemarks;
 use crate::actions::ToggleColStage;
 use crate::actions::ToggleColStartDate;
+use crate::actions::ToggleProjectInspector;
 use crate::actions::ToggleSidebar;
+use crate::actions::ToggleTaskInspector;
 use crate::actions::UndoAction;
 use crate::actions::ZoomWindow;
 use crate::gantt::render_confirm_dialog;
@@ -45,6 +45,14 @@ impl Render for WorkspaceView {
             flux_macos::sync_sidebar_material(&*window, theme.is_dark);
             self.last_synced_dark = Some(theme.is_dark);
         }
+        if !self.focus_handle.contains_focused(window, cx) {
+            let focus = self.focus_handle.clone();
+            window.defer(cx, move |window, cx| {
+                if !focus.contains_focused(window, cx) {
+                    window.focus(&focus, cx);
+                }
+            });
+        }
         div()
             .relative()
             .size_full()
@@ -58,14 +66,8 @@ impl Render for WorkspaceView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {
-                    let had_stage_popover = this
-                        .active_dropdown()
-                        .is_some_and(|dropdown| dropdown.kind == DropdownKind::Stage)
-                        || this.stage_popover_state.inline_reason.is_some();
                     this.dismiss_overlays(cx);
-                    if had_stage_popover {
-                        window.focus(&this.focus_handle, cx);
-                    }
+                    window.focus(&this.focus_handle, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
@@ -93,6 +95,20 @@ impl Render for WorkspaceView {
                     return;
                 }
                 this.toggle_sidebar(cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleProjectInspector, _window, cx| {
+                    if !this.can_handle_workspace_action() {
+                        return;
+                    }
+                    this.toggle_inspector_tab(super::InspectorTab::Project, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ToggleTaskInspector, _window, cx| {
+                if !this.can_handle_workspace_action() {
+                    return;
+                }
+                this.toggle_inspector_tab(super::InspectorTab::Task, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleCalendarOnly, _window, cx| {
                 if !this.can_handle_workspace_action() {
@@ -181,12 +197,6 @@ impl Render for WorkspaceView {
                 }
                 this.toggle_column_visibility(6, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleColRemarks, _window, cx| {
-                if !this.can_handle_workspace_action() {
-                    return;
-                }
-                this.toggle_column_visibility(7, cx);
-            }))
             .on_action(cx.listener(|_this, _: &MinimizeWindow, window, _cx| {
                 window.minimize_window();
             }))
@@ -202,6 +212,39 @@ impl Render for WorkspaceView {
                 })
                 .child(render_gantt(self, window, cx))
                 .child(self.hover_card_view.clone())
+                .when(self.has_dismissible_popover(), |el| {
+                    el.child(
+                        gpui::deferred(
+                            div()
+                                .id("popover-dismiss-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _event, window, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_all_popovers();
+                                        this.inspector_color_picker_open = false;
+                                        this.inspector_group_picker_open = false;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, _event, window, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_all_popovers();
+                                        this.inspector_color_picker_open = false;
+                                        this.inspector_group_picker_open = false;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .with_priority(1),
+                    )
+                })
                 .when_some(self.confirm_dialog(), |el, dialog| {
                     el.child(render_confirm_dialog(dialog, self.confirm_focus, theme, cx))
                 })
@@ -246,8 +289,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let task = task_repo
@@ -256,7 +297,6 @@ mod tests {
                 title: "测试任务".into(),
                 priority: flux_core::TaskPriority::P1,
                 assignees: Vec::new(),
-                remarks: Vec::new(),
                 expected_launch_date: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
@@ -367,8 +407,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let make_task = |title: &str| {
@@ -378,7 +416,6 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    remarks: Vec::new(),
                     expected_launch_date: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
@@ -607,8 +644,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let make_task = |title: &str| {
@@ -618,7 +653,6 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    remarks: Vec::new(),
                     expected_launch_date: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
@@ -864,8 +898,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let task = task_repo
@@ -874,7 +906,6 @@ mod tests {
                 title: "键盘确认".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                remarks: Vec::new(),
                 expected_launch_date: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
@@ -979,8 +1010,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let task = task_repo
@@ -989,7 +1018,6 @@ mod tests {
                 title: "跳过测试".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                remarks: Vec::new(),
                 expected_launch_date: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
@@ -1017,7 +1045,6 @@ mod tests {
                 title: "完整流水线".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                remarks: Vec::new(),
                 expected_launch_date: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
@@ -1092,8 +1119,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let make_task = |title: &str| {
@@ -1103,7 +1128,6 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    remarks: Vec::new(),
                     expected_launch_date: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
@@ -1256,8 +1280,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let make_task = |title: &str| {
@@ -1267,7 +1289,6 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    remarks: Vec::new(),
                     expected_launch_date: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
@@ -1363,8 +1384,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let task = task_repo
@@ -1373,7 +1392,6 @@ mod tests {
                 title: "跳转任务".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                remarks: Vec::new(),
                 expected_launch_date: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
@@ -1518,8 +1536,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let make_task = |title: &str| {
@@ -1529,7 +1545,6 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    remarks: Vec::new(),
                     expected_launch_date: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
@@ -1782,8 +1797,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let task = task_repo
@@ -1792,7 +1805,6 @@ mod tests {
                 title: "撤销测试任务".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                remarks: Vec::new(),
                 expected_launch_date: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
@@ -1961,7 +1973,6 @@ mod tests {
             title: "新建撤销任务".into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            remarks: Vec::new(),
             expected_launch_date: None,
             start_date: flux_core::CivilDate::today(),
             end_date: flux_core::CivilDate::today().add_days(2),
@@ -2013,8 +2024,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let make_task = |title: &str| {
@@ -2024,7 +2033,6 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    remarks: Vec::new(),
                     expected_launch_date: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
@@ -2237,8 +2245,6 @@ mod tests {
                 description: String::new(),
                 color_hex: 0x00_71EC,
                 current_version: String::new(),
-                next_version: String::new(),
-                next_release_date: None,
             })
             .expect("project created");
         let make_task = |title: &str| {
@@ -2248,7 +2254,6 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    remarks: Vec::new(),
                     expected_launch_date: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
@@ -2263,17 +2268,13 @@ mod tests {
         let delayed = make_task("延期");
         let today = flux_core::CivilDate::today();
         task_repo
-            .update(
+            .patch_task(
                 delayed.id,
-                &flux_core::UpdateTask {
-                    title: delayed.title.clone(),
-                    priority: delayed.priority,
-                    assignees: delayed.assignees.clone(),
-                    remarks: delayed.remarks.clone(),
-                    expected_launch_date: Some(today),
-                    start_date: today,
-                    end_date: today.add_days(3),
-                    status: TaskStatus::Pending,
+                &flux_core::TaskPatch {
+                    expected_launch_date: Some(Some(today)),
+                    start_date: Some(today),
+                    end_date: Some(today.add_days(3)),
+                    ..flux_core::TaskPatch::default()
                 },
             )
             .expect("delayed task updated");
@@ -2435,5 +2436,181 @@ mod tests {
                 assert_eq!(visible_ids(view).len(), 5);
             });
         });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn focus_date_picker_groups_links_and_project_autosave_regressions(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "回归项目".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+            })
+            .expect("project created");
+        let today = flux_core::CivilDate::today();
+        let task_a = task_repo
+            .create(&NewTask {
+                project_id: project.id,
+                title: "任务 A".into(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                expected_launch_date: None,
+                start_date: today,
+                end_date: today.add_days(3),
+                status: TaskStatus::Pending,
+            })
+            .expect("task A created");
+        let task_b = task_repo
+            .create(&NewTask {
+                project_id: project.id,
+                title: "任务 B".into(),
+                priority: TaskPriority::P2,
+                assignees: Vec::new(),
+                expected_launch_date: None,
+                start_date: today,
+                end_date: today.add_days(4),
+                status: TaskStatus::Pending,
+            })
+            .expect("task B created");
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-regressions-v41"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        // 1. Focus restoration after temporary editors unmount & root focus recovery.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.begin_task_cell_edit(
+                    task_a.id,
+                    crate::workspace::EditableField::Title,
+                    window,
+                    cx,
+                );
+                view.cancel_cell_edit(cx);
+                window.blur(cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let root_focus = root.read(cx).focus_handle.clone();
+            assert_eq!(window.focused(cx), Some(root_focus));
+        });
+
+        // 2. Calendar picker works in calendar_only mode, closes on pick, and syncs Release milestone.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.calendar_only = true;
+                view.open_date_picker(
+                    task_a.id,
+                    crate::workspace::DateField::ExpectedLaunch,
+                    point(px(200.0), px(200.0)),
+                    cx,
+                );
+                assert!(view.active_date_picker().is_some());
+                let target_date = today.add_days(7);
+                view.pick_date_picker_date(Some(target_date), None, cx);
+                assert!(view.active_date_picker().is_none());
+                let updated = view
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == task_a.id)
+                    .expect("task A present");
+                assert_eq!(updated.expected_launch_date, Some(target_date));
+                let release_ms = updated
+                    .milestones
+                    .iter()
+                    .find(|m| m.key == flux_core::MilestoneKey::Release)
+                    .expect("release milestone present");
+                assert_eq!(release_ms.planned_date, Some(target_date));
+                view.calendar_only = false;
+            });
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        // 3. Switching tasks resets link drafts and edit index to prevent cross-task overwrite.
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.select_task(task_a.id, cx);
+                view.inspector_link_title_input
+                    .update(cx, |input, cx| input.set_value("PROJ-1", cx));
+                view.inspector_link_url_input
+                    .update(cx, |input, cx| input.set_value("https://example.com/1", cx));
+                view.inspector_link_edit_index = Some(0);
+                view.inspector_adding_link = true;
+
+                view.select_task(task_b.id, cx);
+                assert_eq!(view.inspector_link_title_input.read(cx).value(), "");
+                assert_eq!(view.inspector_link_url_input.read(cx).value(), "");
+                assert_eq!(view.inspector_link_edit_index, None);
+                assert!(!view.inspector_adding_link);
+            });
+        });
+
+        // 4. Invalid task space URL blocks persistence and flags inline error; valid URL persists.
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.inspector_project_task_space_input
+                    .update(cx, |input, cx| {
+                        input.set_value("https://example.com:badport", cx);
+                    });
+                view.submit_project_info(cx);
+                assert!(view.inspector_task_space_error.is_some());
+                assert_eq!(view.selected_project().expect("project").task_space_url, "");
+
+                view.inspector_project_task_space_input
+                    .update(cx, |input, cx| {
+                        input.set_value("https://jira.example.com/browse", cx);
+                    });
+                view.submit_project_info(cx);
+                assert!(view.inspector_task_space_error.is_none());
+                assert_eq!(
+                    view.selected_project().expect("project").task_space_url,
+                    "https://jira.example.com/browse"
+                );
+            });
+        });
+        visual.run_until_parked();
+
+        // 5. Group dissolve bumps tasks_version and clears stale selected_group_id.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.selected_task_ids = vec![task_a.id, task_b.id];
+                view.group_selected_tasks(window, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                let group_id = view.task_groups.first().expect("group created").id;
+                view.selected_group_id = Some(group_id);
+                let version_before = view.tasks_version;
+                view.dissolve_group(group_id, cx);
+                assert!(view.tasks_version > version_before);
+                assert_eq!(view.selected_group_id, None);
+            });
+        });
+        visual.run_until_parked();
     }
 }

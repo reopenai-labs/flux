@@ -496,6 +496,9 @@ impl WorkspaceView {
         else {
             return;
         };
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         self.set_date_cell_menu(None);
         let (start, end) = if start <= end {
             (start, end)
@@ -519,6 +522,7 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 match result {
                     Ok(id) => {
                         let item = WorkdayOverride {
@@ -548,6 +552,9 @@ impl WorkspaceView {
 
     /// Deletes a manual workday override and refreshes the calendar.
     pub(crate) fn delete_workday_override(&mut self, id: i64, cx: &mut Context<'_, Self>) {
+        if !self.acquire_data_write_guard() {
+            return;
+        }
         let item = self
             .calendar_overrides
             .iter()
@@ -560,6 +567,7 @@ impl WorkspaceView {
                 .spawn(async move { repo.delete_override(id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.release_data_write_guard();
                 match result {
                     Ok(()) => {
                         if let Some(item) = item {

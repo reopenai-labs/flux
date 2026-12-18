@@ -1,6 +1,7 @@
 use super::STAGE_BY_ID_SQL;
 use super::TaskRepository;
 use crate::StorageError;
+use crate::project_repo::upsert_members_active;
 use flux_core::CivilDate;
 use flux_core::MilestoneKey;
 use flux_core::StageAction;
@@ -69,6 +70,7 @@ impl TaskRepository {
         self.db.with_transaction(|tx| {
             update_stage_record(tx, task_id, stage_id, input, now)?;
             let stages = finalize_stage_transaction(tx, task_id, now)?;
+            extend_task_start_date(tx, task_id, now)?;
             fetch_task_with_pipeline_stages(tx, task_id, &stages)
         })
     }
@@ -91,6 +93,7 @@ impl TaskRepository {
             if let Some(wait_update) = wait_update {
                 apply_stage_wait_update(tx, task_id, stage_id, wait_update, &mut stages)?;
             }
+            extend_task_start_date(tx, task_id, now)?;
             fetch_task_with_pipeline_stages(tx, task_id, &stages)
         })
     }
@@ -100,7 +103,7 @@ impl TaskRepository {
         task_id: TaskId,
         stage_id: StageId,
         input: &UpdateStagePlan,
-        _now: i64,
+        now: i64,
     ) -> Result<Task, StorageError> {
         self.db.with_transaction(|tx| {
             let stage = load_stage(tx, task_id, stage_id)?;
@@ -119,6 +122,18 @@ impl TaskRepository {
                     task_id.as_i64(),
                 ],
             )?;
+            if stage.stage_key == StageKey::Release {
+                tx.execute(
+                    "UPDATE gantt_tasks SET expected_launch_date = ?1, updated_at = ?2
+                     WHERE id = ?3",
+                    params![
+                        input.planned_end.map(CivilDate::format_iso),
+                        now,
+                        task_id.as_i64(),
+                    ],
+                )?;
+                upsert_milestone_planned(tx, task_id, MilestoneKey::Release, input.planned_end)?;
+            }
             fetch_task_with_pipeline(tx, task_id)
         })
     }
@@ -176,6 +191,7 @@ impl TaskRepository {
                 StageAction::Delete { stage_id } => apply_delete_stage(tx, task_id, *stage_id)?,
             }
             let stages = finalize_stage_transaction(tx, task_id, now)?;
+            extend_task_start_date(tx, task_id, now)?;
             fetch_task_with_pipeline_stages(tx, task_id, &stages)
         })
     }
@@ -308,7 +324,8 @@ fn validate_stage_update(
     Ok(())
 }
 
-/// Ensures any assignee added on a stage is also present in the task's assignee list.
+/// Ensures any assignee added on a stage is also present in the task's assignee list,
+/// and registers all assignees in the project member directory.
 fn merge_stage_assignees_into_task(
     conn: &Connection,
     task_id: TaskId,
@@ -318,11 +335,13 @@ fn merge_stage_assignees_into_task(
     if assignees.is_empty() {
         return Ok(());
     }
-    let task_assignees_raw: String = conn.query_row(
-        "SELECT assignees_json FROM gantt_tasks WHERE id = ?1",
+    let (task_assignees_raw, project_id_raw): (String, i64) = conn.query_row(
+        "SELECT assignees_json, project_id FROM gantt_tasks WHERE id = ?1",
         params![task_id.as_i64()],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let project_id = flux_core::ProjectId(project_id_raw);
+    upsert_members_active(conn, project_id, assignees)?;
     let mut task_assignees: Vec<String> = serde_json::from_str(&task_assignees_raw)
         .map_err(|err| StorageError::InvalidData(format!("invalid task assignees_json: {err}")))?;
     let mut changed = false;
@@ -337,6 +356,7 @@ fn merge_stage_assignees_into_task(
             changed = true;
         }
     }
+    upsert_members_active(conn, project_id, &task_assignees)?;
     if changed {
         let merged_json = serialize_string_list(&task_assignees, "assignees")?;
         conn.execute(
@@ -729,6 +749,43 @@ fn sync_milestones(
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn extend_task_start_date(
+    conn: &Connection,
+    task_id: TaskId,
+    now: i64,
+) -> Result<(), StorageError> {
+    let start_raw: Option<String> = conn
+        .query_row(
+            "SELECT start_date FROM gantt_tasks WHERE id = ?1",
+            params![task_id.as_i64()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(start_raw) = start_raw else {
+        return Ok(());
+    };
+    let Some(current_start) = CivilDate::parse_iso(&start_raw) else {
+        return Ok(());
+    };
+    let stages = query_stages_for_task(conn, task_id)?;
+    let earliest = stages
+        .iter()
+        .filter(|stage| !stage.skipped)
+        .filter_map(TaskStage::started_date)
+        .min();
+    if let Some(earliest) = earliest
+        && earliest < current_start
+    {
+        conn.execute(
+            "UPDATE gantt_tasks
+             SET start_date = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![earliest.format_iso(), now, task_id.as_i64()],
+        )?;
     }
     Ok(())
 }
