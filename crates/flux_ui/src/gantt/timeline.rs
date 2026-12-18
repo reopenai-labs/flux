@@ -10,7 +10,7 @@ use crate::Theme;
 use crate::workspace::{BarDragMode, DraggedGroup, DraggedTask, EditableField, WorkspaceView};
 use flux_core::{
     CalendarSpan, CalendarSpanKind, CivilDate, DayKind, ExpectedDeliveryStatus, OverrideEffect,
-    Task, TaskGroup, format_assignees,
+    Task, TaskGroup,
 };
 use gpui::{
     Context, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, div, prelude::*, px, rgb,
@@ -686,17 +686,12 @@ pub(super) fn render_timeline_row(
     let bar_width = (f32_from_i64(duration) * day_width + GANTT_BAR_PADDING_X * 2.0).max(20.0);
     let fill_width = bar_width * (f32::from(task.status.progress_percent()) / 100.0);
 
-    let bar_label: SharedString = if task.assignees.is_empty() {
-        format!("[{}] {}", task.priority.as_str(), task.title).into()
-    } else {
-        format!(
-            "[{}] {} · {}",
-            task.priority.as_str(),
-            task.title,
-            format_assignees(&task.assignees)
-        )
-        .into()
-    };
+    let bar_label: SharedString = view
+        .derived_gantt_cache
+        .as_ref()
+        .and_then(|cache| cache.bar_labels.get(&task_id))
+        .cloned()
+        .unwrap_or_else(|| super::format_bar_label(task));
 
     let launch_marker_left = task.expected_launch_date.and_then(|launch| {
         let offset = timeline_start.days_between(launch);

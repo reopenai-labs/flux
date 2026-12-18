@@ -1160,6 +1160,33 @@ pub(super) fn render_filter_popover(
                                 )
                             }),
                     )
+                    .when(view.filter_progress.is_some(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(theme.font_px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("快捷筛选"),
+                                )
+                                .child(div().flex().flex_wrap().gap_1().when_some(
+                                    view.filter_progress,
+                                    |el, bucket| {
+                                        el.child(filter_chip(
+                                            ("filter-quick-progress", bucket.index()),
+                                            format!("{} ×", bucket.label()),
+                                            true,
+                                            theme,
+                                            cx,
+                                            |this, _cx| this.filter_progress = None,
+                                        ))
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -1225,7 +1252,7 @@ pub(super) fn render_filter_popover(
                                     cx.notify();
                                 }),
                             )
-                            .child("仅看延期风险")
+                            .child("仅看延期")
                             .child(
                                 div()
                                     .text_size(theme.font_px(12.0))

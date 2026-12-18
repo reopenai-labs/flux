@@ -17,6 +17,7 @@ use gpui::{
 };
 
 use crate::gantt::HoverCardView;
+use crate::gantt::ProgressBucket;
 use crate::settings::SettingsTab;
 use crate::settings::SettingsView;
 use crate::sidebar::SidebarView;
@@ -36,6 +37,9 @@ pub(crate) const DEFAULT_COL_VISIBLE: [bool; 8] = [true, true, true, true, true,
 /// Default display order for the 8 Gantt table columns.
 pub(crate) const DEFAULT_COL_ORDER: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
+/// Index of the `备注` column in the 8-column layout.
+pub(crate) const REMARKS_COL_INDEX: usize = 7;
+
 fn sanitize_col_order(raw: Option<[usize; 8]>) -> [usize; 8] {
     let Some(order) = raw else {
         return DEFAULT_COL_ORDER;
@@ -53,8 +57,22 @@ fn sanitize_col_order(raw: Option<[usize; 8]>) -> [usize; 8] {
 /// Feature switch controlling whether the left project sidebar can be resized by dragging.
 pub(crate) const SIDEBAR_RESIZABLE: bool = true;
 
-/// Maximum allowed width (in logical px) for any column.
-const MAX_COL_WIDTH: f32 = 800.0;
+/// Maximum allowed width (in logical px) for regular columns.
+const MAX_COL_WIDTH: f32 = 420.0;
+
+/// Maximum allowed width (in logical px) for the trailing `备注` column, which
+/// may absorb any extra table-pane width and stretch with the pane divider.
+const MAX_REMARKS_COL_WIDTH: f32 = MAX_TABLE_PANE_WIDTH;
+
+/// Returns the drag-resize ceiling for a column. Only a trailing `备注` column
+/// may stretch beyond the regular fixed column maximum.
+pub(crate) fn max_width_for_column(col_index: usize, last_visible_col: Option<usize>) -> f32 {
+    if last_visible_col == Some(col_index) && col_index == REMARKS_COL_INDEX {
+        MAX_REMARKS_COL_WIDTH
+    } else {
+        MAX_COL_WIDTH
+    }
+}
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 256.0;
 const MIN_SIDEBAR_WIDTH: f32 = DEFAULT_SIDEBAR_WIDTH;
@@ -387,6 +405,8 @@ pub(crate) struct DerivedGanttCache {
     pub(crate) total_days: usize,
     pub(crate) visible_task_indices: Vec<usize>,
     pub(crate) task_override_indices: HashMap<TaskId, Vec<usize>>,
+    pub(crate) status_bar_stats: crate::gantt::StatusBarStats,
+    pub(crate) bar_labels: HashMap<TaskId, SharedString>,
 }
 
 /// Cached per-timeline-window calendar classifications and spans.
@@ -582,6 +602,7 @@ pub(crate) struct StageWriteJob {
     pub task_id: TaskId,
     pub kind: StageWriteKind,
     pub now: i64,
+    pub before: Option<Task>,
 }
 
 pub(crate) enum StageWriteKind {
@@ -609,6 +630,16 @@ impl StageWriteJob {
             StageWriteKind::UpdateWait { .. } => "更新等待信息失败，请重试",
             StageWriteKind::UpdatePlan { .. } => "更新期望交付失败，请重试",
             StageWriteKind::Action(_) | StageWriteKind::Update { .. } => "更新阶段失败，请重试",
+        }
+    }
+
+    pub(crate) const fn undo_label(&self) -> &'static str {
+        match self.kind {
+            StageWriteKind::Initialize => "初始化交付阶段",
+            StageWriteKind::Action(_) => "流转阶段",
+            StageWriteKind::Update { .. } => "编辑阶段",
+            StageWriteKind::UpdateWait { .. } => "编辑等待信息",
+            StageWriteKind::UpdatePlan { .. } => "修改期望交付",
         }
     }
 }
@@ -653,6 +684,7 @@ pub struct WorkspaceView {
     pub(crate) filter_stage: Option<StageKey>,
     pub(crate) filter_assignee: Option<String>,
     pub(crate) filter_risky_only: bool,
+    pub(crate) filter_progress: Option<ProgressBucket>,
     calendar_repo: CalendarRepository,
     pub(crate) calendar: Arc<WorkCalendar>,
     pub(crate) calendar_overrides: Vec<WorkdayOverride>,
@@ -694,6 +726,10 @@ pub struct WorkspaceView {
     pub(crate) pending_stage_tasks: HashSet<TaskId>,
     stage_write_queue: VecDeque<StageWriteJob>,
     stage_write_in_flight: bool,
+    undo_stack: undo::UndoStack,
+    pub(crate) undo_notice: Option<String>,
+    undo_notice_token: u64,
+    undo_notice_timer: Option<gpui::Task<()>>,
     last_synced_dark: Option<bool>,
     pub(crate) sidebar_view: Entity<SidebarView>,
     pub(crate) settings_view: Entity<SettingsView>,
@@ -740,6 +776,7 @@ mod render;
 mod stages;
 mod table;
 mod tasks;
+mod undo;
 
 fn update_payload_from(task: &Task) -> UpdateTask {
     UpdateTask {
@@ -813,6 +850,8 @@ mod tests {
     use flux_core::CivilDate;
 
     use super::compute_default_left_date;
+    use super::max_width_for_column;
+    use super::{MAX_COL_WIDTH, MAX_REMARKS_COL_WIDTH};
 
     #[test]
     fn default_left_date_rules() -> Result<(), Box<dyn std::error::Error>> {
@@ -842,5 +881,12 @@ mod tests {
             "2026-12-10"
         );
         Ok(())
+    }
+
+    #[test]
+    fn column_width_limits_only_unlock_trailing_remarks() {
+        assert_eq!(max_width_for_column(6, Some(6)), MAX_COL_WIDTH);
+        assert_eq!(max_width_for_column(7, Some(6)), MAX_COL_WIDTH);
+        assert_eq!(max_width_for_column(7, Some(7)), MAX_REMARKS_COL_WIDTH);
     }
 }

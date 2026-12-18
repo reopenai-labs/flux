@@ -10,6 +10,7 @@ use super::MIN_COL_WIDTHS;
 use super::MIN_TABLE_PANE_WIDTH;
 use super::WorkspaceView;
 use super::estimate_text_width;
+use super::undo::UndoOp;
 use super::update_payload_from;
 use crate::actions::register_app_menus;
 use crate::text_input::TextInput;
@@ -46,11 +47,22 @@ impl WorkspaceView {
         self.col_visible[col_index] = !was_visible;
         let col_w = self.col_widths[col_index];
         let total = self.total_table_columns_width();
+        let remarks_last = self.last_visible_is_remarks();
         if was_visible {
-            self.table_pane_width = self.table_pane_width.min(total).max(MIN_TABLE_PANE_WIDTH);
+            let next_pane = if remarks_last {
+                self.table_pane_width
+            } else {
+                self.table_pane_width.min(total)
+            };
+            self.table_pane_width = next_pane.max(MIN_TABLE_PANE_WIDTH);
         } else {
-            self.table_pane_width =
-                (self.table_pane_width + col_w).clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            let next_pane = self.table_pane_width + col_w;
+            let next_pane = if remarks_last {
+                next_pane
+            } else {
+                next_pane.min(total)
+            };
+            self.table_pane_width = next_pane.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         }
         let max_scroll = (total - self.table_pane_width).max(0.0);
         let cur_scroll = (-f32::from(self.table_h_scroll.offset().x)).clamp(0.0, max_scroll);
@@ -401,7 +413,7 @@ impl WorkspaceView {
                 .spawn(async move {
                     let created = task_repo.create(&payload)?;
                     let tasks = task_repo.list_by_project(project_id)?;
-                    Ok::<_, flux_storage::StorageError>((created.id, tasks))
+                    Ok::<_, flux_storage::StorageError>((created, tasks))
                 })
                 .await;
 
@@ -410,7 +422,14 @@ impl WorkspaceView {
                     return;
                 }
                 match result {
-                    Ok((created_id, tasks)) => {
+                    Ok((created, tasks)) => {
+                        let created_id = created.id;
+                        this.push_undo(
+                            "新建任务",
+                            UndoOp::CreateTask {
+                                snapshot: Box::new(created),
+                            },
+                        );
                         this.apply_tasks_and_adapt_timeline(tasks);
                         this.status_message = None;
                         if focus_assignees {
@@ -459,12 +478,13 @@ impl WorkspaceView {
             input.set_value(formatted_with_comma, cx);
         });
 
-        let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
+        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
             return;
         };
+        let mut updated = existing;
         let list = match field {
-            EditableField::Assignees => &mut task.assignees,
-            EditableField::Remarks => &mut task.remarks,
+            EditableField::Assignees => &mut updated.assignees,
+            EditableField::Remarks => &mut updated.remarks,
             EditableField::Title => return,
         };
         if *list == parsed {
@@ -472,8 +492,8 @@ impl WorkspaceView {
             return;
         }
         *list = parsed;
-        let payload = update_payload_from(task);
-        self.update_task_async(task_id, payload, cx);
+        let payload = update_payload_from(&updated);
+        self.update_task_async(task_id, payload, "编辑标签", cx);
     }
 
     /// Removes a single tag from `负责人` or `备注` and persists immediately.
@@ -484,12 +504,13 @@ impl WorkspaceView {
         index: usize,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
+        let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
             return;
         };
+        let mut updated = existing;
         let list = match field {
-            EditableField::Assignees => &mut task.assignees,
-            EditableField::Remarks => &mut task.remarks,
+            EditableField::Assignees => &mut updated.assignees,
+            EditableField::Remarks => &mut updated.remarks,
             EditableField::Title => return,
         };
         if index >= list.len() {
@@ -497,7 +518,7 @@ impl WorkspaceView {
         }
         list.remove(index);
         let updated_text = list.join(", ");
-        let payload = update_payload_from(task);
+        let payload = update_payload_from(&updated);
         if let Some(edit) = self.active_cell_edit()
             && edit.target == CellEditTarget::Existing(task_id, field)
         {
@@ -506,7 +527,7 @@ impl WorkspaceView {
                 input.set_value(updated_text, cx);
             });
         }
-        self.update_task_async(task_id, payload, cx);
+        self.update_task_async(task_id, payload, "移除标签", cx);
     }
 
     pub(super) fn compute_fitted_column_widths(&self) -> [f32; 8] {
@@ -568,9 +589,14 @@ impl WorkspaceView {
         self.col_widths[col_index] = new_w;
         let delta = new_w - old_w;
         let total = self.total_table_columns_width();
-        self.table_pane_width = (self.table_pane_width + delta)
-            .min(total)
-            .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+        let next_pane = self.table_pane_width + delta;
+        self.table_pane_width = if self.last_visible_is_remarks() {
+            next_pane.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH)
+        } else {
+            next_pane
+                .min(total)
+                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH)
+        };
         self.persist_ui_state(cx);
         cx.notify();
     }
@@ -618,6 +644,10 @@ impl WorkspaceView {
         order.insert(to_pos, moved);
         if let Ok(arr) = <[usize; 8]>::try_from(order) {
             self.col_order = arr;
+            if !self.last_visible_is_remarks() {
+                let total = self.total_table_columns_width();
+                self.table_pane_width = self.table_pane_width.min(total).max(MIN_TABLE_PANE_WIDTH);
+            }
             self.persist_ui_state(cx);
             cx.notify();
         }
@@ -656,7 +686,7 @@ impl WorkspaceView {
                     return;
                 }
 
-                self.create_task_async(project_id, payload, cx);
+                self.create_task_async(project_id, payload, "新建任务", cx);
             }
             CellEditTarget::Existing(task_id, field) => {
                 let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
@@ -683,7 +713,7 @@ impl WorkspaceView {
                     }
                 }
 
-                self.update_task_async(task_id, payload, cx);
+                self.update_task_async(task_id, payload, "编辑任务", cx);
             }
         }
     }
@@ -693,7 +723,7 @@ impl WorkspaceView {
         let Some(prompt) = self.take_duplicate_prompt() else {
             return;
         };
-        self.create_task_async(prompt.project_id, prompt.payload, cx);
+        self.create_task_async(prompt.project_id, prompt.payload, "新建任务", cx);
     }
 
     /// Cancels adding a duplicate task and locates + highlights the existing task.

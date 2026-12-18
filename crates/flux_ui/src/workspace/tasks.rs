@@ -6,6 +6,7 @@ use super::DropdownKind;
 use super::ExpectedMarkerDrag;
 use super::TaskContextMenu;
 use super::WorkspaceView;
+use super::undo::UndoOp;
 use super::update_payload_from;
 use flux_core::CivilDate;
 use flux_core::NewTask;
@@ -46,6 +47,7 @@ impl WorkspaceView {
         self.filter_stage = None;
         self.filter_assignee = None;
         self.filter_risky_only = false;
+        self.filter_progress = None;
         self.search_query.clear();
         self.bump_filter_version();
         self.search_input
@@ -377,7 +379,7 @@ impl WorkspaceView {
             }
         }
 
-        self.update_task_async(task_id, payload, cx);
+        self.update_task_async(task_id, payload, "修改日期", cx);
     }
 
     pub(crate) fn open_table_task_context_menu(
@@ -446,13 +448,14 @@ impl WorkspaceView {
         };
         let mut payload = update_payload_from(&existing);
         payload.priority = priority;
-        self.update_task_async(task_id, payload, cx);
+        self.update_task_async(task_id, payload, "修改优先级", cx);
     }
 
     pub(super) fn create_task_async(
         &mut self,
         project_id: ProjectId,
         payload: NewTask,
+        undo_label: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
         let task_repo = self.task_repo.clone();
@@ -471,6 +474,12 @@ impl WorkspaceView {
                 }
                 match result {
                     Ok(task) => {
+                        this.push_undo(
+                            undo_label,
+                            UndoOp::CreateTask {
+                                snapshot: Box::new(task.clone()),
+                            },
+                        );
                         this.apply_task_update_and_adapt_timeline(task);
                         this.status_message = None;
                     }
@@ -490,6 +499,7 @@ impl WorkspaceView {
         &mut self,
         task_id: TaskId,
         payload: UpdateTask,
+        undo_label: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
         let Some(project_id) = self.selected_project_id else {
@@ -497,6 +507,7 @@ impl WorkspaceView {
         };
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
+        let before = self.tasks.iter().find(|task| task.id == task_id).cloned();
         self.status_message = None;
 
         cx.spawn(async move |this, cx| {
@@ -512,6 +523,17 @@ impl WorkspaceView {
                 match result {
                     Ok(task) => {
                         if this.tasks.iter().any(|existing| existing.id == task.id) {
+                            if let Some(before) = before
+                                && before != task
+                            {
+                                this.push_undo(
+                                    undo_label,
+                                    UndoOp::TaskSnapshot {
+                                        before: Box::new(before),
+                                        after: Box::new(task.clone()),
+                                    },
+                                );
+                            }
                             this.apply_task_update_and_adapt_timeline(task);
                         } else {
                             this.reload_tasks_for(project_id, cx);
@@ -559,20 +581,14 @@ impl WorkspaceView {
             end_date: task.end_date,
             status: task.status,
         };
-        self.create_task_async(project_id, payload, cx);
+        self.create_task_async(project_id, payload, "复制任务", cx);
     }
 
     pub(crate) fn delete_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
         self.delete_tasks(vec![task_id], cx);
     }
 
-    pub(crate) fn delete_tasks(&mut self, task_ids: Vec<TaskId>, cx: &mut Context<'_, Self>) {
-        if task_ids.is_empty() {
-            return;
-        }
-        let Some(project_id) = self.selected_project_id else {
-            return;
-        };
+    fn clear_deleted_task_ui_state(&mut self, task_ids: &[TaskId], project_id: ProjectId) {
         let is_deleting = |id: TaskId| task_ids.contains(&id);
         self.clear_all_popovers();
         self.set_active_cell_edit(None);
@@ -610,6 +626,22 @@ impl WorkspaceView {
         self.hovered_expected_stage = self
             .hovered_expected_stage
             .filter(|(id, _)| !is_deleting(*id));
+    }
+
+    pub(crate) fn delete_tasks(&mut self, task_ids: Vec<TaskId>, cx: &mut Context<'_, Self>) {
+        if task_ids.is_empty() {
+            return;
+        }
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let delete_snapshot = self.capture_delete_undo_snapshot(&task_ids);
+        let undo_label: &'static str = if task_ids.len() > 1 {
+            "删除多个任务"
+        } else {
+            "删除任务"
+        };
+        self.clear_deleted_task_ui_state(&task_ids, project_id);
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
         let cleanup_ids = task_ids.clone();
@@ -643,6 +675,15 @@ impl WorkspaceView {
                         this.selected_task_ids
                             .retain(|id| !cleanup_ids.contains(id));
                         this.apply_tasks_and_adapt_timeline(tasks);
+                        this.push_undo(
+                            undo_label,
+                            UndoOp::DeleteTasks {
+                                tasks: delete_snapshot.tasks,
+                                groups: delete_snapshot.groups,
+                                slots: delete_snapshot.slots,
+                                overrides: delete_snapshot.overrides,
+                            },
+                        );
                         this.status_message = None;
                         this.reload_calendar(cx);
                     }

@@ -1,6 +1,7 @@
 use super::GroupContextMenu;
 use super::GroupNameEditState;
 use super::WorkspaceView;
+use super::undo::UndoOp;
 use crate::text_input::TextInput;
 use crate::text_input::TextInputEvent;
 use flux_core::GROUP_COLORS;
@@ -69,6 +70,7 @@ impl WorkspaceView {
             .iter()
             .position(|t| member_ids.contains(&t.id))
             .unwrap_or(0);
+        let before_organization = self.capture_organization_snapshot();
 
         let mut remaining = Vec::with_capacity(self.tasks.len());
         let mut grouped = Vec::with_capacity(member_ids.len());
@@ -118,6 +120,7 @@ impl WorkspaceView {
                         this.tasks = tasks;
                         this.bump_tasks_version();
                         this.task_groups = groups;
+                        this.push_organization_undo("创建分组", before_organization);
                         this.status_message = None;
                         this.begin_rename_group(created.id, window, cx);
                     }
@@ -179,11 +182,15 @@ impl WorkspaceView {
         };
         let group_id = edit.group_id;
         let new_name = edit.input.read(cx).value().trim().to_string();
+        let Some(previous) = self.task_groups.iter().find(|g| g.id == group_id).cloned() else {
+            cx.notify();
+            return;
+        };
+        if previous.name == new_name {
+            cx.notify();
+            return;
+        }
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
-            if group.name == new_name {
-                cx.notify();
-                return;
-            }
             group.name.clone_from(&new_name);
         }
         self.bump_filter_version();
@@ -195,18 +202,38 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move { task_repo.rename_group(group_id, &new_name) })
                 .await;
-            if let Err(err) = result {
-                error!(error = %err, "failed to rename task group");
-                let _ = this.update(cx, |this, cx| {
-                    if this.tasks_epoch != epoch {
-                        return;
-                    }
-                    this.status_message = Some("更新分组名称失败，请重试".into());
-                    if let Some(project_id) = project_id {
-                        this.reload_tasks_for(project_id, cx);
-                    }
-                    cx.notify();
-                });
+            match result {
+                Ok(updated) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.tasks_epoch != epoch {
+                            return;
+                        }
+                        this.push_undo(
+                            "重命名分组",
+                            UndoOp::GroupMeta {
+                                group_id,
+                                before_name: previous.name.clone(),
+                                after_name: updated.name.clone(),
+                                before_color: previous.color_hex,
+                                after_color: updated.color_hex,
+                            },
+                        );
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to rename task group");
+                    let _ = this.update(cx, |this, cx| {
+                        if this.tasks_epoch != epoch {
+                            return;
+                        }
+                        this.status_message = Some("更新分组名称失败，请重试".into());
+                        if let Some(project_id) = project_id {
+                            this.reload_tasks_for(project_id, cx);
+                        }
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -226,6 +253,7 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.clear_all_popovers();
+        let previous = self.task_groups.iter().find(|g| g.id == group_id).cloned();
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
             group.color_hex = color_hex;
         }
@@ -237,18 +265,42 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move { task_repo.update_group_color(group_id, color_hex) })
                 .await;
-            if let Err(err) = result {
-                error!(error = %err, "failed to update task group color");
-                let _ = this.update(cx, |this, cx| {
-                    if this.tasks_epoch != epoch {
-                        return;
-                    }
-                    this.status_message = Some("更新分组颜色失败，请重试".into());
-                    if let Some(project_id) = project_id {
-                        this.reload_tasks_for(project_id, cx);
-                    }
-                    cx.notify();
-                });
+            match result {
+                Ok(updated) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.tasks_epoch != epoch {
+                            return;
+                        }
+                        if let Some(previous) = previous
+                            && previous.color_hex != updated.color_hex
+                        {
+                            this.push_undo(
+                                "修改分组颜色",
+                                UndoOp::GroupMeta {
+                                    group_id,
+                                    before_name: previous.name.clone(),
+                                    after_name: updated.name.clone(),
+                                    before_color: previous.color_hex,
+                                    after_color: updated.color_hex,
+                                },
+                            );
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to update task group color");
+                    let _ = this.update(cx, |this, cx| {
+                        if this.tasks_epoch != epoch {
+                            return;
+                        }
+                        this.status_message = Some("更新分组颜色失败，请重试".into());
+                        if let Some(project_id) = project_id {
+                            this.reload_tasks_for(project_id, cx);
+                        }
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -263,6 +315,7 @@ impl WorkspaceView {
         {
             self.set_group_name_edit(None);
         }
+        let before_organization = self.capture_organization_snapshot();
         self.task_groups.retain(|g| g.id != group_id);
         for task in &mut self.tasks {
             if task.group_id == Some(group_id) {
@@ -277,18 +330,29 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move { task_repo.dissolve_group(group_id) })
                 .await;
-            if let Err(err) = result {
-                error!(error = %err, "failed to dissolve task group");
-                let _ = this.update(cx, |this, cx| {
-                    if this.tasks_epoch != epoch {
-                        return;
-                    }
-                    this.status_message = Some("解散分组失败，请重试".into());
-                    if let Some(project_id) = project_id {
-                        this.reload_tasks_for(project_id, cx);
-                    }
-                    cx.notify();
-                });
+            match result {
+                Ok(()) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.tasks_epoch != epoch {
+                            return;
+                        }
+                        this.push_organization_undo("解散分组", before_organization);
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to dissolve task group");
+                    let _ = this.update(cx, |this, cx| {
+                        if this.tasks_epoch != epoch {
+                            return;
+                        }
+                        this.status_message = Some("解散分组失败，请重试".into());
+                        if let Some(project_id) = project_id {
+                            this.reload_tasks_for(project_id, cx);
+                        }
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -339,6 +403,7 @@ impl WorkspaceView {
             .find(|t| target_ids.contains(&t.id))
             .and_then(|t| t.group_id);
         self.clear_all_popovers();
+        let before_organization = self.capture_organization_snapshot();
 
         let mut remaining = Vec::with_capacity(self.tasks.len());
         let mut removed = Vec::with_capacity(target_ids.len());
@@ -372,17 +437,23 @@ impl WorkspaceView {
                     task_repo.remove_tasks_from_group(project_id, &target_ids, &ordered_ids)
                 })
                 .await;
-            if let Err(err) = result {
-                error!(error = %err, "failed to remove selected tasks from group");
-                let _ = this.update(cx, |this, cx| {
-                    if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                        return;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.push_organization_undo("退出分组", before_organization);
+                        cx.notify();
                     }
-                    this.status_message = Some("退出分组失败，请重试".into());
-                    this.reload_tasks_for(project_id, cx);
-                    cx.notify();
-                });
-            }
+                    Err(err) => {
+                        error!(error = %err, "failed to remove selected tasks from group");
+                        this.status_message = Some("退出分组失败，请重试".into());
+                        this.reload_tasks_for(project_id, cx);
+                        cx.notify();
+                    }
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -399,6 +470,7 @@ impl WorkspaceView {
             return;
         };
         self.clear_all_popovers();
+        let before_organization = self.capture_organization_snapshot();
 
         // Move the task right after the last remaining task of its old group so the group stays contiguous.
         let mut task = self.tasks.remove(idx);
@@ -421,17 +493,23 @@ impl WorkspaceView {
                     task_repo.set_task_group_and_reorder(project_id, task_id, None, &ordered_ids)
                 })
                 .await;
-            if let Err(err) = result {
-                error!(error = %err, "failed to remove task from group");
-                let _ = this.update(cx, |this, cx| {
-                    if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                        return;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.push_organization_undo("移出分组", before_organization);
+                        cx.notify();
                     }
-                    this.status_message = Some("移出分组失败，请重试".into());
-                    this.reload_tasks_for(project_id, cx);
-                    cx.notify();
-                });
-            }
+                    Err(err) => {
+                        error!(error = %err, "failed to remove task from group");
+                        this.status_message = Some("移出分组失败，请重试".into());
+                        this.reload_tasks_for(project_id, cx);
+                        cx.notify();
+                    }
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -457,6 +535,7 @@ impl WorkspaceView {
             return;
         };
         let target_group_id = target_task.group_id;
+        let before_organization = self.capture_organization_snapshot();
 
         let mut moved = Vec::with_capacity(source_ids.len());
         let mut remaining = Vec::with_capacity(self.tasks.len());
@@ -506,17 +585,23 @@ impl WorkspaceView {
                 })
                 .await;
 
-            if let Err(err) = result {
-                error!(error = %err, "failed to persist task move");
-                let _ = this.update(cx, |this, cx| {
-                    if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                        return;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.push_organization_undo("移动任务", before_organization);
+                        cx.notify();
                     }
-                    this.status_message = Some("保存任务排序失败，请重试".into());
-                    this.reload_tasks_for(project_id, cx);
-                    cx.notify();
-                });
-            }
+                    Err(err) => {
+                        error!(error = %err, "failed to persist task move");
+                        this.status_message = Some("保存任务排序失败，请重试".into());
+                        this.reload_tasks_for(project_id, cx);
+                        cx.notify();
+                    }
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -535,6 +620,7 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        let before_organization = self.capture_organization_snapshot();
         let mut moved = Vec::with_capacity(source_ids.len());
         let mut remaining = Vec::with_capacity(self.tasks.len());
         for mut task in self.tasks.drain(..) {
@@ -569,17 +655,23 @@ impl WorkspaceView {
                     )
                 })
                 .await;
-            if let Err(err) = result {
-                error!(error = %err, "failed to persist task ungroup drop");
-                let _ = this.update(cx, |this, cx| {
-                    if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                        return;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.push_organization_undo("移出分组", before_organization);
+                        cx.notify();
                     }
-                    this.status_message = Some("移出分组失败，请重试".into());
-                    this.reload_tasks_for(project_id, cx);
-                    cx.notify();
-                });
-            }
+                    Err(err) => {
+                        error!(error = %err, "failed to persist task ungroup drop");
+                        this.status_message = Some("移出分组失败，请重试".into());
+                        this.reload_tasks_for(project_id, cx);
+                        cx.notify();
+                    }
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -590,6 +682,7 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        let before_organization = self.capture_organization_snapshot();
         let mut group_tasks = Vec::new();
         let mut others = Vec::with_capacity(self.tasks.len());
         for task in self.tasks.drain(..) {
@@ -614,17 +707,23 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
                 .await;
-            if let Err(err) = result {
-                error!(error = %err, "failed to persist group move to end");
-                let _ = this.update(cx, |this, cx| {
-                    if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                        return;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.push_organization_undo("调整分组顺序", before_organization);
+                        cx.notify();
                     }
-                    this.status_message = Some("保存分组排序失败，请重试".into());
-                    this.reload_tasks_for(project_id, cx);
-                    cx.notify();
-                });
-            }
+                    Err(err) => {
+                        error!(error = %err, "failed to persist group move to end");
+                        this.status_message = Some("保存分组排序失败，请重试".into());
+                        this.reload_tasks_for(project_id, cx);
+                        cx.notify();
+                    }
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -654,6 +753,7 @@ impl WorkspaceView {
             .iter()
             .find(|t| t.id == target_task_id)
             .and_then(|t| t.group_id);
+        let before_organization = self.capture_organization_snapshot();
 
         let mut group_tasks = Vec::new();
         let mut others = Vec::with_capacity(self.tasks.len());
@@ -700,17 +800,23 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
                 .await;
-            if let Err(err) = result {
-                error!(error = %err, "failed to persist group order");
-                let _ = this.update(cx, |this, cx| {
-                    if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
-                        return;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.push_organization_undo("调整分组顺序", before_organization);
+                        cx.notify();
                     }
-                    this.status_message = Some("保存分组排序失败，请重试".into());
-                    this.reload_tasks_for(project_id, cx);
-                    cx.notify();
-                });
-            }
+                    Err(err) => {
+                        error!(error = %err, "failed to persist group order");
+                        this.status_message = Some("保存分组排序失败，请重试".into());
+                        this.reload_tasks_for(project_id, cx);
+                        cx.notify();
+                    }
+                }
+            });
         })
         .detach();
         cx.notify();

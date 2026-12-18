@@ -2,6 +2,7 @@ use super::DEFAULT_COL_VISIBLE;
 use super::DEFAULT_COL_WIDTHS;
 use super::DEFAULT_SIDEBAR_WIDTH;
 use super::MAX_COL_WIDTH;
+use super::MAX_REMARKS_COL_WIDTH;
 use super::MAX_SIDEBAR_WIDTH;
 use super::MAX_TABLE_PANE_WIDTH;
 use super::MIN_COL_WIDTHS;
@@ -34,6 +35,7 @@ use flux_storage::TaskRepository;
 use gpui::Context;
 use gpui::Point;
 use gpui::ScrollHandle;
+use gpui::SharedString;
 use gpui::Subscription;
 use gpui::point;
 use gpui::prelude::*;
@@ -66,21 +68,37 @@ impl WorkspaceView {
             .unwrap_or(DEFAULT_SIDEBAR_WIDTH)
             .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         let mut col_widths = state.col_widths.unwrap_or(DEFAULT_COL_WIDTHS);
-        for (width, min) in col_widths.iter_mut().zip(MIN_COL_WIDTHS.iter()) {
-            *width = width.clamp(*min, MAX_COL_WIDTH);
-        }
         let mut col_visible = state.col_visible.unwrap_or(DEFAULT_COL_VISIBLE);
         col_visible[0] = true;
         let col_order = sanitize_col_order(state.col_order);
+        let remarks_last = col_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&idx| col_visible[idx])
+            == Some(super::REMARKS_COL_INDEX);
+        for (idx, (width, min)) in col_widths.iter_mut().zip(MIN_COL_WIDTHS.iter()).enumerate() {
+            let max = if remarks_last && idx == super::REMARKS_COL_INDEX {
+                MAX_REMARKS_COL_WIDTH
+            } else {
+                MAX_COL_WIDTH
+            };
+            *width = width.clamp(*min, max);
+        }
         let default_pane_width: f32 = col_widths
             .iter()
             .zip(col_visible.iter())
             .filter_map(|(&w, &visible)| visible.then_some(w))
             .sum();
+        let max_pane_width = if remarks_last {
+            MAX_TABLE_PANE_WIDTH
+        } else {
+            default_pane_width.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH)
+        };
         let table_pane_width = state
             .table_pane_width
             .unwrap_or(default_pane_width)
-            .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            .clamp(MIN_TABLE_PANE_WIDTH, max_pane_width);
         let timeline_scale = state
             .timeline_scale
             .as_deref()
@@ -152,6 +170,7 @@ impl WorkspaceView {
             filter_stage: None,
             filter_assignee: None,
             filter_risky_only: false,
+            filter_progress: None,
             calendar_repo,
             calendar: Arc::new(WorkCalendar::weekday_only()),
             calendar_overrides: Vec::new(),
@@ -193,6 +212,10 @@ impl WorkspaceView {
             pending_stage_tasks: std::collections::HashSet::new(),
             stage_write_queue: std::collections::VecDeque::new(),
             stage_write_in_flight: false,
+            undo_stack: super::undo::UndoStack::new(),
+            undo_notice: None,
+            undo_notice_token: 0,
+            undo_notice_timer: None,
             last_synced_dark: None,
             sidebar_view,
             settings_view,
@@ -283,6 +306,7 @@ impl WorkspaceView {
             || self.filter_stage.is_some()
             || self.filter_assignee.is_some()
             || self.filter_risky_only
+            || self.filter_progress.is_some()
     }
 
     pub(super) fn task_matches_filters(
@@ -341,7 +365,13 @@ impl WorkspaceView {
                 return false;
             }
         }
-        !self.filter_risky_only || task.is_launch_at_risk()
+        if let Some(bucket) = self.filter_progress
+            && !bucket.matches_task(task)
+        {
+            return false;
+        }
+        !self.filter_risky_only
+            || crate::gantt::task_is_delayed(task, CivilDate::today(), &self.calendar)
     }
 
     /// Persists the current workspace layout state to `state.json`.
@@ -422,6 +452,7 @@ impl WorkspaceView {
                         this.project_summaries = summaries;
                         this.bump_sidebar_version();
                         this.selected_project_id = selected_id;
+                        this.undo_stack.reset_for_project(selected_id);
                         this.tasks = tasks;
                         this.task_groups = groups;
                         this.bump_tasks_version();
@@ -470,6 +501,10 @@ impl WorkspaceView {
         self.status_message = None;
         self.hover_pending_task = None;
         self.hover_task_timer = None;
+        self.undo_stack.reset_for_project(self.selected_project_id);
+        self.undo_notice = None;
+        self.undo_notice_token = self.undo_notice_token.wrapping_add(1);
+        self.undo_notice_timer = None;
     }
 
     pub(crate) fn select_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
@@ -595,6 +630,30 @@ impl WorkspaceView {
             .sum()
     }
 
+    /// Returns the column index rendered at the far right of the table.
+    pub(crate) fn last_visible_column(&self) -> Option<usize> {
+        self.col_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&idx| self.col_visible[idx])
+    }
+
+    /// Whether the trailing visible column is `备注`, which may stretch freely.
+    pub(crate) fn last_visible_is_remarks(&self) -> bool {
+        self.last_visible_column() == Some(super::REMARKS_COL_INDEX)
+    }
+
+    /// Maximum width allowed for a column while dragging its divider. The
+    /// trailing `备注` column can stretch far beyond regular column limits,
+    /// while every other column keeps the fixed maximum.
+    /// Maximum width allowed for a column while dragging its divider. The
+    /// trailing `备注` column can stretch far beyond regular column limits,
+    /// while every other column keeps the fixed maximum.
+    pub(crate) fn max_col_width(&self, col_index: usize) -> f32 {
+        super::max_width_for_column(col_index, self.last_visible_column())
+    }
+
     /// Ensures the derived Gantt cache matches the current workspace inputs.
     pub(crate) fn ensure_gantt_cache(&mut self, today: CivilDate) {
         let release_date = self
@@ -613,7 +672,7 @@ impl WorkspaceView {
             return;
         }
         let (timeline_start, total_days) = self.compute_timeline_window_at(today);
-        let visible_task_indices = {
+        let visible_task_indices: Vec<usize> = {
             let query = self.search_query.trim().to_lowercase();
             let group_names: Option<HashMap<TaskGroupId, &str>> = if query.is_empty() {
                 None
@@ -641,6 +700,14 @@ impl WorkspaceView {
                     .push(index);
             }
         }
+        let status_bar_stats =
+            crate::gantt::StatusBarStats::compute(&self.tasks, today, &self.calendar);
+        let mut bar_labels: HashMap<TaskId, SharedString> = HashMap::new();
+        for &index in &visible_task_indices {
+            if let Some(task) = self.tasks.get(index) {
+                bar_labels.insert(task.id, crate::gantt::format_bar_label(task));
+            }
+        }
         self.derived_gantt_cache = Some(super::DerivedGanttCache {
             tasks_version: self.tasks_version,
             filter_version: self.filter_version,
@@ -653,6 +720,8 @@ impl WorkspaceView {
             total_days,
             visible_task_indices,
             task_override_indices,
+            status_bar_stats,
+            bar_labels,
         });
     }
 

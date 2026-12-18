@@ -1,4 +1,5 @@
 use super::WorkspaceView;
+use super::undo::UndoOp;
 use flux_config::AppConfig;
 use flux_config::CalendarSubscription;
 use flux_config::CalendarSubscriptionRole;
@@ -9,6 +10,7 @@ use flux_core::Task;
 use flux_core::TaskId;
 use flux_core::WorkCalendar;
 use flux_core::WorkScope;
+use flux_core::WorkdayOverride;
 use flux_core::now_unix_seconds;
 use flux_core::unix_day_start;
 use flux_ics::sync_subscription;
@@ -495,17 +497,40 @@ impl WorkspaceView {
             return;
         };
         self.set_date_cell_menu(None);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let note_for_repo = note.clone();
         let repo = self.calendar_repo.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    repo.add_override(Some(project_id), Some(task_id), start, end, effect, &note)
+                    repo.add_override(
+                        Some(project_id),
+                        Some(task_id),
+                        start,
+                        end,
+                        effect,
+                        &note_for_repo,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(_) => {
+                    Ok(id) => {
+                        let item = WorkdayOverride {
+                            id,
+                            project_id: Some(project_id),
+                            task_id: Some(task_id),
+                            start,
+                            end,
+                            effect,
+                            note: note.trim().to_string(),
+                        };
+                        this.push_undo("添加工作日覆盖", UndoOp::AddWorkdayOverride { item });
                         this.status_message = None;
                         this.reload_calendar(cx);
                     }
@@ -523,6 +548,11 @@ impl WorkspaceView {
 
     /// Deletes a manual workday override and refreshes the calendar.
     pub(crate) fn delete_workday_override(&mut self, id: i64, cx: &mut Context<'_, Self>) {
+        let item = self
+            .calendar_overrides
+            .iter()
+            .find(|item| item.id == id)
+            .cloned();
         let repo = self.calendar_repo.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -530,11 +560,20 @@ impl WorkspaceView {
                 .spawn(async move { repo.delete_override(id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(err) = result {
-                    error!(error = %err, "failed to delete workday override");
-                    this.status_message = Some("删除工作日覆盖失败，请重试".into());
-                } else {
-                    this.reload_calendar(cx);
+                match result {
+                    Ok(()) => {
+                        if let Some(item) = item {
+                            this.push_undo(
+                                "删除工作日覆盖",
+                                UndoOp::DeleteWorkdayOverride { item },
+                            );
+                        }
+                        this.reload_calendar(cx);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to delete workday override");
+                        this.status_message = Some("删除工作日覆盖失败，请重试".into());
+                    }
                 }
                 cx.notify();
             });

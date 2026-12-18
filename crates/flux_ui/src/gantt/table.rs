@@ -378,7 +378,7 @@ pub(super) fn render_table_group_box(
 
     let last_task_selected = tasks
         .last()
-        .is_some_and(|task| view.selected_task_id == Some(task.id));
+        .is_some_and(|task| view.is_task_selected(task.id));
     div()
         .my(px(GROUP_MARGIN_Y))
         .h(px(box_height))
@@ -479,7 +479,7 @@ pub(super) fn render_task_table_row(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .when(!hide_bottom_border || is_selected, |el| {
+        .when(!hide_bottom_border, |el| {
             el.border_b_1().border_color(if is_selected {
                 theme.accent.opacity(0.4)
             } else {

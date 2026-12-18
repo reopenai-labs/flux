@@ -656,7 +656,8 @@ pub(super) fn render_stage_menu(
         if is_jumpable {
             row = row
                 .group(row_group.clone())
-                .cursor_pointer()
+                .when(!pending, gpui::Styled::cursor_pointer)
+                .when(pending, |el| el.opacity(0.45))
                 .hover(move |s| s.bg(theme.surface_hover))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -723,11 +724,12 @@ pub(super) fn render_stage_menu(
                 } else {
                     theme.text_secondary
                 })
-                .cursor_pointer()
-                .hover(move |s| {
-                    s.bg(theme.surface_hover)
-                        .border_color(theme.accent)
-                        .text_color(theme.accent_text)
+                .when(!pending, |el| {
+                    el.cursor_pointer().hover(move |s| {
+                        s.bg(theme.surface_hover)
+                            .border_color(theme.accent)
+                            .text_color(theme.accent_text)
+                    })
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -762,9 +764,11 @@ pub(super) fn render_stage_menu(
                 .text_size(theme.font_px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.on_accent)
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.accent_fill_hover))
-                .active(move |s| s.bg(theme.accent_fill_active))
+                .when(!pending, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(theme.accent_fill_hover))
+                        .active(move |s| s.bg(theme.accent_fill_active))
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _event, window, cx| {

@@ -4,10 +4,10 @@
 
 **本地优先、纯 Rust 编写的 macOS 原生甘特图与交付排期工具**
 
-[https://img.shields.io/badge/platform-macOS-000000?style=flat-square]
-[https://img.shields.io/badge/rust-1.100%2B-DEA584?style=flat-square]
-[https://img.shields.io/badge/UI-GPUI-2563EB?style=flat-square]
-[https://img.shields.io/badge/license-MIT-10B981?style=flat-square]
+![platform](https://img.shields.io/badge/platform-macOS-000000?style=flat-square)
+![rust](https://img.shields.io/badge/rust-1.100%2B-DEA584?style=flat-square)
+![UI](https://img.shields.io/badge/UI-GPUI-2563EB?style=flat-square)
+![license](https://img.shields.io/badge/license-MIT-10B981?style=flat-square)
 
 </div>
 

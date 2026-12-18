@@ -202,6 +202,9 @@ impl TaskRepository {
 mod groups;
 mod mapping;
 mod stages;
+mod undo;
+
+pub use undo::TaskOrderSlot;
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,5 @@
 use super::BarDragMode;
 use super::BarDragState;
-use super::MAX_COL_WIDTH;
 use super::MAX_SIDEBAR_WIDTH;
 use super::MAX_TABLE_PANE_WIDTH;
 use super::MIN_COL_WIDTHS;
@@ -12,6 +11,7 @@ use super::WorkspaceView;
 use super::calendar::noon_timestamp;
 use super::compute_default_left_date;
 use super::update_payload_from;
+use crate::gantt::ProgressBucket;
 use flux_core::CivilDate;
 use flux_core::StageId;
 use flux_core::StageState;
@@ -26,6 +26,24 @@ use gpui::point;
 use gpui::px;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Computes the maximum table-pane width while dragging the split divider.
+/// A trailing `备注` column may stretch to the available window space; other
+/// trailing columns stop at the fixed total width of the visible columns.
+pub(super) fn max_split_pane_width(
+    total_cols_width: f32,
+    remarks_last: bool,
+    sidebar_reserved: f32,
+    viewport_width: f32,
+) -> f32 {
+    let available_max = (viewport_width - sidebar_reserved - 240.0)
+        .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+    if remarks_last {
+        available_max
+    } else {
+        total_cols_width.clamp(MIN_TABLE_PANE_WIDTH, available_max)
+    }
+}
 
 impl WorkspaceView {
     pub(crate) fn start_sidebar_resize(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
@@ -65,6 +83,34 @@ impl WorkspaceView {
             self.hovered_stage = None;
             cx.notify();
         }
+    }
+
+    pub(crate) fn toggle_progress_filter(
+        &mut self,
+        bucket: ProgressBucket,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let next = if self.filter_progress == Some(bucket) {
+            None
+        } else {
+            Some(bucket)
+        };
+        self.filter_progress = next;
+        if next.is_some() {
+            self.filter_risky_only = false;
+        }
+        self.bump_filter_version();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_delayed_filter(&mut self, cx: &mut Context<'_, Self>) {
+        let next = !self.filter_risky_only;
+        self.filter_risky_only = next;
+        if next {
+            self.filter_progress = None;
+        }
+        self.bump_filter_version();
+        cx.notify();
     }
 
     pub(crate) fn set_hovered_wait_stage(
@@ -464,10 +510,14 @@ impl WorkspaceView {
             } else {
                 0.0
             };
-            let available_max = (viewport_width - sidebar_reserved - 240.0)
-                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            let max_w = max_split_pane_width(
+                self.total_table_columns_width(),
+                self.last_visible_is_remarks(),
+                sidebar_reserved,
+                viewport_width,
+            );
             self.table_pane_width =
-                (start_width + (current_x - start_x)).clamp(MIN_TABLE_PANE_WIDTH, available_max);
+                (start_width + (current_x - start_x)).clamp(MIN_TABLE_PANE_WIDTH, max_w);
             let max_scroll = (self.total_table_columns_width() - self.table_pane_width).max(0.0);
             let cur_scroll = (-f32::from(self.table_h_scroll.offset().x)).clamp(0.0, max_scroll);
             self.table_h_scroll
@@ -520,25 +570,20 @@ impl WorkspaceView {
             let min_w = MIN_COL_WIDTHS[resize.col_index];
             let old_total = self.total_table_columns_width();
             let prev_width = self.col_widths[resize.col_index];
-            let new_width = (resize.start_width + delta).clamp(min_w, MAX_COL_WIDTH);
+            let sidebar_reserved = if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+            let available_max = (viewport_width - sidebar_reserved - 240.0)
+                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            let max_w = self.max_col_width(resize.col_index);
+            let new_width = (resize.start_width + delta).clamp(min_w, max_w);
             let frame_delta = new_width - prev_width;
             self.col_widths[resize.col_index] = new_width;
-            let last_visible_col = self
-                .col_order
-                .iter()
-                .rev()
-                .copied()
-                .find(|&idx| self.col_visible[idx]);
-            if last_visible_col == Some(resize.col_index)
+            if self.last_visible_column() == Some(resize.col_index)
                 && self.table_pane_width >= old_total - 0.5
             {
-                let sidebar_reserved = if self.sidebar_visible {
-                    self.sidebar_width
-                } else {
-                    0.0
-                };
-                let available_max = (viewport_width - sidebar_reserved - 240.0)
-                    .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
                 self.table_pane_width = (self.table_pane_width + frame_delta)
                     .clamp(MIN_TABLE_PANE_WIDTH, available_max);
             }
@@ -584,7 +629,7 @@ impl WorkspaceView {
                 let mut payload = update_payload_from(&task);
                 payload.start_date = drag.current_start;
                 payload.end_date = drag.current_end;
-                self.update_task_async(drag.task_id, payload, cx);
+                self.update_task_async(drag.task_id, payload, "拖拽排期", cx);
             }
             changed = true;
         }
@@ -632,5 +677,21 @@ impl WorkspaceView {
         if changed {
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::max_split_pane_width;
+
+    #[test]
+    fn split_resize_caps_regular_last_column_but_stretches_remarks() {
+        // Regular trailing column (e.g. 结束日期): pane cannot grow past the
+        // summed column widths.
+        assert_eq!(max_split_pane_width(804.0, false, 256.0, 1600.0), 804.0);
+        // Narrower window still caps at the window-derived maximum.
+        assert_eq!(max_split_pane_width(804.0, false, 256.0, 1200.0), 704.0);
+        // Trailing 备注 column: pane may grow to the available window space.
+        assert_eq!(max_split_pane_width(804.0, true, 256.0, 1600.0), 1104.0);
     }
 }

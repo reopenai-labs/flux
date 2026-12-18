@@ -9,6 +9,7 @@ use crate::actions::MinimizeWindow;
 use crate::actions::NewProjectAction;
 use crate::actions::NewTaskAction;
 use crate::actions::OpenSettings;
+use crate::actions::RedoAction;
 use crate::actions::TimelineDayAction;
 use crate::actions::TimelineMonthAction;
 use crate::actions::TimelineWeekAction;
@@ -21,6 +22,7 @@ use crate::actions::ToggleColRemarks;
 use crate::actions::ToggleColStage;
 use crate::actions::ToggleColStartDate;
 use crate::actions::ToggleSidebar;
+use crate::actions::UndoAction;
 use crate::actions::ZoomWindow;
 use crate::gantt::render_confirm_dialog;
 use crate::gantt::render_gantt;
@@ -103,6 +105,12 @@ impl Render for WorkspaceView {
                     return;
                 }
                 this.auto_fit_column_widths(cx);
+            }))
+            .on_action(cx.listener(|this, _: &UndoAction, _window, cx| {
+                this.handle_undo(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RedoAction, _window, cx| {
+                this.handle_redo(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if !this.can_handle_workspace_action() {
@@ -1754,6 +1762,677 @@ mod tests {
                     .find(|stage| stage.stage_key == flux_core::StageKey::Dev)
                     .expect("dev stage");
                 assert_eq!(dev.state(), flux_core::StageState::NotStarted);
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn undo_redo_restores_edits_deletions_and_respects_text_input_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::light());
+            crate::actions::register_keybindings(cx, &std::collections::BTreeMap::new());
+        });
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "撤销重做".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let task = task_repo
+            .create(&NewTask {
+                project_id: project.id,
+                title: "撤销测试任务".into(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                remarks: Vec::new(),
+                expected_launch_date: None,
+                start_date: flux_core::CivilDate::today(),
+                end_date: flux_core::CivilDate::today().add_days(3),
+                status: TaskStatus::Pending,
+            })
+            .expect("task created");
+        let design = task.stages[0].id;
+        let dev = task.stages[1].id;
+        task_repo
+            .apply_stage_action(task.id, &StageAction::Start { stage_id: design }, 100)
+            .expect("design started");
+        let started = task_repo
+            .apply_stage_action(
+                task.id,
+                &StageAction::CompleteAndStart {
+                    stage_id: design,
+                    next_stage_id: dev,
+                },
+                200,
+            )
+            .expect("stage progressed");
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-undo-redo"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        let focus_root = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                root.update(cx, |view, cx| {
+                    window.focus(&view.focus_handle, cx);
+                });
+            });
+        };
+
+        // Priority edit via the async task write path.
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.select_task_priority(task.id, TaskPriority::P0, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks[0].priority, TaskPriority::P0);
+            });
+        });
+
+        // While an inline TextInput is focused, Cmd+Z consumes the text edit locally
+        // and must not trigger workspace-level undo.
+        visual.update(|window, cx| {
+            root.update(cx, |view, cx| {
+                view.begin_task_cell_edit(
+                    task.id,
+                    crate::workspace::EditableField::Title,
+                    window,
+                    cx,
+                );
+            });
+        });
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("x");
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                assert_eq!(
+                    view.tasks[0].priority,
+                    TaskPriority::P0,
+                    "workspace undo must not run while TextInput consumes Cmd+Z"
+                );
+                let edit = view.active_cell_edit().expect("cell edit remains active");
+                assert_eq!(edit.input.read(cx).value(), task.title);
+            });
+            root.update(cx, WorkspaceView::cancel_cell_edit);
+        });
+
+        // Workspace-level Cmd+Z / Cmd+Shift+Z undo and redo the priority change.
+        focus_root(&mut visual);
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks[0].priority, TaskPriority::P1);
+            });
+        });
+        visual.simulate_keystrokes("cmd-shift-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks[0].priority, TaskPriority::P0);
+            });
+        });
+
+        // Delete undo restores the task with its original stage ids and pipeline state.
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.delete_tasks(vec![task.id], cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks, Vec::<flux_core::Task>::new());
+            });
+        });
+        focus_root(&mut visual);
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                let restored = view
+                    .tasks
+                    .iter()
+                    .find(|candidate| candidate.id == task.id)
+                    .expect("restored task");
+                let mut expected = started.clone();
+                expected.priority = TaskPriority::P0;
+                assert_eq!(*restored, expected);
+            });
+        });
+        // A second undo walks back to the priority edit on the restored task id.
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks[0].id, task.id);
+                assert_eq!(view.tasks[0].priority, TaskPriority::P1);
+                assert_eq!(view.tasks[0].stages[0].id, design);
+                assert_eq!(view.tasks[0].stages[1].id, dev);
+            });
+        });
+        visual.simulate_keystrokes("cmd-shift-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks[0].priority, TaskPriority::P0);
+            });
+        });
+        visual.simulate_keystrokes("cmd-shift-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks, Vec::<flux_core::Task>::new());
+            });
+        });
+
+        // Create undo removes the task; redo re-inserts it with the same id.
+        let payload = NewTask {
+            project_id: project.id,
+            title: "新建撤销任务".into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            remarks: Vec::new(),
+            expected_launch_date: None,
+            start_date: flux_core::CivilDate::today(),
+            end_date: flux_core::CivilDate::today().add_days(2),
+            status: TaskStatus::Pending,
+        };
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.create_task_async(project.id, payload, "新建任务", cx);
+            });
+        });
+        visual.run_until_parked();
+        let created_id = visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks.len(), 1);
+                view.tasks[0].id
+            })
+        });
+        focus_root(&mut visual);
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks, Vec::<flux_core::Task>::new());
+            });
+        });
+        visual.simulate_keystrokes("cmd-shift-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.tasks[0].id, created_id);
+                assert_eq!(view.tasks[0].stages.len(), 6);
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn undo_redo_restores_stage_group_and_calendar_changes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::light());
+            crate::actions::register_keybindings(cx, &std::collections::BTreeMap::new());
+        });
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "撤销阶段分组".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let make_task = |title: &str| {
+            task_repo
+                .create(&NewTask {
+                    project_id: project.id,
+                    title: title.into(),
+                    priority: TaskPriority::P1,
+                    assignees: Vec::new(),
+                    remarks: Vec::new(),
+                    expected_launch_date: None,
+                    start_date: flux_core::CivilDate::today(),
+                    end_date: flux_core::CivilDate::today().add_days(3),
+                    status: TaskStatus::Pending,
+                })
+                .expect("task created")
+        };
+        let t1 = make_task("一");
+        let t2 = make_task("二");
+        let group = task_repo
+            .create_group(
+                project.id,
+                "研发分组",
+                0x000D_9488,
+                &[t1.id, t2.id],
+                &[t1.id, t2.id],
+            )
+            .expect("group created");
+        let design = t1.stages[0].id;
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-undo-stage-group"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        let focus_root = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                root.update(cx, |view, cx| {
+                    window.focus(&view.focus_handle, cx);
+                });
+            });
+        };
+
+        // Stage write undo/redo restores stage state with the original stage id.
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.apply_stage_action_async(t1.id, StageAction::Start { stage_id: design }, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                let task = view
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == t1.id)
+                    .expect("task loaded");
+                let stage = task
+                    .stages
+                    .iter()
+                    .find(|stage| stage.id == design)
+                    .expect("design stage");
+                assert_eq!(stage.state(), flux_core::StageState::InProgress);
+            });
+        });
+        focus_root(&mut visual);
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                let task = view
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == t1.id)
+                    .expect("task loaded");
+                let stage = task
+                    .stages
+                    .iter()
+                    .find(|stage| stage.id == design)
+                    .expect("design stage");
+                assert_eq!(stage.state(), flux_core::StageState::NotStarted);
+                assert_eq!(stage.started_at, None);
+            });
+        });
+        visual.simulate_keystrokes("cmd-shift-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                let task = view
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == t1.id)
+                    .expect("task loaded");
+                let stage = task
+                    .stages
+                    .iter()
+                    .find(|stage| stage.id == design)
+                    .expect("design stage");
+                assert_eq!(stage.state(), flux_core::StageState::InProgress);
+            });
+        });
+
+        // Dissolving a group can be undone and redone with its original id, name and members.
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.dissolve_group(group.id, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.task_groups, Vec::<flux_core::TaskGroup>::new());
+                assert!(view.tasks.iter().all(|task| task.group_id.is_none()));
+            });
+        });
+        focus_root(&mut visual);
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.task_groups, vec![group.clone()]);
+                assert_eq!(view.tasks[0].group_id, Some(group.id));
+                assert_eq!(view.tasks[1].group_id, Some(group.id));
+            });
+        });
+        visual.simulate_keystrokes("cmd-shift-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.task_groups, Vec::<flux_core::TaskGroup>::new());
+            });
+        });
+
+        // Workday override add/delete undo and redo.
+        let today = flux_core::CivilDate::today();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.add_task_override(
+                    t1.id,
+                    flux_core::OverrideEffect::Rest,
+                    today,
+                    today,
+                    "调休".into(),
+                    cx,
+                );
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.calendar_overrides.len(), 1);
+            });
+        });
+        focus_root(&mut visual);
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(
+                    view.calendar_overrides,
+                    Vec::<flux_core::WorkdayOverride>::new()
+                );
+            });
+        });
+        visual.simulate_keystrokes("cmd-shift-z");
+        visual.run_until_parked();
+        let override_id = visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.calendar_overrides.len(), 1);
+                view.calendar_overrides[0].id
+            })
+        });
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                view.delete_workday_override(override_id, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(
+                    view.calendar_overrides,
+                    Vec::<flux_core::WorkdayOverride>::new()
+                );
+            });
+        });
+        focus_root(&mut visual);
+        visual.simulate_keystrokes("cmd-z");
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            root.update(cx, |view, _cx| {
+                assert_eq!(view.calendar_overrides.len(), 1);
+                assert_eq!(view.calendar_overrides[0].id, override_id);
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn progress_bar_quick_filters_and_tooltip(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::light()));
+        let db = Database::open_in_memory().expect("in-memory database");
+        let project_repo = flux_storage::ProjectRepository::new(db.clone());
+        let task_repo = flux_storage::TaskRepository::new(db.clone());
+        let project = project_repo
+            .create(&NewProject {
+                name: "底栏快捷筛选".into(),
+                description: String::new(),
+                color_hex: 0x00_71EC,
+                current_version: String::new(),
+                next_version: String::new(),
+                next_release_date: None,
+            })
+            .expect("project created");
+        let make_task = |title: &str| {
+            task_repo
+                .create(&NewTask {
+                    project_id: project.id,
+                    title: title.into(),
+                    priority: TaskPriority::P1,
+                    assignees: Vec::new(),
+                    remarks: Vec::new(),
+                    expected_launch_date: None,
+                    start_date: flux_core::CivilDate::today(),
+                    end_date: flux_core::CivilDate::today().add_days(3),
+                    status: TaskStatus::Pending,
+                })
+                .expect("task created")
+        };
+        let not_started = make_task("未开始");
+        let in_progress = make_task("进行中");
+        let waiting = make_task("等待");
+        let done = make_task("已上线");
+        let delayed = make_task("延期");
+        let today = flux_core::CivilDate::today();
+        task_repo
+            .update(
+                delayed.id,
+                &flux_core::UpdateTask {
+                    title: delayed.title.clone(),
+                    priority: delayed.priority,
+                    assignees: delayed.assignees.clone(),
+                    remarks: delayed.remarks.clone(),
+                    expected_launch_date: Some(today),
+                    start_date: today,
+                    end_date: today.add_days(3),
+                    status: TaskStatus::Pending,
+                },
+            )
+            .expect("delayed task updated");
+
+        let design = in_progress.stages[0].id;
+        task_repo
+            .apply_stage_action(
+                in_progress.id,
+                &StageAction::Start { stage_id: design },
+                100,
+            )
+            .expect("start in-progress");
+        let waiting_design = waiting.stages[0].id;
+        task_repo
+            .apply_stage_action(
+                waiting.id,
+                &StageAction::Start {
+                    stage_id: waiting_design,
+                },
+                100,
+            )
+            .expect("start waiting");
+        task_repo
+            .apply_stage_action(
+                waiting.id,
+                &StageAction::Complete {
+                    stage_id: waiting_design,
+                    next_wait_reason: None,
+                },
+                200,
+            )
+            .expect("complete waiting design");
+        let mut now = 100_i64;
+        for (idx, stage) in done.stages.iter().enumerate() {
+            if idx == 0 {
+                task_repo
+                    .apply_stage_action(done.id, &StageAction::Start { stage_id: stage.id }, now)
+                    .expect("start done stage");
+            }
+            now += 100;
+            if let Some(next) = done.stages.get(idx + 1) {
+                task_repo
+                    .apply_stage_action(
+                        done.id,
+                        &StageAction::CompleteAndStart {
+                            stage_id: stage.id,
+                            next_stage_id: next.id,
+                        },
+                        now,
+                    )
+                    .expect("complete done stage");
+            } else {
+                task_repo
+                    .apply_stage_action(
+                        done.id,
+                        &StageAction::Complete {
+                            stage_id: stage.id,
+                            next_wait_reason: None,
+                        },
+                        now,
+                    )
+                    .expect("complete final stage");
+            }
+            now += 100;
+        }
+
+        let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-progress-bar"));
+        let handle = cx.add_window(|_window, cx| {
+            WorkspaceView::new(
+                db,
+                paths,
+                test_config_without_subscriptions(),
+                AppState::default(),
+                cx,
+            )
+        });
+        let root = handle.entity(cx).expect("workspace root entity");
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+
+        let visible_ids = |view: &WorkspaceView| -> Vec<flux_core::TaskId> {
+            view.visible_tasks()
+                .into_iter()
+                .map(|task| task.id)
+                .collect()
+        };
+
+        visual.update(|_window, cx| {
+            root.update(cx, |view, cx| {
+                let max_scroll_y = f32::from(view.task_v_scroll.max_offset().y);
+                assert!(
+                    max_scroll_y.abs() < 0.5,
+                    "filler rows must not create vertical scroll: {max_scroll_y}"
+                );
+                let stats = view
+                    .derived_gantt_cache
+                    .as_ref()
+                    .expect("gantt cache")
+                    .status_bar_stats;
+                assert_eq!(
+                    stats.bucket_counts[crate::gantt::ProgressBucket::DoneReleased.index()],
+                    1
+                );
+                assert_eq!(
+                    stats.bucket_counts[crate::gantt::ProgressBucket::Waiting.index()],
+                    1
+                );
+                assert_eq!(
+                    stats.bucket_counts[crate::gantt::ProgressBucket::Design.index()],
+                    1
+                );
+                assert_eq!(
+                    stats.bucket_counts[crate::gantt::ProgressBucket::Dev.index()],
+                    1
+                );
+                assert_eq!(
+                    stats.bucket_counts[crate::gantt::ProgressBucket::NotStarted.index()],
+                    2
+                );
+                assert_eq!(
+                    stats.bucket_counts[crate::gantt::ProgressBucket::Delayed.index()],
+                    1
+                );
+
+                // Clicking a progress block toggles the exact bucket filter.
+                view.toggle_progress_filter(crate::gantt::ProgressBucket::Waiting, cx);
+                assert!(view.filters_active());
+                assert_eq!(visible_ids(view), vec![waiting.id]);
+                view.toggle_progress_filter(crate::gantt::ProgressBucket::Waiting, cx);
+                assert!(!view.filters_active());
+                assert_eq!(visible_ids(view).len(), 5);
+
+                // Waiting tasks remain counted in their current stage bucket.
+                view.toggle_progress_filter(crate::gantt::ProgressBucket::Dev, cx);
+                assert_eq!(visible_ids(view), vec![waiting.id]);
+                view.toggle_progress_filter(crate::gantt::ProgressBucket::Dev, cx);
+                assert_eq!(visible_ids(view).len(), 5);
+
+                view.toggle_progress_filter(crate::gantt::ProgressBucket::DoneReleased, cx);
+                assert_eq!(visible_ids(view), vec![done.id]);
+                view.toggle_progress_filter(crate::gantt::ProgressBucket::NotStarted, cx);
+                assert_eq!(visible_ids(view), vec![not_started.id, delayed.id]);
+                view.clear_task_filters(cx);
+                assert!(!view.filters_active());
+
+                // The delayed block toggles the risky-only filter and replaces a
+                // previously selected stage bucket.
+                view.toggle_progress_filter(crate::gantt::ProgressBucket::Design, cx);
+                view.toggle_delayed_filter(cx);
+                assert!(view.filter_risky_only);
+                assert!(view.filter_progress.is_none());
+                assert_eq!(visible_ids(view), vec![delayed.id]);
+                view.toggle_delayed_filter(cx);
+                assert!(!view.filter_risky_only);
+                assert_eq!(visible_ids(view).len(), 5);
             });
         });
     }

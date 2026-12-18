@@ -198,16 +198,7 @@ impl CalendarRepository {
         effect: OverrideEffect,
         note: &str,
     ) -> Result<i64, StorageError> {
-        let (scope, scope_id, stored_task_id) = match (project_id, task_id) {
-            (Some(project), Some(task)) => ("task", Some(project.as_i64()), Some(task.as_i64())),
-            (Some(project), None) => ("project", Some(project.as_i64()), None),
-            (None, Some(_)) => {
-                return Err(StorageError::InvalidData(
-                    "task-level override requires a project".into(),
-                ));
-            }
-            (None, None) => ("global", None, None),
-        };
+        let (scope, scope_id, stored_task_id) = override_scope_columns(project_id, task_id)?;
         let (start, end) = if start <= end {
             (start, end)
         } else {
@@ -232,6 +223,11 @@ impl CalendarRepository {
         })
     }
 
+    /// Restores a workday override by snapshot, preserving its original id.
+    pub fn restore_override(&self, item: &WorkdayOverride) -> Result<(), StorageError> {
+        self.db.with_transaction(|tx| write_override_row(tx, item))
+    }
+
     /// Deletes a manual workday override by id.
     pub fn delete_override(&self, id: i64) -> Result<(), StorageError> {
         self.db.with_connection(|conn| {
@@ -243,6 +239,56 @@ impl CalendarRepository {
             Ok(())
         })
     }
+}
+
+fn override_scope_columns(
+    project_id: Option<ProjectId>,
+    task_id: Option<TaskId>,
+) -> Result<(&'static str, Option<i64>, Option<i64>), StorageError> {
+    match (project_id, task_id) {
+        (Some(project), Some(task)) => Ok(("task", Some(project.as_i64()), Some(task.as_i64()))),
+        (Some(project), None) => Ok(("project", Some(project.as_i64()), None)),
+        (None, Some(_)) => Err(StorageError::InvalidData(
+            "task-level override requires a project".into(),
+        )),
+        (None, None) => Ok(("global", None, None)),
+    }
+}
+
+pub(crate) fn write_override_row(
+    conn: &rusqlite::Connection,
+    item: &WorkdayOverride,
+) -> Result<(), StorageError> {
+    let (scope, project_id, task_id) = override_scope_columns(item.project_id, item.task_id)?;
+    let (start, end) = if item.start <= item.end {
+        (item.start, item.end)
+    } else {
+        (item.end, item.start)
+    };
+    conn.execute(
+        "INSERT INTO workday_overrides
+            (id, scope, project_id, task_id, start_date, end_date, effect, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+             scope = excluded.scope,
+             project_id = excluded.project_id,
+             task_id = excluded.task_id,
+             start_date = excluded.start_date,
+             end_date = excluded.end_date,
+             effect = excluded.effect,
+             note = excluded.note",
+        params![
+            item.id,
+            scope,
+            project_id,
+            task_id,
+            start.format_iso(),
+            end.format_iso(),
+            item.effect.as_str(),
+            item.note.trim(),
+        ],
+    )?;
+    Ok(())
 }
 
 struct RawEventRow {
@@ -456,6 +502,33 @@ mod tests {
             .ok_or("saved override")?;
         assert_eq!(saved.start, day("2026-05-01"));
         assert_eq!(saved.end, day("2026-05-10"));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_override_preserves_original_id() -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let repo = CalendarRepository::new(db);
+        let id = repo.add_override(
+            None,
+            None,
+            day("2026-05-01"),
+            day("2026-05-02"),
+            OverrideEffect::Work,
+            "加班",
+        )?;
+        let original = repo
+            .load_overrides()?
+            .into_iter()
+            .find(|item| item.id == id)
+            .ok_or("saved override")?;
+        repo.delete_override(id)?;
+        assert_eq!(
+            repo.load_overrides()?,
+            Vec::<flux_core::WorkdayOverride>::new()
+        );
+        repo.restore_override(&original)?;
+        assert_eq!(repo.load_overrides()?, vec![original]);
         Ok(())
     }
 }

@@ -9,6 +9,7 @@ use super::StageWriteJob;
 use super::StageWriteKind;
 use super::WorkspaceView;
 use super::calendar::noon_timestamp;
+use super::undo::UndoOp;
 use crate::text_input::TextInput;
 use crate::text_input::TextInputEvent;
 use flux_core::CivilDate;
@@ -87,6 +88,7 @@ impl WorkspaceView {
             task_id,
             kind: StageWriteKind::Initialize,
             now: now_unix_seconds(),
+            before: None,
         };
         self.enqueue_stage_write(job, cx);
     }
@@ -559,6 +561,7 @@ impl WorkspaceView {
                 wait_update,
             },
             now: now_unix_seconds(),
+            before: None,
         };
         self.enqueue_stage_write(job, cx);
     }
@@ -581,6 +584,7 @@ impl WorkspaceView {
                 payload: UpdateStagePlan { planned_end },
             },
             now: now_unix_seconds(),
+            before: None,
         };
         self.enqueue_stage_write(job, cx);
     }
@@ -600,14 +604,20 @@ impl WorkspaceView {
             task_id,
             kind: StageWriteKind::UpdateWait { stage_id, payload },
             now: now_unix_seconds(),
+            before: None,
         };
         self.enqueue_stage_write(job, cx);
     }
 
-    fn enqueue_stage_write(&mut self, job: StageWriteJob, cx: &mut Context<'_, Self>) {
+    fn enqueue_stage_write(&mut self, mut job: StageWriteJob, cx: &mut Context<'_, Self>) {
         if self.pending_stage_tasks.contains(&job.task_id) {
             return;
         }
+        job.before = self
+            .tasks
+            .iter()
+            .find(|task| task.id == job.task_id)
+            .cloned();
         self.pending_stage_tasks.insert(job.task_id);
         self.status_message = None;
         self.stage_write_queue.push_back(job);
@@ -619,13 +629,15 @@ impl WorkspaceView {
         if self.stage_write_in_flight {
             return;
         }
-        let Some(job) = self.stage_write_queue.pop_front() else {
+        let Some(mut job) = self.stage_write_queue.pop_front() else {
             return;
         };
         self.stage_write_in_flight = true;
         let task_id = job.task_id;
         let project_id = job.project_id;
         let error_message = job.error_message();
+        let undo_label = job.undo_label();
+        let before = job.before.take();
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
         cx.spawn(async move |this, cx| {
@@ -634,18 +646,30 @@ impl WorkspaceView {
                 .spawn(async move { execute_stage_write_job(&task_repo, job) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.finish_stage_write_job(task_id, project_id, epoch, result, error_message, cx);
+                this.finish_stage_write_job(
+                    task_id,
+                    project_id,
+                    epoch,
+                    undo_label,
+                    before,
+                    result,
+                    error_message,
+                    cx,
+                );
                 cx.notify();
             });
         })
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_stage_write_job(
         &mut self,
         task_id: TaskId,
         project_id: ProjectId,
         epoch: u64,
+        undo_label: &'static str,
+        before: Option<Task>,
         result: Result<Task, flux_storage::StorageError>,
         error_message: &'static str,
         cx: &mut Context<'_, Self>,
@@ -661,6 +685,18 @@ impl WorkspaceView {
         let same_project = self.selected_project_id == Some(project_id);
         match result {
             Ok(task) => {
+                if same_project
+                    && let Some(before) = before
+                    && before != task
+                {
+                    self.push_undo(
+                        undo_label,
+                        UndoOp::TaskSnapshot {
+                            before: Box::new(before),
+                            after: Box::new(task.clone()),
+                        },
+                    );
+                }
                 if same_project && self.tasks_epoch == epoch {
                     if self.tasks.iter().any(|existing| existing.id == task.id) {
                         self.apply_task_update_and_adapt_timeline(task);
@@ -1039,6 +1075,7 @@ impl WorkspaceView {
                     }
                     true
                 }
+                "up" | "down" => true,
                 _ => false,
             };
         }
@@ -1263,6 +1300,7 @@ impl WorkspaceView {
             task_id,
             kind: StageWriteKind::Action(action),
             now: now_unix_seconds(),
+            before: None,
         };
         self.enqueue_stage_write(job, cx);
     }
@@ -1277,6 +1315,7 @@ fn execute_stage_write_job(
         task_id,
         kind,
         now,
+        before: _,
     } = job;
     match kind {
         StageWriteKind::Initialize => repo.ensure_stages(task_id),

@@ -9,4 +9,4 @@ pub use calendar_repo::{CalendarRepository, CalendarSyncState};
 pub use database::Database;
 pub use error::StorageError;
 pub use project_repo::ProjectRepository;
-pub use task_repo::TaskRepository;
+pub use task_repo::{TaskOrderSlot, TaskRepository};

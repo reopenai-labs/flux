@@ -1996,3 +1996,238 @@ fn update_stage_with_wait_is_atomic_and_applies_both_fields()
     assert_eq!(dev_stage.wait_reason.as_deref(), Some("等待联调"));
     Ok(())
 }
+
+#[test]
+fn restore_task_snapshot_preserves_ids_after_update_and_delete()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (repo, created) = setup_single_task("快照任务")?;
+    let design = created.stages[0].id;
+    let dev = created.stages[1].id;
+    start_stage(&repo, created.id, design, day_ts(1))?;
+    let snapshot = complete_and_start_stage(&repo, created.id, design, dev, day_ts(2))?;
+
+    let changed = repo.update(
+        created.id,
+        &UpdateTask {
+            title: "改名任务".into(),
+            priority: TaskPriority::P0,
+            assignees: vec!["张三".into()],
+            remarks: vec!["备注".into()],
+            expected_launch_date: Some(day(9)),
+            start_date: day(1),
+            end_date: day(8),
+            status: TaskStatus::InProgress,
+        },
+    )?;
+    assert_ne!(changed, snapshot);
+
+    repo.restore_task_snapshot(&snapshot)?;
+    let restored = repo
+        .list_by_project(created.project_id)?
+        .into_iter()
+        .find(|task| task.id == created.id)
+        .ok_or("restored task")?;
+    assert_eq!(restored, snapshot);
+    assert_eq!(
+        restored
+            .stages
+            .iter()
+            .map(|stage| stage.id)
+            .collect::<Vec<_>>(),
+        snapshot
+            .stages
+            .iter()
+            .map(|stage| stage.id)
+            .collect::<Vec<_>>()
+    );
+
+    // Deleting the task and restoring the snapshot recreates it with the same keys.
+    repo.delete(created.id)?;
+    assert_eq!(
+        repo.list_by_project(created.project_id)?,
+        Vec::<flux_core::Task>::new()
+    );
+    repo.restore_task_snapshot(&snapshot)?;
+    let recreated = repo
+        .list_by_project(created.project_id)?
+        .into_iter()
+        .find(|task| task.id == created.id)
+        .ok_or("recreated task")?;
+    assert_eq!(recreated, snapshot);
+    Ok(())
+}
+
+#[test]
+fn restore_deleted_tasks_restores_groups_slots_and_overrides()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+    let calendar_repo = crate::CalendarRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "撤销删除".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let make_task = |title: &str| -> Result<flux_core::Task, crate::StorageError> {
+        task_repo.create(&NewTask {
+            project_id: project.id,
+            title: title.into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            remarks: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            end_date: day(3),
+            status: TaskStatus::Pending,
+        })
+    };
+    let t1 = make_task("一")?;
+    let t2 = make_task("二")?;
+    let t3 = make_task("三")?;
+    let group = task_repo.create_group(
+        project.id,
+        "分组",
+        flux_core::GROUP_COLORS[1],
+        &[t1.id, t2.id],
+        &[t1.id, t2.id, t3.id],
+    )?;
+    let override_id = calendar_repo.add_override(
+        Some(project.id),
+        Some(t2.id),
+        day(1),
+        day(1),
+        flux_core::OverrideEffect::Rest,
+        "调休",
+    )?;
+    assert!(override_id > 0);
+
+    let tasks_before = task_repo.list_by_project(project.id)?;
+    let groups_before = task_repo.list_groups_by_project(project.id)?;
+    let overrides_before = calendar_repo.load_overrides()?;
+    let slots_before: Vec<crate::TaskOrderSlot> = tasks_before
+        .iter()
+        .map(|task| crate::TaskOrderSlot {
+            task_id: task.id,
+            group_id: task.group_id,
+            sort_order: task.sort_order,
+        })
+        .collect();
+    let deleted_tasks: Vec<flux_core::Task> = tasks_before
+        .iter()
+        .filter(|task| task.id == t1.id || task.id == t2.id)
+        .cloned()
+        .collect();
+
+    task_repo.delete_many(&[t1.id, t2.id])?;
+    assert_eq!(
+        task_repo.list_groups_by_project(project.id)?,
+        Vec::<flux_core::TaskGroup>::new()
+    );
+    assert_eq!(
+        calendar_repo.load_overrides()?,
+        Vec::<flux_core::WorkdayOverride>::new()
+    );
+
+    task_repo.restore_deleted_tasks(
+        project.id,
+        &deleted_tasks,
+        &groups_before,
+        &slots_before,
+        &overrides_before,
+    )?;
+    assert_eq!(task_repo.list_by_project(project.id)?, tasks_before);
+    assert_eq!(task_repo.list_groups_by_project(project.id)?, groups_before);
+    assert_eq!(calendar_repo.load_overrides()?, overrides_before);
+    let restored_group = task_repo
+        .list_groups_by_project(project.id)?
+        .into_iter()
+        .find(|item| item.id == group.id)
+        .ok_or("restored group")?;
+    assert_eq!(restored_group.id, group.id);
+    Ok(())
+}
+
+#[test]
+fn restore_project_organization_and_group_meta_round_trip() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "撤销分组".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+        next_version: String::new(),
+        next_release_date: None,
+    })?;
+    let make_task = |title: &str| -> Result<flux_core::Task, crate::StorageError> {
+        task_repo.create(&NewTask {
+            project_id: project.id,
+            title: title.into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            remarks: Vec::new(),
+            expected_launch_date: None,
+            start_date: day(0),
+            end_date: day(3),
+            status: TaskStatus::Pending,
+        })
+    };
+    let t1 = make_task("一")?;
+    let t2 = make_task("二")?;
+    let t3 = make_task("三")?;
+
+    let tasks_before = task_repo.list_by_project(project.id)?;
+    let groups_before = task_repo.list_groups_by_project(project.id)?;
+    let slots_before: Vec<crate::TaskOrderSlot> = tasks_before
+        .iter()
+        .map(|task| crate::TaskOrderSlot {
+            task_id: task.id,
+            group_id: task.group_id,
+            sort_order: task.sort_order,
+        })
+        .collect();
+
+    let group = task_repo.create_group(
+        project.id,
+        "初始分组",
+        flux_core::GROUP_COLORS[2],
+        &[t1.id, t2.id],
+        &[t1.id, t2.id, t3.id],
+    )?;
+    let tasks_after = task_repo.list_by_project(project.id)?;
+    let groups_after = task_repo.list_groups_by_project(project.id)?;
+    let slots_after: Vec<crate::TaskOrderSlot> = tasks_after
+        .iter()
+        .map(|task| crate::TaskOrderSlot {
+            task_id: task.id,
+            group_id: task.group_id,
+            sort_order: task.sort_order,
+        })
+        .collect();
+
+    task_repo.restore_project_organization(project.id, &groups_before, &slots_before)?;
+    assert_eq!(task_repo.list_by_project(project.id)?, tasks_before);
+    assert_eq!(
+        task_repo.list_groups_by_project(project.id)?,
+        Vec::<flux_core::TaskGroup>::new()
+    );
+
+    task_repo.restore_project_organization(project.id, &groups_after, &slots_after)?;
+    assert_eq!(task_repo.list_by_project(project.id)?, tasks_after);
+    assert_eq!(task_repo.list_groups_by_project(project.id)?, groups_after);
+
+    task_repo.restore_group_meta(group.id, "重命名", 0x00AB_CDEF)?;
+    let groups = task_repo.list_groups_by_project(project.id)?;
+    assert_eq!(groups[0].name, "重命名");
+    assert_eq!(groups[0].color_hex, 0x00AB_CDEF);
+    // Larger explicit autoincrement-style ids remain usable after undo/redo.
+    let t4 = make_task("四")?;
+    assert!(t4.id.as_i64() > t3.id.as_i64());
+    Ok(())
+}
