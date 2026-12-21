@@ -87,6 +87,11 @@ impl MarkdownCache {
         let hash = fnv1a_64(source.as_bytes());
         let key = (entity, hash);
         if let Some(doc) = self.entries.borrow().get(&key) {
+            let mut order = self.order.borrow_mut();
+            if let Some(pos) = order.iter().position(|k| *k == key) {
+                order.remove(pos);
+                order.push_back(key);
+            }
             return Rc::clone(doc);
         }
         let doc = Rc::new(parse_markdown(source));

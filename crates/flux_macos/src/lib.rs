@@ -26,10 +26,10 @@ use raw_window_handle::RawWindowHandle;
 /// native macOS apps.
 ///
 /// The first call creates and attaches the effect view; later calls only sync
-/// its light/dark appearance when `dark` changes, so it is safe to invoke on
-/// every render pass.
+/// its light/dark appearance when `forced_dark` changes, so it is safe to invoke on
+/// every render pass. Pass `None` to follow the macOS system appearance.
 #[cfg(target_os = "macos")]
-pub fn sync_sidebar_material(window: &impl HasWindowHandle, dark: bool) {
+pub fn sync_sidebar_material(window: &impl HasWindowHandle, forced_dark: Option<bool>) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -57,27 +57,38 @@ pub fn sync_sidebar_material(window: &impl HasWindowHandle, dark: bool) {
         None => install_sidebar_material(&container, mtm),
     };
 
-    // SAFETY: AppKit's appearance name constants are immutable strings that
-    // live for the entire process lifetime.
-    let desired_name = unsafe {
-        if dark {
-            NSAppearanceNameDarkAqua
-        } else {
-            NSAppearanceNameAqua
-        }
-    };
-    let already_matches = effect_view
-        .appearance()
-        .is_some_and(|current| current.name().isEqualToString(desired_name));
-    if !already_matches && let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
-        effect_view.setAppearance(Some(&desired));
-    }
-    if let Some(window) = ns_view.window() {
-        let window_matches = window
+    if let Some(dark) = forced_dark {
+        // SAFETY: AppKit's appearance name constants are immutable strings that
+        // live for the entire process lifetime.
+        let desired_name = unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        let already_matches = effect_view
             .appearance()
             .is_some_and(|current| current.name().isEqualToString(desired_name));
-        if !window_matches && let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
-            window.setAppearance(Some(&desired));
+        if !already_matches && let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
+            effect_view.setAppearance(Some(&desired));
+        }
+        if let Some(window) = ns_view.window() {
+            let window_matches = window
+                .appearance()
+                .is_some_and(|current| current.name().isEqualToString(desired_name));
+            if !window_matches && let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
+                window.setAppearance(Some(&desired));
+            }
+        }
+    } else {
+        if effect_view.appearance().is_some() {
+            effect_view.setAppearance(None);
+        }
+        if let Some(window) = ns_view.window()
+            && window.appearance().is_some()
+        {
+            window.setAppearance(None);
         }
     }
 }
@@ -112,4 +123,4 @@ fn install_sidebar_material(
 
 /// Non-macOS stub so the workspace can still be checked and tested.
 #[cfg(not(target_os = "macos"))]
-pub fn sync_sidebar_material(_window: &impl HasWindowHandle, _dark: bool) {}
+pub fn sync_sidebar_material(_window: &impl HasWindowHandle, _forced_dark: Option<bool>) {}

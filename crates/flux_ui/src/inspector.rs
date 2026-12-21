@@ -1065,19 +1065,30 @@ impl WorkspaceView {
             self.bump_sidebar_version();
         }
         if self.project_update_in_flight {
-            if let Some((_, existing)) = self
+            if let Some((_, existing_payload, _)) = self
                 .pending_project_updates
                 .iter_mut()
-                .find(|(id, _)| *id == project_id)
+                .find(|(id, _, _)| *id == project_id)
             {
-                *existing = payload;
+                // Preserve the original DB rollback snapshot captured before the first optimistic edit.
+                *existing_payload = payload;
             } else {
                 self.pending_project_updates
-                    .push_back((project_id, payload));
+                    .push_back((project_id, payload, previous_snapshot));
             }
             cx.notify();
             return;
         }
+        self.execute_project_update(project_id, payload, previous_snapshot, cx);
+    }
+
+    fn execute_project_update(
+        &mut self,
+        project_id: ProjectId,
+        payload: UpdateProject,
+        rollback_snapshot: Option<flux_core::Project>,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.project_update_in_flight = true;
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
@@ -1097,18 +1108,24 @@ impl WorkspaceView {
                             this.projects = list;
                             this.project_meta_version = this.project_meta_version.wrapping_add(1);
                             this.bump_sidebar_version();
-                            this.inspector_error = None;
-                            this.sync_inspector_inputs(cx);
-                            this.trigger_inspector_save_feedback(cx);
+                            if this.selected_project_id == Some(project_id) {
+                                this.inspector_error = None;
+                                this.sync_inspector_inputs(cx);
+                                this.trigger_inspector_save_feedback(cx);
+                            }
                         }
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "failed to update project");
-                        if let Some(snapshot) = previous_snapshot
-                            && !this
-                                .pending_project_updates
-                                .iter()
-                                .any(|(id, _)| *id == project_id)
+                        // If a newer queued update exists for this same project, propagate our
+                        // true DB baseline rollback snapshot into it so it can still roll back cleanly.
+                        if let Some((_, _, queued_rollback)) = this
+                            .pending_project_updates
+                            .iter_mut()
+                            .find(|(id, _, _)| *id == project_id)
+                        {
+                            *queued_rollback = rollback_snapshot;
+                        } else if let Some(snapshot) = rollback_snapshot
                             && let Some(project) =
                                 this.projects.iter_mut().find(|p| p.id == project_id)
                         {
@@ -1122,8 +1139,10 @@ impl WorkspaceView {
                         }
                     }
                 }
-                if let Some((next_id, next_payload)) = this.pending_project_updates.pop_front() {
-                    this.persist_project_update(next_id, next_payload, cx);
+                if let Some((next_id, next_payload, next_rollback)) =
+                    this.pending_project_updates.pop_front()
+                {
+                    this.execute_project_update(next_id, next_payload, next_rollback, cx);
                     return;
                 }
                 cx.notify();
@@ -1194,7 +1213,7 @@ impl WorkspaceView {
                 &input,
                 window,
                 move |this, _, event, _window, cx| match event {
-                    TextInputEvent::Submit => this.commit_member_rename(cx),
+                    TextInputEvent::Submit | TextInputEvent::Blur => this.commit_member_rename(cx),
                     TextInputEvent::Cancel => this.cancel_member_rename(cx),
                     _ => {}
                 },
@@ -1232,11 +1251,12 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1246,7 +1266,6 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 match result {
                     Ok(members) => {
                         if this.selected_project_id == Some(project_id) {
@@ -2055,19 +2074,22 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        if before.is_empty() || before == after || !self.acquire_data_write_guard() {
+        if before.is_empty() || before == after {
             return;
         }
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            return;
+        };
         self.apply_field_slices_locally(&after, cx);
         let task_repo = self.task_repo.clone();
         let after_bg = after.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { task_repo.apply_batch_task_fields(project_id, &after_bg) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) {
                     return;
                 }

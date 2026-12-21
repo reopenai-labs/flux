@@ -41,9 +41,14 @@ impl Render for WorkspaceView {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        if self.last_synced_dark != Some(theme.is_dark) {
-            flux_macos::sync_sidebar_material(&*window, theme.is_dark);
-            self.last_synced_dark = Some(theme.is_dark);
+        if self.last_synced_theme_mode != Some(self.config.theme) {
+            let forced_dark = match self.config.theme {
+                flux_config::ThemeMode::System => None,
+                flux_config::ThemeMode::Light => Some(false),
+                flux_config::ThemeMode::Dark => Some(true),
+            };
+            flux_macos::sync_sidebar_material(&*window, forced_dark);
+            self.last_synced_theme_mode = Some(self.config.theme);
         }
         if !self.focus_handle.contains_focused(window, cx) {
             let focus = self.focus_handle.clone();

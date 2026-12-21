@@ -80,10 +80,14 @@ impl WorkspaceView {
         names
     }
 
-    pub(crate) fn clear_task_selection(&mut self, cx: &mut Context<'_, Self>) {
-        self.selected_task_id = None;
-        self.selected_task_ids.clear();
+    pub(crate) fn set_single_selected_task(&mut self, task_id: Option<TaskId>) {
         self.selected_group_id = None;
+        self.selected_task_id = task_id;
+        self.selected_task_ids = task_id.into_iter().collect();
+    }
+
+    pub(crate) fn clear_task_selection(&mut self, cx: &mut Context<'_, Self>) {
+        self.set_single_selected_task(None);
         self.set_date_cell_menu(None);
         self.sync_inspector_inputs(cx);
         cx.notify();
@@ -237,8 +241,7 @@ impl WorkspaceView {
             self.commit_group_name_edit(cx);
         }
         self.clear_all_popovers();
-        self.selected_group_id = None;
-        self.selected_task_id = Some(task_id);
+        self.set_single_selected_task(Some(task_id));
         self.selected_task_ids = vec![task_id];
         self.set_date_cell_menu(Some(DateCellMenu {
             task_id,
@@ -263,8 +266,7 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.clear_all_popovers();
-        self.selected_group_id = None;
-        self.selected_task_id = Some(task_id);
+        self.set_single_selected_task(Some(task_id));
         let (timeline_start, total_days) = self.compute_timeline_window();
         let last_offset = i64::try_from(total_days.saturating_sub(1)).unwrap_or(0);
         let max_date = timeline_start.add_days(last_offset);
@@ -298,8 +300,7 @@ impl WorkspaceView {
             .active_dropdown()
             .is_some_and(|d| d.task_id == task_id && d.kind == kind);
         self.clear_all_popovers();
-        self.selected_group_id = None;
-        self.selected_task_id = Some(task_id);
+        self.set_single_selected_task(Some(task_id));
         self.selected_task_ids = vec![task_id];
 
         if was_same {
@@ -339,8 +340,7 @@ impl WorkspaceView {
             .active_date_picker()
             .is_some_and(|picker| picker.target == target);
         self.clear_all_popovers();
-        self.selected_group_id = None;
-        self.selected_task_id = Some(task_id);
+        self.set_single_selected_task(Some(task_id));
         self.selected_task_ids = vec![task_id];
 
         if was_same {
@@ -609,21 +609,21 @@ impl WorkspaceView {
         undo_label: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
         self.status_message = None;
 
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { task_repo.create(&payload) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -726,6 +726,9 @@ impl WorkspaceView {
             self.set_duplicate_prompt(None);
         }
         self.selected_task_ids.retain(|id| !is_deleting(*id));
+        if self.selected_task_id.is_none() {
+            self.selected_task_id = self.selected_task_ids.last().copied();
+        }
         self.hovered_timeline_task = self.hovered_timeline_task.filter(|id| !is_deleting(*id));
         self.bar_hovered_task = self.bar_hovered_task.filter(|id| !is_deleting(*id));
         self.hovered_stage = self.hovered_stage.filter(|(id, _)| !is_deleting(*id));
@@ -742,9 +745,9 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let delete_snapshot = self.capture_delete_undo_snapshot(&task_ids);
         let undo_label: &'static str = if task_ids.len() > 1 {
             "删除多个任务"
@@ -757,6 +760,7 @@ impl WorkspaceView {
         let cleanup_ids = task_ids.clone();
 
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -768,7 +772,6 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }

@@ -291,6 +291,13 @@ pub(super) fn apply_task_order(
     project_id: ProjectId,
     ordered_ids: &[TaskId],
 ) -> Result<(), StorageError> {
+    let existing: Vec<TaskId> = tx
+        .prepare_cached(
+            "SELECT id FROM gantt_tasks WHERE project_id = ?1 ORDER BY sort_order ASC, id ASC",
+        )?
+        .query_map(params![project_id.as_i64()], |row| Ok(TaskId(row.get(0)?)))?
+        .collect::<Result<_, _>>()?;
+    let existing_set: HashSet<TaskId> = existing.iter().copied().collect();
     let mut seen: HashSet<TaskId> = HashSet::with_capacity(ordered_ids.len());
     for id in ordered_ids {
         if !seen.insert(*id) {
@@ -299,21 +306,10 @@ pub(super) fn apply_task_order(
                 id.as_i64()
             )));
         }
-        let exists: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM gantt_tasks WHERE id = ?1 AND project_id = ?2",
-            params![id.as_i64(), project_id.as_i64()],
-            |row| row.get(0),
-        )?;
-        if exists == 0 {
+        if !existing_set.contains(id) {
             return Err(StorageError::NotFound(format!("task {}", id.as_i64())));
         }
     }
-    let existing: Vec<TaskId> = tx
-        .prepare_cached(
-            "SELECT id FROM gantt_tasks WHERE project_id = ?1 ORDER BY sort_order ASC, id ASC",
-        )?
-        .query_map(params![project_id.as_i64()], |row| Ok(TaskId(row.get(0)?)))?
-        .collect::<Result<_, _>>()?;
     let mut stmt = tx.prepare_cached(
         "UPDATE gantt_tasks
          SET sort_order = ?1, updated_at = unixepoch()

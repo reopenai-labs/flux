@@ -779,7 +779,12 @@ impl RruleExpander<'_> {
             .add_days(-i64::from(self.dtstart.weekday_monday_zero()));
         let period_days = 7_i64.saturating_mul(self.rule.interval);
         let mut week = if self.rule.count.is_none() && week_start < self.accept_start {
-            (week_start.days_between(self.accept_start) / period_days).saturating_sub(1)
+            let diff = week_start.days_between(self.accept_start);
+            if diff >= period_days {
+                (diff / period_days).saturating_sub(1)
+            } else {
+                0_i64
+            }
         } else {
             0_i64
         };
@@ -807,6 +812,16 @@ impl RruleExpander<'_> {
 
     fn expand_monthly(&mut self) {
         let mut cursor = self.dtstart.first_of_month();
+        let step_months = i32::try_from(self.rule.interval).unwrap_or(i32::MAX).max(1);
+        if self.rule.count.is_none() && cursor < self.accept_start.first_of_month() {
+            let months_diff = (self.accept_start.year() - cursor.year())
+                .saturating_mul(12)
+                .saturating_add(i32::from(self.accept_start.month()) - i32::from(cursor.month()));
+            let steps = months_diff / step_months;
+            if steps > 0 {
+                cursor = cursor.add_months(steps.saturating_mul(step_months));
+            }
+        }
         let mut iterations = 0_i64;
         while iterations < 12_000 {
             if cursor > self.accept_end {
@@ -820,7 +835,7 @@ impl RruleExpander<'_> {
                     }
                 }
             }
-            cursor = cursor.add_months(i32::try_from(self.rule.interval).unwrap_or(i32::MAX));
+            cursor = cursor.add_months(step_months);
             iterations += 1;
         }
     }
@@ -838,7 +853,11 @@ impl RruleExpander<'_> {
         // normally include BYMONTH; this covers rare year-wide BYDAY forms).
         let mut year = self.dtstart.year();
         let max_year = self.accept_end.year().saturating_add(1);
-        let step = i32::try_from(self.rule.interval).unwrap_or(1);
+        let step = i32::try_from(self.rule.interval).unwrap_or(1).max(1);
+        if self.rule.count.is_none() && year < self.accept_start.year() {
+            let steps = (self.accept_start.year() - year) / step;
+            year = year.saturating_add(steps.saturating_mul(step));
+        }
         while year <= max_year {
             let mut candidates = Vec::new();
             for by_day in &self.rule.by_day {
@@ -876,7 +895,11 @@ impl RruleExpander<'_> {
         };
         let mut year = self.dtstart.year();
         let max_year = self.accept_end.year().saturating_add(1);
-        let step = i32::try_from(self.rule.interval).unwrap_or(1);
+        let step = i32::try_from(self.rule.interval).unwrap_or(1).max(1);
+        if self.rule.count.is_none() && year < self.accept_start.year() {
+            let steps = (self.accept_start.year() - year) / step;
+            year = year.saturating_add(steps.saturating_mul(step));
+        }
         while year <= max_year {
             let candidates: Vec<CivilDate> = months
                 .iter()

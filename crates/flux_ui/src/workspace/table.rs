@@ -288,14 +288,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
         self.status_message = None;
 
         cx.spawn_in(window, async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -306,7 +307,6 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -555,9 +555,7 @@ impl WorkspaceView {
         let Some(prompt) = self.take_duplicate_prompt() else {
             return;
         };
-        self.selected_group_id = None;
-        self.selected_task_id = Some(prompt.existing_task_id);
-        self.selected_task_ids.clear();
+        self.set_single_selected_task(Some(prompt.existing_task_id));
         self.sync_inspector_inputs(cx);
 
         if let Some((idx, task)) = self

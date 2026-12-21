@@ -376,6 +376,8 @@ impl WorkspaceView {
             persist_config_task: None,
             state_dirty: false,
             config_dirty: false,
+            state_save_gen: 0,
+            config_save_gen: 0,
             calendar_render_cache: None,
             derived_gantt_cache: None,
             active_overlay: None,
@@ -440,7 +442,7 @@ impl WorkspaceView {
             inspector_color_picker_open: false,
             inspector_group_picker_open: false,
             _inspector_subscriptions: inspector_subscriptions,
-            last_synced_dark: None,
+            last_synced_theme_mode: None,
             sidebar_view,
             settings_view,
             hover_card_view,
@@ -642,6 +644,8 @@ impl WorkspaceView {
         self.state.inspector_width = Some(self.inspector_width);
         self.state.inspector_desc_height = Some(self.inspector_desc_height);
         self.state_dirty = true;
+        self.state_save_gen = self.state_save_gen.wrapping_add(1);
+        let save_gen = self.state_save_gen;
         let state_snapshot = self.state.clone();
         let state_path = self.paths.state_file();
         let executor = cx.background_executor().clone();
@@ -654,7 +658,9 @@ impl WorkspaceView {
                 error!(error = %err, "failed to persist state.json");
             } else {
                 let _ = this.update(cx, |this, _| {
-                    this.state_dirty = false;
+                    if this.state_save_gen == save_gen {
+                        this.state_dirty = false;
+                    }
                 });
             }
         }));
@@ -744,7 +750,7 @@ impl WorkspaceView {
                             this.calendar_overrides = overrides;
                             this.calendar_sync_states = sync_states;
                         }
-                        this.selected_task_ids.clear();
+                        this.set_single_selected_task(None);
                         this.scroll_timeline_to_default();
                         this.scroll_releases_to_current_version(cx);
                         this.sync_calendars(false, cx);
@@ -977,7 +983,7 @@ impl WorkspaceView {
                         this.tasks = tasks;
                         this.task_groups = groups;
                         this.bump_tasks_version();
-                        this.selected_task_ids.clear();
+                        this.set_single_selected_task(None);
                         this.scroll_timeline_to_default();
                     }
                     Err(err) => {

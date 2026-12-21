@@ -135,9 +135,11 @@ impl CalendarPickerTarget {
                 field: StageEditorDateField::End,
             } => 100,
             Self::ProjectReleaseDraft => 200,
-            Self::ProjectRelease { release_id } => {
-                10_000_usize.saturating_add(usize::try_from(release_id.max(0)).unwrap_or(0))
-            }
+            Self::ProjectRelease { release_id } => 10_000_usize.saturating_add(
+                usize::try_from(release_id.max(0))
+                    .unwrap_or(0)
+                    .saturating_mul(64),
+            ),
             _ => 0,
         }
     }

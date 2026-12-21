@@ -41,18 +41,14 @@ impl WorkspaceView {
     }
 
     pub(crate) fn close_settings(&mut self, cx: &mut Context<'_, Self>) {
-        if self.recording_shortcut_id.take().is_some() {
-            register_keybindings(cx, &self.config.keybindings);
-        }
+        self.recording_shortcut_id = None;
         self.settings_open = false;
         self.settings_error = None;
         cx.notify();
     }
 
     pub(crate) fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<'_, Self>) {
-        if self.recording_shortcut_id.take().is_some() {
-            register_keybindings(cx, &self.config.keybindings);
-        }
+        self.recording_shortcut_id = None;
         self.settings_tab = tab;
         self.settings_error = None;
         if tab == SettingsTab::Calendar {
@@ -184,6 +180,8 @@ impl WorkspaceView {
 
     pub(super) fn persist_config(&mut self, cx: &mut Context<'_, Self>) {
         self.config_dirty = true;
+        self.config_save_gen = self.config_save_gen.wrapping_add(1);
+        let save_gen = self.config_save_gen;
         let config_path = self.paths.config_file();
         let snapshot = self.config.clone();
         let executor = cx.background_executor().clone();
@@ -196,7 +194,9 @@ impl WorkspaceView {
                 error!(error = %err, "failed to persist config.toml");
             } else {
                 let _ = this.update(cx, |this, _| {
-                    this.config_dirty = false;
+                    if this.config_save_gen == save_gen {
+                        this.config_dirty = false;
+                    }
                 });
             }
         }));

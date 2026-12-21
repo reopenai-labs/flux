@@ -228,7 +228,33 @@ fn write_batch_task_fields(
     Ok(())
 }
 
+fn validate_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), StorageError> {
+    if task.end_date < task.start_date {
+        return Err(StorageError::InvalidData(format!(
+            "task {} end_date {} precedes start_date {}",
+            task.id.as_i64(),
+            task.end_date.format_iso(),
+            task.start_date.format_iso()
+        )));
+    }
+    if let Some(group_id) = task.group_id {
+        let group_owner: Option<i64> = conn
+            .prepare_cached("SELECT project_id FROM task_groups WHERE id = ?1")?
+            .query_row(params![group_id.as_i64()], |row| row.get(0))
+            .optional()?;
+        if group_owner != Some(task.project_id.as_i64()) {
+            return Err(StorageError::InvalidData(format!(
+                "group {} does not belong to project {}",
+                group_id.as_i64(),
+                task.project_id.as_i64()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), StorageError> {
+    validate_task_snapshot(conn, task)?;
     let assignees_json = serialize_string_list(&task.assignees, "assignees")?;
     let links_json = serialize_links(&task.links, task.links_raw_corrupted.as_deref())?;
     let expected_launch = task.expected_launch_date.map(CivilDate::format_iso);

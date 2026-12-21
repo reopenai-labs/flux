@@ -406,8 +406,8 @@ impl WorkspaceView {
             }
             Err(err) => {
                 error!(error = %err, "failed to apply task patch");
+                let dropped = self.drop_pending_task_ops(task_id);
                 if same_project {
-                    let dropped = self.drop_pending_task_ops(task_id);
                     if matches!(err, flux_storage::StorageError::Conflict(_)) {
                         self.status_message = Some("内容已被修改，已重新加载任务".into());
                     } else if dropped > 0 {

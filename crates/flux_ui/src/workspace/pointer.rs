@@ -674,9 +674,7 @@ impl WorkspaceView {
         }
         if let Some(drag) = self.take_expected_marker_drag() {
             if drag.current_date != drag.original_date {
-                self.selected_group_id = None;
-                self.selected_task_id = Some(drag.task_id);
-                self.selected_task_ids.clear();
+                self.set_single_selected_task(Some(drag.task_id));
                 self.sync_inspector_inputs(cx);
                 self.update_stage_plan_async(
                     drag.task_id,

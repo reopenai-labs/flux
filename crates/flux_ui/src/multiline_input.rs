@@ -4,11 +4,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, Div, ElementInputHandler, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, ShapedLine,
-    SharedString, Task, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point,
-    prelude::*, px,
+    App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, Div, ElementInputHandler,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent,
+    ShapedLine, SharedString, Task, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
+    fill, point, prelude::*, px,
 };
 
 use crate::Theme;
@@ -39,6 +39,12 @@ struct VisualLine {
     shaped: ShapedLine,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionDrag {
+    Idle,
+    Active,
+}
+
 #[derive(PartialEq)]
 struct LayoutKey {
     value: String,
@@ -60,6 +66,7 @@ pub struct MultilineInput {
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
     scroll_y: f32,
+    needs_follow_cursor: bool,
     viewport_width: Rc<Cell<f32>>,
     viewport_height: Rc<Cell<f32>>,
     lines: Vec<VisualLine>,
@@ -67,7 +74,7 @@ pub struct MultilineInput {
     geometry: Rc<Cell<Bounds<Pixels>>>,
     caret_blink: bool,
     caret_blink_task: Option<Task<()>>,
-    selection_drag: bool,
+    selection_drag: SelectionDrag,
     font_size: Pixels,
 }
 
@@ -83,6 +90,7 @@ impl MultilineInput {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             scroll_y: 0.0,
+            needs_follow_cursor: false,
             viewport_width: Rc::new(Cell::new(0.0)),
             viewport_height: Rc::new(Cell::new(0.0)),
             lines: Vec::new(),
@@ -90,7 +98,7 @@ impl MultilineInput {
             geometry: Rc::new(Cell::new(Bounds::default())),
             caret_blink: true,
             caret_blink_task: None,
-            selection_drag: false,
+            selection_drag: SelectionDrag::Idle,
             font_size: px(13.0),
         }
     }
@@ -204,6 +212,7 @@ impl MultilineInput {
 
     fn move_to(&mut self, index: usize, extend: bool) {
         self.caret_blink = true;
+        self.needs_follow_cursor = true;
         let index = clamp_boundary(&self.value, index);
         if extend {
             let anchor = if self.selection_reversed {
@@ -379,6 +388,7 @@ impl MultilineInput {
 
     fn record_change(&mut self, cx: &mut Context<'_, Self>) {
         self.caret_blink = true;
+        self.needs_follow_cursor = true;
         self.layout_key = None;
         cx.emit(MultilineInputEvent::Changed);
         cx.notify();
@@ -670,7 +680,7 @@ impl MultilineInput {
         } else {
             self.move_to_position(event.position, false);
         }
-        self.selection_drag = true;
+        self.selection_drag = SelectionDrag::Active;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -681,7 +691,7 @@ impl MultilineInput {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.selection_drag && event.dragging() {
+        if self.selection_drag == SelectionDrag::Active && event.dragging() {
             self.move_to_position(event.position, true);
             cx.notify();
         }
@@ -693,7 +703,7 @@ impl MultilineInput {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.selection_drag = false;
+        self.selection_drag = SelectionDrag::Idle;
         cx.notify();
     }
 }
@@ -860,6 +870,7 @@ struct InputCanvasState {
     lines: Vec<VisualLine>,
     line_height: f32,
     scroll_y: f32,
+    selection_drag: SelectionDrag,
     value_len: usize,
     cursor: usize,
     sel_start: usize,
@@ -963,11 +974,15 @@ impl Render for MultilineInput {
             None
         };
         self.clamp_scroll();
-        self.follow_cursor();
+        if self.needs_follow_cursor {
+            self.follow_cursor();
+            self.needs_follow_cursor = false;
+        }
         let state = InputCanvasState {
             lines,
             line_height,
             scroll_y: self.scroll_y,
+            selection_drag: self.selection_drag,
             value_len,
             cursor,
             sel_start,
@@ -1064,6 +1079,26 @@ fn render_input_canvas(
                     paint_caret(window, &state, bounds, line_height_px);
                 }
             });
+            if state.selection_drag == SelectionDrag::Active {
+                let weak_move = entity.downgrade();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = weak_move.update(cx, |this, cx| {
+                        this.on_mouse_move(event, window, cx);
+                    });
+                });
+                let weak_up = entity.downgrade();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = weak_up.update(cx, |this, cx| {
+                        this.on_mouse_up(event, window, cx);
+                    });
+                });
+            }
         },
     )
     .size_full()
@@ -1140,8 +1175,12 @@ fn shape_line_with_run(
         && marked.end > text_offset
         && !text.is_empty()
     {
-        let local_start = marked.start.saturating_sub(text_offset).min(text.len());
-        let local_end = marked.end.saturating_sub(text_offset).min(text.len());
+        let local_start = clamp_boundary(
+            text,
+            marked.start.saturating_sub(text_offset).min(text.len()),
+        );
+        let local_end =
+            clamp_boundary(text, marked.end.saturating_sub(text_offset).min(text.len()));
         if local_start > 0 {
             runs.push(TextRun {
                 len: local_start,

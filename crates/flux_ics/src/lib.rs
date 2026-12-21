@@ -157,6 +157,16 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     } else {
         trimmed.to_string()
     };
+    let pre_meta = std::fs::metadata(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CalendarError::NotFound(path.clone())
+        } else {
+            CalendarError::Io(format!("{path}: {err}"))
+        }
+    })?;
+    if !pre_meta.is_file() {
+        return Err(CalendarError::Io(format!("{path}: not a regular file")));
+    }
     let file = std::fs::File::open(&path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             CalendarError::NotFound(path.clone())

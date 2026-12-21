@@ -113,6 +113,7 @@ impl WorkspaceView {
             return;
         }
         self.calendar_syncing = true;
+        let cal_epoch = self.next_calendar_epoch();
         cx.notify();
         let repo = self.calendar_repo.clone();
         let today = CivilDate::today();
@@ -190,17 +191,19 @@ impl WorkspaceView {
 
             let _ = this.update(cx, |this, cx| {
                 this.calendar_syncing = false;
-                match result {
-                    Ok((events, overrides, sync_states)) => {
-                        let filtered = filter_calendar_events(events, &this.config);
-                        let filtered_states =
-                            filter_calendar_sync_states(sync_states, &this.config);
-                        this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
-                        this.calendar_overrides = overrides;
-                        this.calendar_sync_states = filtered_states;
-                    }
-                    Err(err) => {
-                        error!(error = %err, "failed to reload calendar after sync");
+                if this.calendar_epoch == cal_epoch {
+                    match result {
+                        Ok((events, overrides, sync_states)) => {
+                            let filtered = filter_calendar_events(events, &this.config);
+                            let filtered_states =
+                                filter_calendar_sync_states(sync_states, &this.config);
+                            this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
+                            this.calendar_overrides = overrides;
+                            this.calendar_sync_states = filtered_states;
+                        }
+                        Err(err) => {
+                            error!(error = %err, "failed to reload calendar after sync");
+                        }
                     }
                 }
                 let pending = std::mem::take(&mut this.calendar_resync_pending);
@@ -509,9 +512,9 @@ impl WorkspaceView {
         else {
             return;
         };
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         self.set_date_cell_menu(None);
         let (start, end) = if start <= end {
             (start, end)
@@ -521,6 +524,7 @@ impl WorkspaceView {
         let note_for_repo = note.clone();
         let repo = self.calendar_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -535,7 +539,6 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 match result {
                     Ok(id) => {
                         let item = WorkdayOverride {
@@ -565,9 +568,9 @@ impl WorkspaceView {
 
     /// Deletes a manual workday override and refreshes the calendar.
     pub(crate) fn delete_workday_override(&mut self, id: i64, cx: &mut Context<'_, Self>) {
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let item = self
             .calendar_overrides
             .iter()
@@ -575,12 +578,12 @@ impl WorkspaceView {
             .cloned();
         let repo = self.calendar_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { repo.delete_override(id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 match result {
                     Ok(()) => {
                         if let Some(item) = item {

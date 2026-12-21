@@ -45,7 +45,7 @@ impl WorkspaceView {
             self.calendar.next_workday_on_or_after(date, scope)
         });
         if planned_end.is_some() {
-            self.selected_task_id = Some(task_id);
+            self.set_single_selected_task(Some(task_id));
             self.sync_inspector_inputs(cx);
         }
         self.update_stage_plan_async(task_id, stage_id, planned_end, cx);

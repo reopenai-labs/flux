@@ -167,12 +167,15 @@ fn main() -> Result<()> {
                                 let is_windowed =
                                     matches!(window_bounds, WindowBounds::Windowed(_));
                                 let bounds = window_bounds.get_bounds();
-                                view.handle_window_bounds(
-                                    f32::from(bounds.size.width),
-                                    f32::from(bounds.size.height),
-                                    is_windowed,
-                                    cx,
-                                );
+                                let width = f32::from(bounds.size.width);
+                                let height = f32::from(bounds.size.height);
+                                if width.is_finite()
+                                    && height.is_finite()
+                                    && width >= 400.0
+                                    && height >= 300.0
+                                {
+                                    view.handle_window_bounds(width, height, is_windowed, cx);
+                                }
                             });
                         view.set_window_bounds_subscription(bounds_subscription);
                     });

@@ -62,9 +62,9 @@ impl WorkspaceView {
         if member_ids.len() < 2 {
             return;
         }
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         self.clear_all_popovers();
 
         let color_hex = self.next_group_color();
@@ -99,6 +99,7 @@ impl WorkspaceView {
         self.selected_task_id = None;
 
         cx.spawn_in(window, async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -116,7 +117,6 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -213,9 +213,9 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
             group.name.clone_from(&new_name);
         }
@@ -226,6 +226,7 @@ impl WorkspaceView {
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { task_repo.rename_group(group_id, &new_name) })
@@ -233,7 +234,6 @@ impl WorkspaceView {
             match result {
                 Ok(updated) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.release_data_write_guard();
                         if this.selected_project_id != project_id || this.tasks_epoch != epoch {
                             return;
                         }
@@ -255,7 +255,6 @@ impl WorkspaceView {
                 Err(err) => {
                     error!(error = %err, "failed to rename task group");
                     let _ = this.update(cx, |this, cx| {
-                        this.release_data_write_guard();
                         if this.selected_project_id != project_id || this.tasks_epoch != epoch {
                             return;
                         }
@@ -284,9 +283,9 @@ impl WorkspaceView {
         color_hex: u32,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         self.clear_all_popovers();
         let previous = self.task_groups.iter().find(|g| g.id == group_id).cloned();
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
@@ -297,6 +296,7 @@ impl WorkspaceView {
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { task_repo.update_group_color(group_id, color_hex) })
@@ -304,7 +304,6 @@ impl WorkspaceView {
             match result {
                 Ok(updated) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.release_data_write_guard();
                         if this.tasks_epoch != epoch {
                             return;
                         }
@@ -328,7 +327,6 @@ impl WorkspaceView {
                 Err(err) => {
                     error!(error = %err, "failed to update task group color");
                     let _ = this.update(cx, |this, cx| {
-                        this.release_data_write_guard();
                         if this.tasks_epoch != epoch {
                             return;
                         }
@@ -346,9 +344,9 @@ impl WorkspaceView {
     }
 
     pub(crate) fn dissolve_group(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         self.clear_all_popovers();
         if self
             .group_name_edit()
@@ -373,6 +371,7 @@ impl WorkspaceView {
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { task_repo.dissolve_group(group_id) })
@@ -380,7 +379,6 @@ impl WorkspaceView {
             match result {
                 Ok(()) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.release_data_write_guard();
                         if this.tasks_epoch != epoch {
                             return;
                         }
@@ -391,7 +389,6 @@ impl WorkspaceView {
                 Err(err) => {
                     error!(error = %err, "failed to dissolve task group");
                     let _ = this.update(cx, |this, cx| {
-                        this.release_data_write_guard();
                         if this.tasks_epoch != epoch {
                             return;
                         }
@@ -452,9 +449,9 @@ impl WorkspaceView {
         if target_ids.is_empty() {
             return;
         }
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let shared_group = self
             .tasks
             .iter()
@@ -492,6 +489,7 @@ impl WorkspaceView {
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -499,7 +497,6 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -531,9 +528,9 @@ impl WorkspaceView {
         let Some(old_group_id) = self.tasks[idx].group_id else {
             return;
         };
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         self.clear_all_popovers();
         let before_organization = self.capture_organization_snapshot();
 
@@ -554,6 +551,7 @@ impl WorkspaceView {
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -561,7 +559,6 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -606,9 +603,9 @@ impl WorkspaceView {
             return;
         };
         let target_group_id = target_task.group_id;
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let before_organization = self.capture_organization_snapshot();
 
         let mut moved = Vec::with_capacity(source_ids.len());
@@ -623,7 +620,6 @@ impl WorkspaceView {
         }
         if moved.is_empty() {
             self.tasks = remaining;
-            self.release_data_write_guard();
             return;
         }
         let base_idx = remaining
@@ -650,6 +646,7 @@ impl WorkspaceView {
         let task_repo = self.task_repo.clone();
 
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -663,7 +660,6 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -698,9 +694,9 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let before_organization = self.capture_organization_snapshot();
         let mut moved = Vec::with_capacity(source_ids.len());
         let mut remaining = Vec::with_capacity(self.tasks.len());
@@ -714,7 +710,6 @@ impl WorkspaceView {
         }
         if moved.is_empty() {
             self.tasks = remaining;
-            self.release_data_write_guard();
             return;
         }
         let moved_ids: Vec<TaskId> = moved.iter().map(|t| t.id).collect();
@@ -728,6 +723,7 @@ impl WorkspaceView {
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -740,7 +736,6 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -767,9 +762,9 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let before_organization = self.capture_organization_snapshot();
         let mut group_tasks = Vec::new();
         let mut others = Vec::with_capacity(self.tasks.len());
@@ -782,7 +777,6 @@ impl WorkspaceView {
         }
         if group_tasks.is_empty() {
             self.tasks = others;
-            self.release_data_write_guard();
             return;
         }
         others.extend(group_tasks);
@@ -793,12 +787,12 @@ impl WorkspaceView {
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
@@ -844,9 +838,9 @@ impl WorkspaceView {
             .iter()
             .find(|t| t.id == target_task_id)
             .and_then(|t| t.group_id);
-        if !self.acquire_data_write_guard() {
+        let Some(write_guard) = self.acquire_data_write_token() else {
             return;
-        }
+        };
         let before_organization = self.capture_organization_snapshot();
 
         let mut group_tasks = Vec::new();
@@ -860,7 +854,6 @@ impl WorkspaceView {
         }
         if group_tasks.is_empty() {
             self.tasks = others;
-            self.release_data_write_guard();
             return;
         }
         let insert_pos = match target_group {
@@ -892,12 +885,12 @@ impl WorkspaceView {
         let epoch = self.next_tasks_epoch();
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.release_data_write_guard();
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }

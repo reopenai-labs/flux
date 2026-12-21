@@ -168,10 +168,6 @@ impl UndoStack {
         self.in_flight = false;
     }
 
-    fn cancel_in_flight(&mut self) {
-        self.in_flight = false;
-    }
-
     const fn generation(&self) -> u64 {
         self.generation
     }
@@ -222,22 +218,6 @@ impl WorkspaceView {
         Some(DataWriteGuard {
             counter: Arc::clone(&self.pending_data_writes),
         })
-    }
-
-    pub(crate) fn acquire_data_write_guard(&mut self) -> bool {
-        if self.undo_stack.is_in_flight() {
-            return false;
-        }
-        self.pending_data_writes.fetch_add(1, Ordering::SeqCst);
-        true
-    }
-
-    pub(crate) fn release_data_write_guard(&mut self) {
-        let _ = self
-            .pending_data_writes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_sub(1))
-            });
     }
 
     pub(crate) fn is_undo_in_flight(&self) -> bool {
@@ -403,7 +383,7 @@ impl WorkspaceView {
                 self.undo_stack.finish_success(direction, entry);
                 self.resync_tasks_preserving_view(project_id, cx);
             } else {
-                self.undo_stack.cancel_in_flight();
+                self.undo_stack.finish_failure(direction, entry);
             }
             return;
         }
