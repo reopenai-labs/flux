@@ -10,9 +10,15 @@ use objc2::MainThreadMarker;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSAutoresizingMaskOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+    NSAutoresizingMaskOptions, NSUserInterfaceItemIdentification, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowOrderingMode,
 };
+#[cfg(target_os = "macos")]
+use objc2_foundation::NSString;
+
+#[cfg(target_os = "macos")]
+const SIDEBAR_MATERIAL_IDENTIFIER: &str = "com.flux.sidebar-material";
 #[cfg(target_os = "macos")]
 use raw_window_handle::RawWindowHandle;
 
@@ -95,11 +101,16 @@ pub fn sync_sidebar_material(window: &impl HasWindowHandle, forced_dark: Option<
 
 #[cfg(target_os = "macos")]
 fn find_sidebar_material(container: &NSView) -> Option<objc2::rc::Retained<NSVisualEffectView>> {
+    let target_id = NSString::from_str(SIDEBAR_MATERIAL_IDENTIFIER);
     container.subviews().iter().find_map(|subview| {
         subview
             .downcast::<NSVisualEffectView>()
             .ok()
-            .filter(|effect| effect.material() == NSVisualEffectMaterial::Sidebar)
+            .filter(|effect| {
+                effect
+                    .identifier()
+                    .is_some_and(|id| id.isEqualToString(&target_id))
+            })
     })
 }
 
@@ -109,6 +120,8 @@ fn install_sidebar_material(
     mtm: MainThreadMarker,
 ) -> objc2::rc::Retained<NSVisualEffectView> {
     let effect_view = NSVisualEffectView::new(mtm);
+    let identifier = NSString::from_str(SIDEBAR_MATERIAL_IDENTIFIER);
+    effect_view.setIdentifier(Some(&identifier));
     effect_view.setMaterial(NSVisualEffectMaterial::Sidebar);
     effect_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     effect_view.setState(NSVisualEffectState::FollowsWindowActiveState);

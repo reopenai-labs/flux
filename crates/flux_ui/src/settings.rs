@@ -1,13 +1,9 @@
-use flux_config::{
-    AppConfig, CalendarSubscription, DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode,
-};
+use flux_config::{CalendarSubscription, DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
 use flux_core::date_from_unix;
-use flux_storage::CalendarSyncState;
 use gpui::{
     Context, Div, Entity, FontWeight, IntoElement, MouseButton, Render, Stateful, Subscription,
     WeakEntity, Window, WindowControlArea, canvas, div, prelude::*, px, relative,
 };
-use std::collections::HashMap;
 
 use crate::Theme;
 use crate::actions::{SHORTCUT_SPECS, effective_key_for, format_keystroke_macos};
@@ -34,8 +30,8 @@ pub(crate) struct SettingsView {
 struct SettingsKey {
     open: bool,
     tab: SettingsTab,
-    config: AppConfig,
-    sync_states: HashMap<String, CalendarSyncState>,
+    config_save_gen: u64,
+    calendar_sync_version: u64,
     syncing: bool,
     editing_id: Option<String>,
     adding: bool,
@@ -50,8 +46,8 @@ impl SettingsKey {
         Self {
             open,
             tab: view.settings_tab,
-            config: view.config.clone(),
-            sync_states: view.calendar_sync_states.clone(),
+            config_save_gen: view.config_save_gen,
+            calendar_sync_version: view.calendar_sync_version,
             syncing: view.calendar_syncing,
             editing_id: view.calendar_editing_id.clone(),
             adding: view.calendar_adding,

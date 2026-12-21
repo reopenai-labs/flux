@@ -208,9 +208,35 @@ fn render_project_header(
         header = header.child(
             div()
                 .pl(px(28.0))
-                .text_size(theme.font_px(11.0))
-                .text_color(theme.danger)
-                .child(err),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(theme.font_px(11.0))
+                        .text_color(theme.danger)
+                        .child(err),
+                )
+                .child(
+                    div()
+                        .id("inspector-discard-project-name")
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .text_size(theme.font_px(10.5))
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.discard_inspector_project_draft(cx);
+                            }),
+                        )
+                        .child("放弃修改"),
+                ),
         );
     }
 
@@ -379,9 +405,35 @@ fn render_basic_properties(
         section = section.child(
             div()
                 .pl(px(72.0))
-                .text_size(theme.font_px(11.0))
-                .text_color(theme.danger)
-                .child(err),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(theme.font_px(11.0))
+                        .text_color(theme.danger)
+                        .child(err),
+                )
+                .child(
+                    div()
+                        .id("inspector-discard-task-space")
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .text_size(theme.font_px(10.5))
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.discard_inspector_project_draft(cx);
+                            }),
+                        )
+                        .child("放弃修改"),
+                ),
         );
     }
 

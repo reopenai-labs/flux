@@ -66,6 +66,7 @@ fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .user_agent("Flux Calendar/0.1")
             .build()
@@ -157,19 +158,30 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     } else {
         trimmed.to_string()
     };
-    let pre_meta = std::fs::metadata(&path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            CalendarError::NotFound(path.clone())
-        } else {
-            CalendarError::Io(format!("{path}: {err}"))
+    let file = open_regular_file(&path)?;
+    let bytes = read_limited(file, true)?;
+    String::from_utf8(bytes)
+        .map_err(|err| CalendarError::InvalidFormat(format!("{path}: invalid UTF-8: {err}")))
+}
+
+fn open_regular_file(path: &str) -> Result<std::fs::File, CalendarError> {
+    let open_result = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
         }
-    })?;
-    if !pre_meta.is_file() {
-        return Err(CalendarError::Io(format!("{path}: not a regular file")));
-    }
-    let file = std::fs::File::open(&path).map_err(|err| {
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(path)
+        }
+    };
+    let file = open_result.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            CalendarError::NotFound(path.clone())
+            CalendarError::NotFound(path.to_string())
         } else {
             CalendarError::Io(format!("{path}: {err}"))
         }
@@ -180,9 +192,7 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     if !metadata.is_file() {
         return Err(CalendarError::Io(format!("{path}: not a regular file")));
     }
-    let bytes = read_limited(file, true)?;
-    String::from_utf8(bytes)
-        .map_err(|err| CalendarError::InvalidFormat(format!("{path}: invalid UTF-8: {err}")))
+    Ok(file)
 }
 
 fn classify_ureq_error(err: &ureq::Error) -> CalendarError {
@@ -454,6 +464,21 @@ END:VCALENDAR\n";
         std::fs::write(&path, "BEGIN:VCALENDAR\nEND:VCALENDAR\n")?;
         let text = fetch_ics_text(path.to_string_lossy().as_ref())?;
         assert!(text.contains("VCALENDAR"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_fifo_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let fifo_path = temp.path().join("calendar.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()?;
+        assert!(status.success(), "mkfifo failed");
+        let err = fetch_ics_text(fifo_path.to_string_lossy().as_ref())
+            .expect_err("FIFO must be rejected without blocking");
+        assert!(matches!(err, super::CalendarError::Io(_)));
         Ok(())
     }
 }

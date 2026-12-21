@@ -798,7 +798,9 @@ impl WorkspaceView {
         if !self.tasks.iter().any(|task| task.id == task_id) {
             return;
         }
-        self.flush_inspector_drafts(cx);
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         self.clear_all_popovers();
         self.selected_group_id = None;
         self.selected_task_id = Some(task_id);
@@ -960,6 +962,19 @@ impl WorkspaceView {
 
     // ── Project panel actions ─────────────────────────────────────────────────
 
+    /// Reverts uncommitted project info inputs back to persisted values and clears validation errors.
+    pub(crate) fn discard_inspector_project_draft(&mut self, cx: &mut Context<'_, Self>) {
+        self.inspector_project_name_error = None;
+        self.inspector_task_space_error = None;
+        self.inspector_project_name_input
+            .update(cx, |input, cx| input.set_error_highlight(false, cx));
+        self.inspector_project_task_space_input
+            .update(cx, |input, cx| input.set_error_highlight(false, cx));
+        self.last_synced_project_id = None;
+        self.sync_inspector_inputs(cx);
+        cx.notify();
+    }
+
     pub(crate) fn submit_project_info(&mut self, cx: &mut Context<'_, Self>) {
         let Some(project_id) = self.selected_project_id else {
             return;
@@ -977,6 +992,9 @@ impl WorkspaceView {
             self.inspector_project_name_error = Some("项目名称不能为空".into());
             self.inspector_project_name_input
                 .update(cx, |input, cx| input.set_error_highlight(true, cx));
+            self.inspector_task_space_error = None;
+            self.inspector_project_task_space_input
+                .update(cx, |input, cx| input.set_error_highlight(false, cx));
             cx.notify();
             return;
         }
@@ -1243,7 +1261,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn commit_member_rename(&mut self, cx: &mut Context<'_, Self>) {
-        if self.task_write_in_flight || !self.task_write_queue.is_empty() {
+        if self.task_write_in_flight_project.is_some() || !self.task_write_queue.is_empty() {
             self.inspector_error = Some("正在保存任务变更，请稍后重试".into());
             cx.notify();
             return;

@@ -145,6 +145,9 @@ pub struct TextInput {
     context_menu_position: Option<Point<Pixels>>,
     /// Whether this input held focus on the previous render frame.
     was_focused: bool,
+    /// Monotonic edit-session generation bumped on external `set_value` resets so
+    /// deferred `Blur` events from a previous target are dropped automatically.
+    session_id: u64,
     /// Renders transparent/borderless when idle, showing hover fill and focus ring (macOS Inspector style).
     borderless: bool,
     /// Renders completely flush inside a grouped inset card (no own border, fill, or focus ring).
@@ -188,6 +191,7 @@ impl TextInput {
             caret_blink_task: None,
             context_menu_position: None,
             was_focused: false,
+            session_id: 0,
             borderless: false,
             embedded: false,
             blur_on_submit: false,
@@ -262,6 +266,7 @@ impl TextInput {
 
     /// Replaces the current text value, placing the caret at the end.
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<'_, Self>) {
+        self.session_id = self.session_id.wrapping_add(1);
         self.value = sanitize_single_line(&value.into());
         let len = self.value.len();
         self.selected_range = len..len;
@@ -1428,8 +1433,13 @@ impl Render for TextInput {
         let is_focused = self.focus_handle.is_focused(window);
         if self.was_focused && !is_focused {
             let entity = cx.entity();
+            let blur_session = self.session_id;
             window.defer(cx, move |_window, cx| {
-                entity.update(cx, |_this, cx| cx.emit(TextInputEvent::Blur));
+                entity.update(cx, |this, cx| {
+                    if this.session_id == blur_session {
+                        cx.emit(TextInputEvent::Blur);
+                    }
+                });
             });
         }
         self.was_focused = is_focused;
@@ -1734,8 +1744,10 @@ impl Render for TextInput {
                                     );
                                     let weak_entity = entity.downgrade();
                                     window.on_mouse_event(
-                                        move |_event: &MouseUpEvent, phase, _event_window, cx| {
-                                            if phase != DispatchPhase::Capture {
+                                        move |event: &MouseUpEvent, phase, _event_window, cx| {
+                                            if phase != DispatchPhase::Capture
+                                                || event.button != MouseButton::Left
+                                            {
                                                 return;
                                             }
                                             let _ = weak_entity.update(cx, |this, _cx| {

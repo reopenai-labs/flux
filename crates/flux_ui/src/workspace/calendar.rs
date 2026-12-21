@@ -67,6 +67,7 @@ impl WorkspaceView {
                         this.calendar_overrides = overrides;
                         this.calendar_sync_states =
                             filter_calendar_sync_states(sync_states, &this.config);
+                        this.calendar_sync_version = this.calendar_sync_version.wrapping_add(1);
                     }
                     Err(err) => {
                         error!(error = %err, "failed to reload calendar data");
@@ -200,6 +201,8 @@ impl WorkspaceView {
                             this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
                             this.calendar_overrides = overrides;
                             this.calendar_sync_states = filtered_states;
+                            this.calendar_sync_version =
+                                this.calendar_sync_version.wrapping_add(1);
                         }
                         Err(err) => {
                             error!(error = %err, "failed to reload calendar after sync");
@@ -347,6 +350,7 @@ impl WorkspaceView {
     fn refresh_edited_calendar_subscription(&mut self, id: String, cx: &mut Context<'_, Self>) {
         let cal_epoch = self.next_calendar_epoch();
         self.calendar_sync_states.remove(&id);
+        self.calendar_sync_version = self.calendar_sync_version.wrapping_add(1);
         let repo = self.calendar_repo.clone();
         let enabled = self
             .config
@@ -376,6 +380,7 @@ impl WorkspaceView {
                         this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
                         this.calendar_overrides = overrides;
                         this.calendar_sync_states = filtered_states;
+                        this.calendar_sync_version = this.calendar_sync_version.wrapping_add(1);
                         if enabled {
                             this.sync_calendars(false, cx);
                         }
@@ -413,6 +418,7 @@ impl WorkspaceView {
             self.reset_calendar_form(cx);
         }
         self.calendar_sync_states.remove(&id);
+        self.calendar_sync_version = self.calendar_sync_version.wrapping_add(1);
         self.persist_config(cx);
         let cal_epoch = self.next_calendar_epoch();
         let repo = self.calendar_repo.clone();
@@ -439,6 +445,7 @@ impl WorkspaceView {
                         this.calendar = Arc::new(WorkCalendar::new(filtered, overrides.clone()));
                         this.calendar_overrides = overrides;
                         this.calendar_sync_states = filtered_states;
+                        this.calendar_sync_version = this.calendar_sync_version.wrapping_add(1);
                         this.status_message = None;
                     }
                     Err(err) => {

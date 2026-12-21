@@ -490,12 +490,7 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
         0
     };
     if uid.trim().is_empty() {
-        uid = format!(
-            "flux-{}-{}-{}",
-            dtstart.to_epoch_days(),
-            summary.trim(),
-            block.len()
-        );
+        uid = fallback_event_uid(dtstart, end_offset, summary.trim(), block);
     }
     Some(RawEvent {
         uid: uid.trim().to_string(),
@@ -509,6 +504,50 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
         cancelled,
         special_day,
     })
+}
+
+fn fallback_event_uid(
+    dtstart: CivilDate,
+    end_offset: i64,
+    summary: &str,
+    block: &[Prop],
+) -> String {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    fn feed_bytes(hash: &mut u64, bytes: &[u8]) {
+        for &byte in bytes {
+            *hash ^= u64::from(byte);
+            *hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    let mut hash = FNV_OFFSET_BASIS;
+    feed_bytes(&mut hash, &dtstart.to_epoch_days().to_le_bytes());
+    feed_bytes(&mut hash, b"\0");
+    feed_bytes(&mut hash, &end_offset.to_le_bytes());
+    feed_bytes(&mut hash, b"\0");
+    feed_bytes(&mut hash, summary.as_bytes());
+    feed_bytes(&mut hash, b"\0");
+    for (name, params, value) in block {
+        feed_bytes(&mut hash, name.trim().as_bytes());
+        feed_bytes(&mut hash, b";");
+        let mut sorted_params: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        sorted_params.sort_unstable();
+        for (k, v) in sorted_params {
+            feed_bytes(&mut hash, k.as_bytes());
+            feed_bytes(&mut hash, b"=");
+            feed_bytes(&mut hash, v.trim().as_bytes());
+            feed_bytes(&mut hash, b";");
+        }
+        feed_bytes(&mut hash, b":");
+        feed_bytes(&mut hash, value.trim().as_bytes());
+        feed_bytes(&mut hash, b"\n");
+    }
+    format!("flux-{hash:016x}")
 }
 
 fn parse_duration_days(value: &str) -> Option<i64> {
@@ -1260,5 +1299,18 @@ END:VEVENT\nEND:VCALENDAR\n";
         )
         .0;
         assert_eq!(occurrences[0].start, expected);
+    }
+
+    #[test]
+    fn fallback_uid_hashes_normalized_content_without_colliding() {
+        let ics = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nSUMMARY:会议\nDTSTART;VALUE=DATE:20260601\nLOCATION:Room A\nEND:VEVENT\n\
+BEGIN:VEVENT\nSUMMARY:会议\nDTSTART;VALUE=DATE:20260601\nLOCATION:Room B\nEND:VEVENT\n\
+END:VCALENDAR\n";
+        let occurrences = parse_ics(ics, day("2026-01-01"), day("2026-12-31")).expect("parse");
+        assert_eq!(occurrences.len(), 2);
+        assert_ne!(occurrences[0].uid, occurrences[1].uid);
+        assert!(occurrences[0].uid.starts_with("flux-"));
+        assert!(occurrences[1].uid.starts_with("flux-"));
     }
 }

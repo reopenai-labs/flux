@@ -28,6 +28,13 @@ pub(crate) enum TaskWriteOp {
 }
 
 impl TaskWriteOp {
+    pub(crate) fn project_id(&self) -> flux_core::ProjectId {
+        match self {
+            Self::Patch { before, .. } | Self::ToggleChecklist { before, .. } => before.project_id,
+            Self::Stage(job) => job.project_id,
+        }
+    }
+
     fn task_id(&self) -> TaskId {
         match self {
             Self::Patch { task_id, .. } | Self::ToggleChecklist { task_id, .. } => *task_id,
@@ -236,13 +243,13 @@ impl WorkspaceView {
     }
 
     pub(super) fn pump_write_queue(&mut self, cx: &mut Context<'_, Self>) {
-        if self.task_write_in_flight {
+        if self.task_write_in_flight_project.is_some() {
             return;
         }
         let Some(op) = self.task_write_queue.pop_front() else {
             return;
         };
-        self.task_write_in_flight = true;
+        self.task_write_in_flight_project = Some(op.project_id());
         let generation = self.write_generation;
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
@@ -317,7 +324,7 @@ impl WorkspaceView {
                 if this.write_generation != generation {
                     return;
                 }
-                this.task_write_in_flight = false;
+                this.task_write_in_flight_project = None;
                 this.finish_write(finished, cx);
                 this.pump_write_queue(cx);
                 cx.notify();

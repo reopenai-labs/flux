@@ -378,10 +378,12 @@ impl WorkspaceView {
             config_dirty: false,
             state_save_gen: 0,
             config_save_gen: 0,
+            calendar_sync_version: 0,
             calendar_render_cache: None,
             derived_gantt_cache: None,
             active_overlay: None,
             active_drag: None,
+            last_rendered_blank_rows: std::cell::Cell::new(0),
             confirm_dialog: None,
             confirm_focus: super::ConfirmButton::Confirm,
             project_form: None,
@@ -396,7 +398,7 @@ impl WorkspaceView {
             stage_popover_state: super::StagePopoverState::default(),
             pending_stage_tasks: std::collections::HashSet::new(),
             task_write_queue: std::collections::VecDeque::new(),
-            task_write_in_flight: false,
+            task_write_in_flight_project: None,
             write_generation: 0,
             pending_data_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             undo_stack: super::undo::UndoStack::new(),
@@ -749,6 +751,7 @@ impl WorkspaceView {
                             this.calendar = Arc::new(calendar);
                             this.calendar_overrides = overrides;
                             this.calendar_sync_states = sync_states;
+                            this.calendar_sync_version = this.calendar_sync_version.wrapping_add(1);
                         }
                         this.set_single_selected_task(None);
                         this.scroll_timeline_to_default();
@@ -868,7 +871,9 @@ impl WorkspaceView {
         if self.selected_project_id == Some(project_id) {
             return;
         }
-        self.flush_inspector_drafts(cx);
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         self.selected_project_id = Some(project_id);
         self.tasks.clear();
         self.task_groups.clear();

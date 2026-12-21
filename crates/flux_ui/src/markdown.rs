@@ -1,5 +1,5 @@
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -66,17 +66,30 @@ pub(crate) struct CachedMarkdown {
     pub(crate) preview: SharedString,
 }
 
-/// Bounded O(1) cache of parsed Markdown documents and plain-text summaries.
+type CacheKey = (MarkdownEntityKey, u64);
+
+struct CacheEntry {
+    doc: Rc<CachedMarkdown>,
+    last_used: u64,
+}
+
+/// Bounded O(1)-hit LRU cache of parsed Markdown documents and plain-text summaries.
 #[derive(Default)]
 pub(crate) struct MarkdownCache {
-    entries: RefCell<HashMap<(MarkdownEntityKey, u64), Rc<CachedMarkdown>>>,
-    order: RefCell<VecDeque<(MarkdownEntityKey, u64)>>,
+    entries: RefCell<HashMap<CacheKey, CacheEntry>>,
+    access_tick: Cell<u64>,
 }
 
 impl MarkdownCache {
     pub(crate) fn clear(&mut self) {
         self.entries.borrow_mut().clear();
-        self.order.borrow_mut().clear();
+        self.access_tick.set(0);
+    }
+
+    fn next_tick(&self) -> u64 {
+        let next = self.access_tick.get().wrapping_add(1);
+        self.access_tick.set(next);
+        next
     }
 
     pub(crate) fn get_or_parse(
@@ -86,27 +99,35 @@ impl MarkdownCache {
     ) -> Rc<CachedMarkdown> {
         let hash = fnv1a_64(source.as_bytes());
         let key = (entity, hash);
-        if let Some(doc) = self.entries.borrow().get(&key) {
-            let mut order = self.order.borrow_mut();
-            if let Some(pos) = order.iter().position(|k| *k == key) {
-                order.remove(pos);
-                order.push_back(key);
+        {
+            let mut entries = self.entries.borrow_mut();
+            if let Some(entry) = entries.get_mut(&key) {
+                entry.last_used = self.next_tick();
+                return Rc::clone(&entry.doc);
             }
-            return Rc::clone(doc);
         }
         let doc = Rc::new(parse_markdown(source));
+        let tick = self.next_tick();
         let mut entries = self.entries.borrow_mut();
-        let mut order = self.order.borrow_mut();
         while entries.len() >= MARKDOWN_CACHE_CAPACITY {
-            if let Some(oldest) = order.pop_front() {
-                entries.remove(&oldest);
+            if let Some(oldest_key) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+            {
+                entries.remove(&oldest_key);
             } else {
                 entries.clear();
                 break;
             }
         }
-        entries.insert(key, Rc::clone(&doc));
-        order.push_back(key);
+        entries.insert(
+            key,
+            CacheEntry {
+                doc: Rc::clone(&doc),
+                last_used: tick,
+            },
+        );
         doc
     }
 

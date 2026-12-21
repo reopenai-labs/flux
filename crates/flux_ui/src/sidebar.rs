@@ -671,9 +671,10 @@ fn render_expanded_project_card(
                         .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
+                            cx.listener(|this, _event, window, cx| {
                                 cx.stop_propagation();
                                 this.close_project_form(cx);
+                                window.focus(&this.focus_handle, cx);
                             }),
                         )
                         .child("收起"),
@@ -764,8 +765,9 @@ fn render_expanded_project_card(
                         .active(move |s| s.bg(theme.surface_active))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
+                            cx.listener(|this, _event, window, cx| {
                                 this.close_project_form(cx);
+                                window.focus(&this.focus_handle, cx);
                             }),
                         )
                         .child("取消"),

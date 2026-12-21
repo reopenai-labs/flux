@@ -213,29 +213,36 @@ fn civil_from_jiff(date: jiff::civil::Date) -> CivilDate {
     CivilDate::new(year, month, day).unwrap_or_else(|| CivilDate::from_epoch_days(0))
 }
 
+fn system_time_zone() -> &'static jiff::tz::TimeZone {
+    static TZ: std::sync::OnceLock<jiff::tz::TimeZone> = std::sync::OnceLock::new();
+    TZ.get_or_init(jiff::tz::TimeZone::system)
+}
+
+fn local_offset_seconds_in_tz(unix_timestamp: i64, tz: &jiff::tz::TimeZone) -> i64 {
+    jiff::Timestamp::from_second(unix_timestamp)
+        .map_or(0, |timestamp| i64::from(tz.to_offset(timestamp).seconds()))
+}
+
+fn local_date_from_timestamp_in_tz(seconds: i64, tz: &jiff::tz::TimeZone) -> CivilDate {
+    jiff::Timestamp::from_second(seconds).map_or_else(
+        |_| CivilDate::from_epoch_days(0),
+        |timestamp| civil_from_jiff(tz.to_datetime(timestamp).date()),
+    )
+}
+
 /// Local UTC offset in seconds at the given Unix timestamp.
 pub fn local_offset_seconds(unix_timestamp: i64) -> i64 {
-    jiff::Timestamp::from_second(unix_timestamp).map_or(0, |timestamp| {
-        i64::from(
-            timestamp
-                .to_zoned(jiff::tz::TimeZone::system())
-                .offset()
-                .seconds(),
-        )
-    })
+    local_offset_seconds_in_tz(unix_timestamp, system_time_zone())
 }
 
 /// Converts a Unix timestamp (seconds) to the local calendar date containing it.
 pub(crate) fn local_date_from_timestamp(seconds: i64) -> CivilDate {
-    jiff::Timestamp::from_second(seconds).map_or_else(
-        |_| CivilDate::from_epoch_days(0),
-        |timestamp| civil_from_jiff(timestamp.to_zoned(jiff::tz::TimeZone::system()).date()),
-    )
+    local_date_from_timestamp_in_tz(seconds, system_time_zone())
 }
 
 /// Converts a Unix timestamp to its local calendar date and seconds-of-day.
 pub fn local_date_time_from_unix(seconds: i64) -> (CivilDate, u32) {
-    let offset = local_offset_seconds(seconds);
+    let offset = local_offset_seconds_in_tz(seconds, system_time_zone());
     let local = seconds.saturating_add(offset);
     let date = CivilDate::from_epoch_days(local.div_euclid(86_400));
     let seconds_of_day = u32::try_from(local.rem_euclid(86_400)).unwrap_or(0);
@@ -245,7 +252,7 @@ pub fn local_date_time_from_unix(seconds: i64) -> (CivilDate, u32) {
 /// Returns a Unix timestamp at the start of `date` in the local timezone.
 pub(crate) fn local_day_start_timestamp(date: CivilDate) -> i64 {
     let base = date.to_epoch_days().saturating_mul(86_400);
-    let tz = jiff::tz::TimeZone::system();
+    let tz = system_time_zone();
     // The local date is monotonic in the timestamp; search a two-day margin around
     // UTC midnight for the first instant whose local date is `date`. Binary search
     // handles arbitrary offsets including 30-minute DST transitions.
@@ -253,10 +260,7 @@ pub(crate) fn local_day_start_timestamp(date: CivilDate) -> i64 {
     let mut hi = base.saturating_add(2 * 86_400);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let mid_date = jiff::Timestamp::from_second(mid).map_or_else(
-            |_| CivilDate::from_epoch_days(0),
-            |timestamp| civil_from_jiff(timestamp.to_zoned(tz.clone()).date()),
-        );
+        let mid_date = local_date_from_timestamp_in_tz(mid, tz);
         if mid_date < date {
             lo = mid.saturating_add(1);
         } else {

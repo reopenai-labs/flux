@@ -1471,6 +1471,7 @@ dependencies = [
  "flux_config",
  "flux_core",
  "jiff",
+ "libc",
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
@@ -1511,6 +1512,7 @@ dependencies = [
  "gpui",
  "pulldown-cmark",
  "tracing",
+ "unicode-segmentation",
 ]
 
 [[package]]

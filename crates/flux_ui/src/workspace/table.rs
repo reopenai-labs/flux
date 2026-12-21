@@ -78,15 +78,13 @@ impl WorkspaceView {
             self.commit_group_name_edit(cx);
         }
         self.clear_all_popovers();
-        self.selected_task_id = Some(task_id);
-        self.selected_task_ids = vec![task_id];
+        self.set_single_selected_task(Some(task_id));
         self.sync_inspector_inputs(cx);
 
         let Some(task) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
             return;
         };
         self.commit_markdown_edit(cx);
-        self.selected_group_id = None;
         let EditableField::Title = field;
         self.activate_cell_input(
             CellEditTarget::Existing(task_id, field),
@@ -204,7 +202,12 @@ impl WorkspaceView {
                 if raw_value.is_empty() {
                     self.set_active_cell_edit(None);
                     if forward {
-                        self.begin_blank_row_edit(blank_idx + 1, window, cx);
+                        let next_blank = blank_idx + 1;
+                        if next_blank < self.last_rendered_blank_rows.get() {
+                            self.begin_blank_row_edit(next_blank, window, cx);
+                        } else {
+                            cx.notify();
+                        }
                     } else {
                         let visible_ids: Vec<TaskId> =
                             self.visible_tasks().iter().map(|task| task.id).collect();
@@ -217,29 +220,44 @@ impl WorkspaceView {
                     return;
                 }
 
-                self.set_active_cell_edit(None);
                 let Some(project_id) = self.selected_project_id else {
+                    self.set_active_cell_edit(None);
                     cx.notify();
                     return;
                 };
                 let payload = Self::build_default_new_task(project_id, raw_value.clone());
 
-                if let Some(existing) = self
+                if let Some((existing_task_id, existing_title)) = self
                     .tasks
                     .iter()
                     .find(|t| t.title.trim().eq_ignore_ascii_case(&raw_value))
+                    .map(|existing| (existing.id, existing.title.clone()))
                 {
+                    self.set_active_cell_edit(None);
                     self.set_duplicate_prompt(Some(DuplicateTaskPrompt {
                         project_id,
                         payload,
-                        existing_task_id: existing.id,
-                        existing_title: existing.title.clone(),
+                        existing_task_id,
+                        existing_title,
                     }));
                     cx.notify();
                     return;
                 }
 
-                self.create_task_and_maybe_focus_next(project_id, payload, forward, window, cx);
+                let Some(write_guard) = self.acquire_data_write_token() else {
+                    self.status_message = Some("正在保存其他变更，请稍后重试".into());
+                    cx.notify();
+                    return;
+                };
+                self.set_active_cell_edit(None);
+                self.create_task_and_maybe_focus_next(
+                    project_id,
+                    payload,
+                    forward,
+                    write_guard,
+                    window,
+                    cx,
+                );
             }
             CellEditTarget::Existing(task_id, _) => {
                 self.commit_cell_edit(cx);
@@ -284,13 +302,11 @@ impl WorkspaceView {
         &mut self,
         project_id: ProjectId,
         payload: NewTask,
-        focus_assignees: bool,
+        focus_created_title: bool,
+        write_guard: super::undo::DataWriteGuard,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
-        };
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
         self.status_message = None;
@@ -321,7 +337,7 @@ impl WorkspaceView {
                         );
                         this.apply_tasks_and_adapt_timeline(tasks);
                         this.status_message = None;
-                        if focus_assignees {
+                        if focus_created_title {
                             this.begin_task_cell_edit(created_id, EditableField::Title, window, cx);
                         }
                     }

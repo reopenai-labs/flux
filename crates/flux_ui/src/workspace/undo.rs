@@ -305,6 +305,18 @@ impl WorkspaceView {
     }
 
     fn can_handle_undo_redo(&self) -> bool {
+        let Some(project_id) = self.selected_project_id else {
+            return false;
+        };
+        let has_pending_stage_for_project = self
+            .tasks
+            .iter()
+            .any(|task| self.pending_stage_tasks.contains(&task.id));
+        let has_queued_write_for_project = self
+            .task_write_queue
+            .iter()
+            .any(|op| op.project_id() == project_id);
+        let has_in_flight_write_for_project = self.task_write_in_flight_project == Some(project_id);
         !self.settings_open
             && self.confirm_dialog().is_none()
             && self.project_form().is_none()
@@ -317,9 +329,9 @@ impl WorkspaceView {
             && self.stage_popover_state.inline_reason.is_none()
             && self.assignee_picker.is_none()
             && self.active_drag.is_none()
-            && self.pending_stage_tasks.is_empty()
-            && self.task_write_queue.is_empty()
-            && !self.task_write_in_flight
+            && !has_pending_stage_for_project
+            && !has_queued_write_for_project
+            && !has_in_flight_write_for_project
             && self.pending_data_writes.load(Ordering::SeqCst) == 0
             && !self.undo_stack.is_in_flight()
     }

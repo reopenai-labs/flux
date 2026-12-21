@@ -116,11 +116,11 @@ impl WorkspaceView {
             || self.selected_task_ids.first() != Some(&task_id)
             || self.selected_group_id.is_some()
         {
-            self.flush_inspector_drafts(cx);
+            if !self.flush_inspector_drafts(cx) {
+                return;
+            }
             self.commit_markdown_edit(cx);
-            self.selected_group_id = None;
-            self.selected_task_id = Some(task_id);
-            self.selected_task_ids = vec![task_id];
+            self.set_single_selected_task(Some(task_id));
             self.set_date_cell_menu(None);
             self.sync_inspector_inputs(cx);
             cx.notify();
@@ -129,7 +129,9 @@ impl WorkspaceView {
 
     /// Selects one group for the group inspector state.
     pub(crate) fn select_group(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
-        self.flush_inspector_drafts(cx);
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -179,6 +181,9 @@ impl WorkspaceView {
         shift_held: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         if self.group_name_edit().is_some() {
             self.commit_group_name_edit(cx);
         }
@@ -244,7 +249,6 @@ impl WorkspaceView {
         }
         self.clear_all_popovers();
         self.set_single_selected_task(Some(task_id));
-        self.selected_task_ids = vec![task_id];
         self.set_date_cell_menu(Some(DateCellMenu {
             task_id,
             date,
@@ -303,7 +307,6 @@ impl WorkspaceView {
             .is_some_and(|d| d.task_id == task_id && d.kind == kind);
         self.clear_all_popovers();
         self.set_single_selected_task(Some(task_id));
-        self.selected_task_ids = vec![task_id];
 
         if was_same {
             self.set_active_dropdown(None);
@@ -343,7 +346,6 @@ impl WorkspaceView {
             .is_some_and(|picker| picker.target == target);
         self.clear_all_popovers();
         self.set_single_selected_task(Some(task_id));
-        self.selected_task_ids = vec![task_id];
 
         if was_same {
             self.set_active_date_picker(None);

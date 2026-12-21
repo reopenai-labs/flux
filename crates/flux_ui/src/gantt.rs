@@ -706,6 +706,7 @@ fn render_gantt_body(
         (window_height - 52.0 - status_banner_h - header_h - bottom_chrome_h).max(0.0);
     let (blank_rows, rows_height) =
         vertical_scroll_metrics(content_height, available_body_h, filters_active);
+    view.last_rendered_blank_rows.set(blank_rows);
 
     let widths = view.col_widths;
     let visible = view.col_visible;

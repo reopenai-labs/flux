@@ -8,12 +8,18 @@ use crate::Theme;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::workspace::WorkspaceView;
 
+/// Case-insensitive Unicode member name equality used across search, dedupe, and toggle flows.
+fn member_name_eq(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// Floating fuzzy-match assignee combobox shared by the table and inspector.
 pub(crate) struct AssigneePickerState {
     pub(crate) task_id: TaskId,
     pub(crate) anchor: Point<Pixels>,
     pub(crate) input: Entity<TextInput>,
     pub(crate) active_index: usize,
+    pub(crate) last_query: String,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -29,9 +35,7 @@ impl WorkspaceView {
             return;
         }
         self.dismiss_inspector_transient_state(cx);
-        self.selected_group_id = None;
-        self.selected_task_id = Some(task_id);
-        self.selected_task_ids = vec![task_id];
+        self.set_single_selected_task(Some(task_id));
         self.sync_inspector_inputs(cx);
         let input = cx.new(|cx| {
             let mut input = TextInput::new("搜索或输入成员姓名…", cx);
@@ -53,6 +57,16 @@ impl WorkspaceView {
                     _ => {}
                 },
             );
+        let observe_sub = cx.observe(&input, |this, input, cx| {
+            let current_query = input.read(cx).value().trim().to_lowercase();
+            if let Some(picker) = this.assignee_picker.as_mut()
+                && picker.last_query != current_query
+            {
+                picker.last_query = current_query;
+                picker.active_index = 0;
+                cx.notify();
+            }
+        });
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         self.assignee_picker = Some(AssigneePickerState {
@@ -60,7 +74,8 @@ impl WorkspaceView {
             anchor,
             input,
             active_index: 0,
-            _subscriptions: vec![subscription],
+            last_query: String::new(),
+            _subscriptions: vec![subscription, observe_sub],
         });
         cx.notify();
     }
@@ -101,7 +116,7 @@ impl WorkspaceView {
         let mut assignees = task.assignees;
         if let Some(position) = assignees
             .iter()
-            .position(|existing| existing.eq_ignore_ascii_case(name))
+            .position(|existing| member_name_eq(existing, name))
         {
             assignees.remove(position);
         } else {
@@ -139,7 +154,7 @@ impl WorkspaceView {
             && !self
                 .project_members
                 .iter()
-                .any(|member| member.name.eq_ignore_ascii_case(&query));
+                .any(|member| member_name_eq(&member.name, &query));
         let total = candidate_count + usize::from(has_add_row);
         if total == 0 {
             return;
@@ -170,51 +185,63 @@ impl WorkspaceView {
             .assignee_picker
             .as_ref()
             .map_or(0, |picker| picker.active_index);
-        if !query.is_empty() {
-            let query_lower = query.to_lowercase();
-            if let Some(existing) = self
-                .project_members
-                .iter()
-                .find(|member| member.name.to_lowercase() == query_lower)
-            {
-                let name = existing.name.clone();
-                self.toggle_assignee_picker_member(task_id, &name, cx);
-                return;
-            }
-            // No exact member match: create-and-assign in one patch (storage upserts the member).
-            let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
-                return;
-            };
-            let mut assignees = task.assignees;
-            if !assignees
-                .iter()
-                .any(|existing| existing.to_lowercase() == query_lower)
-            {
-                assignees.push(query.clone());
-            }
-            self.queue_task_patch(
-                task_id,
-                TaskPatch {
-                    assignees: Some(assignees),
-                    ..TaskPatch::default()
-                },
-                "添加成员并指派",
-                cx,
-            );
-            if let Some(picker) = self.assignee_picker.as_ref() {
-                let input = picker.input.clone();
-                input.update(cx, |input, cx| input.set_value("", cx));
-            }
-            if let Some(picker) = self.assignee_picker.as_mut() {
-                picker.active_index = 0;
-            }
-            cx.notify();
-            return;
-        }
         if let Some(member) = candidates.get(active_index) {
             let name = member.name.clone();
             self.toggle_assignee_picker_member(task_id, &name, cx);
+            return;
         }
+        if !query.is_empty() {
+            self.create_and_assign_picker_member(task_id, &query, cx);
+        }
+    }
+
+    fn create_and_assign_picker_member(
+        &mut self,
+        task_id: TaskId,
+        raw_name: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let query = raw_name.trim();
+        if query.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .project_members
+            .iter()
+            .find(|member| member_name_eq(&member.name, query))
+        {
+            let name = existing.name.clone();
+            self.toggle_assignee_picker_member(task_id, &name, cx);
+            return;
+        }
+        // No exact member match: create-and-assign in one patch (storage upserts the member).
+        let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let mut assignees = task.assignees;
+        if !assignees
+            .iter()
+            .any(|existing| member_name_eq(existing, query))
+        {
+            assignees.push(query.to_string());
+        }
+        self.queue_task_patch(
+            task_id,
+            TaskPatch {
+                assignees: Some(assignees),
+                ..TaskPatch::default()
+            },
+            "添加成员并指派",
+            cx,
+        );
+        if let Some(picker) = self.assignee_picker.as_ref() {
+            let input = picker.input.clone();
+            input.update(cx, |input, cx| input.set_value("", cx));
+        }
+        if let Some(picker) = self.assignee_picker.as_mut() {
+            picker.active_index = 0;
+        }
+        cx.notify();
     }
 
     pub(crate) fn remove_picker_assignee(
@@ -229,7 +256,7 @@ impl WorkspaceView {
         let assignees: Vec<String> = task
             .assignees
             .into_iter()
-            .filter(|existing| !existing.eq_ignore_ascii_case(name))
+            .filter(|existing| !member_name_eq(existing, name))
             .collect();
         self.queue_task_patch(
             task_id,
@@ -274,8 +301,14 @@ pub(crate) fn render_assignee_picker(
     let exact_member = view
         .project_members
         .iter()
-        .any(|member| member.name.eq_ignore_ascii_case(&query));
+        .any(|member| member_name_eq(&member.name, &query));
     let show_add_row = !query.is_empty() && !exact_member;
+    let total_options = candidates.len() + usize::from(show_add_row);
+    let active_index = if total_options == 0 {
+        0
+    } else {
+        active_index.min(total_options - 1)
+    };
     let departed_names: Vec<String> = view
         .project_members
         .iter()
@@ -350,7 +383,7 @@ fn render_assignee_chips(
             let is_departed = !task_done
                 && departed_names
                     .iter()
-                    .any(|departed| departed.eq_ignore_ascii_case(&name));
+                    .any(|departed| member_name_eq(departed, &name));
             let remove_name = name.clone();
             div()
                 .h(px(22.0))
@@ -435,7 +468,7 @@ fn render_assignee_candidates(
         .children(candidates.iter().enumerate().map(|(index, member)| {
             let is_assigned = assignees
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(&member.name));
+                .any(|name| member_name_eq(name, &member.name));
             let is_active = index == active_index;
             let member_name = member.name.clone();
             div()
@@ -471,6 +504,7 @@ fn render_assignee_candidates(
         .when(show_add_row, |el| {
             let active_add = active_index >= candidates.len();
             let add_name = query.to_string();
+            let click_name = add_name.clone();
             el.child(
                 div()
                     .id("assignee-add-new")
@@ -488,12 +522,25 @@ fn render_assignee_candidates(
                     .text_color(theme.accent_text)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _event, window, cx| {
+                        cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
-                            this.submit_assignee_picker(task_id, window, cx);
+                            this.create_and_assign_picker_member(task_id, &click_name, cx);
                         }),
                     )
                     .child(format!("＋ 添加「{add_name}」到项目成员并指派")),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::member_name_eq;
+
+    #[test]
+    fn member_name_eq_handles_unicode_case_folding() {
+        assert!(member_name_eq("Alice", "alice"));
+        assert!(member_name_eq("Élodie", "élodie"));
+        assert!(member_name_eq("ÜBER", "über"));
+        assert!(!member_name_eq("Alice", "Alicia"));
+    }
 }

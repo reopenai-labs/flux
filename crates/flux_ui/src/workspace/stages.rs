@@ -643,6 +643,8 @@ impl WorkspaceView {
             return;
         }
         if self.pending_stage_tasks.contains(&job.task_id) {
+            self.status_message = Some("该任务阶段正在保存，请稍后重试".into());
+            cx.notify();
             return;
         }
         job.before = self

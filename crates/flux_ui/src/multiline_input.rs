@@ -10,6 +10,7 @@ use gpui::{
     ShapedLine, SharedString, Task, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
     fill, point, prelude::*, px,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Theme;
 use crate::actions::{CopyAction, CutAction, PasteAction, RedoAction, SelectAllAction, UndoAction};
@@ -51,6 +52,7 @@ struct LayoutKey {
     wrap_width_bits: u32,
     font_size_bits: u32,
     color: Hsla,
+    placeholder_color: Hsla,
     marked_range: Option<Range<usize>>,
 }
 
@@ -70,6 +72,7 @@ pub struct MultilineInput {
     viewport_width: Rc<Cell<f32>>,
     viewport_height: Rc<Cell<f32>>,
     lines: Rc<[VisualLine]>,
+    placeholder_line: Option<Rc<ShapedLine>>,
     layout_key: Option<LayoutKey>,
     geometry: Rc<Cell<Bounds<Pixels>>>,
     caret_blink: bool,
@@ -94,6 +97,7 @@ impl MultilineInput {
             viewport_width: Rc::new(Cell::new(0.0)),
             viewport_height: Rc::new(Cell::new(0.0)),
             lines: Rc::from([]),
+            placeholder_line: None,
             layout_key: None,
             geometry: Rc::new(Cell::new(Bounds::default())),
             caret_blink: true,
@@ -574,6 +578,7 @@ impl MultilineInput {
                     || cached.wrap_width_bits != wrap_width.to_bits()
                     || cached.font_size_bits != font_size_bits
                     || cached.color != theme.text_primary
+                    || cached.placeholder_color != theme.text_muted
                     || cached.marked_range != self.marked_range
             }
             None => true,
@@ -585,15 +590,34 @@ impl MultilineInput {
                 &self.value,
                 wrap_width,
                 self.font_size,
-                font,
+                font.clone(),
                 theme.text_primary,
                 self.marked_range.as_ref(),
             ));
+            self.placeholder_line = if self.value.is_empty() && !self.placeholder.is_empty() {
+                let run = TextRun {
+                    len: self.placeholder.len(),
+                    font,
+                    color: theme.text_muted,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                Some(Rc::new(window.text_system().shape_line(
+                    self.placeholder.clone(),
+                    self.font_size,
+                    &[run],
+                    None,
+                )))
+            } else {
+                None
+            };
             self.layout_key = Some(LayoutKey {
                 value: self.value.clone(),
                 wrap_width_bits: wrap_width.to_bits(),
                 font_size_bits,
                 color: theme.text_primary,
+                placeholder_color: theme.text_muted,
                 marked_range: self.marked_range.clone(),
             });
         }
@@ -882,7 +906,7 @@ struct InputCanvasState {
     has_selection: bool,
     show_caret: bool,
     is_empty: bool,
-    placeholder_line: Option<ShapedLine>,
+    placeholder_line: Option<Rc<ShapedLine>>,
     focus_handle: FocusHandle,
     theme: Theme,
 }
@@ -951,7 +975,6 @@ impl Render for MultilineInput {
         let _ = self.ensure_layout(window, theme);
         let lines = Rc::clone(&self.lines);
         let line_height = self.line_height();
-        let font_size = self.font_size;
         let value_len = self.value.len();
         let cursor = self.cursor_offset();
         let sel_start = clamp_boundary(&self.value, self.selected_range.start);
@@ -959,23 +982,7 @@ impl Render for MultilineInput {
         let has_selection = sel_start < sel_end;
         let show_caret = is_active && self.caret_blink && !has_selection;
         let is_empty = self.value.is_empty();
-        let placeholder_line = if is_empty && !self.placeholder.is_empty() {
-            let run = TextRun {
-                len: self.placeholder.len(),
-                font: window.text_style().font(),
-                color: theme.text_muted,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            Some(
-                window
-                    .text_system()
-                    .shape_line(self.placeholder.clone(), font_size, &[run], None),
-            )
-        } else {
-            None
-        };
+        let placeholder_line = self.placeholder_line.clone();
         self.clamp_scroll();
         if self.needs_follow_cursor {
             self.follow_cursor();
@@ -1094,7 +1101,7 @@ fn render_input_canvas(
                 });
                 let weak_up = entity.downgrade();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                         return;
                     }
                     let _ = weak_up.update(cx, |this, cx| {
@@ -1219,26 +1226,33 @@ fn shape_line_with_run(
 }
 
 fn wrap_split(remaining: &str, shaped: &ShapedLine, wrap_width: f32) -> usize {
-    let mut split = None;
+    wrap_split_by_width(remaining, wrap_width, |boundary| {
+        f32::from(shaped.x_for_index(boundary))
+    })
+}
+
+fn wrap_split_by_width(
+    remaining: &str,
+    wrap_width: f32,
+    mut x_at: impl FnMut(usize) -> f32,
+) -> usize {
     let mut last_fit = None;
-    for (index, ch) in remaining.char_indices() {
-        let boundary = index + ch.len_utf8();
+    for (index, grapheme) in remaining.grapheme_indices(true) {
+        let boundary = index + grapheme.len();
         if boundary == remaining.len() {
             continue;
         }
-        let x = f32::from(shaped.x_for_index(boundary));
-        if x <= wrap_width {
+        if x_at(boundary) <= wrap_width {
             last_fit = Some(boundary);
         } else {
-            split = Some(boundary);
             break;
         }
     }
-    split.or(last_fit).unwrap_or_else(|| {
+    last_fit.unwrap_or_else(|| {
         remaining
-            .chars()
+            .graphemes(true)
             .next()
-            .map_or(remaining.len(), char::len_utf8)
+            .map_or(remaining.len(), str::len)
     })
 }
 
@@ -1393,7 +1407,7 @@ fn utf8_offset_to_utf16(value: &str, byte_index: usize) -> usize {
 mod tests {
     use super::{
         f32_from_usize, floor_index, next_char_boundary, prev_char_boundary, utf8_range_to_utf16,
-        utf16_range_to_utf8,
+        utf16_range_to_utf8, wrap_split_by_width,
     };
 
     #[test]
@@ -1411,5 +1425,23 @@ mod tests {
         assert_eq!(f32_from_usize(12), 12.0);
         assert_eq!(floor_index(-1.0), 0);
         assert_eq!(floor_index(3.9), 3);
+    }
+
+    #[test]
+    fn wrap_split_returns_last_fitting_grapheme_and_never_splits_zwj_emoji() {
+        // Each character is 10px wide; wrap_width = 25px should break at 2 chars (20px), not 3 (30px).
+        let text = "abcde";
+        let split = wrap_split_by_width(text, 25.0, |b| f32_from_usize(b) * 10.0);
+        assert_eq!(split, 2);
+
+        // Single character wider than wrap_width still advances by one full grapheme.
+        let split_single = wrap_split_by_width("你a", 5.0, |b| f32_from_usize(b) * 10.0);
+        assert_eq!(split_single, "你".len());
+
+        // ZWJ emoji family cluster must not be split in the middle.
+        let family = "👨\u{200d}👩\u{200d}👧x";
+        let family_len = family.len() - 1;
+        let split_emoji = wrap_split_by_width(family, 5.0, |_| 20.0);
+        assert_eq!(split_emoji, family_len);
     }
 }

@@ -50,14 +50,6 @@ impl Render for WorkspaceView {
             flux_macos::sync_sidebar_material(&*window, forced_dark);
             self.last_synced_theme_mode = Some(self.config.theme);
         }
-        if !self.focus_handle.contains_focused(window, cx) {
-            let focus = self.focus_handle.clone();
-            window.defer(cx, move |window, cx| {
-                if !focus.contains_focused(window, cx) {
-                    window.focus(&focus, cx);
-                }
-            });
-        }
         div()
             .relative()
             .size_full()
@@ -2513,7 +2505,8 @@ mod tests {
         });
         visual.run_until_parked();
 
-        // 1. Focus restoration after temporary editors unmount & root focus recovery.
+        // 1. Render must not unconditionally steal focus after an explicit blur;
+        //    focus returns to the workspace root when explicitly restored.
         visual.update(|window, cx| {
             root.update(cx, |view, cx| {
                 view.begin_task_cell_edit(
@@ -2529,7 +2522,9 @@ mod tests {
         });
         visual.run_until_parked();
         visual.update(|window, cx| {
+            assert_eq!(window.focused(cx), None);
             let root_focus = root.read(cx).focus_handle.clone();
+            window.focus(&root_focus, cx);
             assert_eq!(window.focused(cx), Some(root_focus));
         });
 
@@ -2584,9 +2579,12 @@ mod tests {
             });
         });
 
-        // 4. Invalid task space URL blocks persistence and flags inline error; valid URL persists.
+        // 4. Invalid task space URL blocks persistence and flags inline error;
+        //    empty project name clears stale URL error; discard restores persisted values;
+        //    valid URL persists.
         visual.update(|_window, cx| {
             root.update(cx, |view, cx| {
+                view.inspector_tab = Some(crate::workspace::InspectorTab::Project);
                 view.inspector_project_task_space_input
                     .update(cx, |input, cx| {
                         input.set_value("https://example.com:badport", cx);
@@ -2594,6 +2592,20 @@ mod tests {
                 view.submit_project_info(cx);
                 assert!(view.inspector_task_space_error.is_some());
                 assert_eq!(view.selected_project().expect("project").task_space_url, "");
+
+                // Empty project name clears stale URL error and blocks close until discarded.
+                view.inspector_project_name_input
+                    .update(cx, |input, cx| input.set_value("   ", cx));
+                view.submit_project_info(cx);
+                assert!(view.inspector_project_name_error.is_some());
+                assert!(view.inspector_task_space_error.is_none());
+                assert!(!view.flush_inspector_drafts(cx));
+
+                // Discard restores persisted fields and clears errors so drawer can close.
+                view.discard_inspector_project_draft(cx);
+                assert!(view.inspector_project_name_error.is_none());
+                assert!(view.inspector_task_space_error.is_none());
+                assert!(view.flush_inspector_drafts(cx));
 
                 view.inspector_project_task_space_input
                     .update(cx, |input, cx| {
