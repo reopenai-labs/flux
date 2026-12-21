@@ -205,6 +205,8 @@ impl WorkspaceView {
                             error!(error = %err, "failed to reload calendar after sync");
                         }
                     }
+                } else if result.is_ok() {
+                    this.reload_calendar(cx);
                 }
                 let pending = std::mem::take(&mut this.calendar_resync_pending);
                 if pending {

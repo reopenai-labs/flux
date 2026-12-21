@@ -853,7 +853,7 @@ impl RruleExpander<'_> {
         // normally include BYMONTH; this covers rare year-wide BYDAY forms).
         let mut year = self.dtstart.year();
         let max_year = self.accept_end.year().saturating_add(1);
-        let step = i32::try_from(self.rule.interval).unwrap_or(1).max(1);
+        let step = i32::try_from(self.rule.interval).unwrap_or(i32::MAX).max(1);
         if self.rule.count.is_none() && year < self.accept_start.year() {
             let steps = (self.accept_start.year() - year) / step;
             year = year.saturating_add(steps.saturating_mul(step));
@@ -895,7 +895,7 @@ impl RruleExpander<'_> {
         };
         let mut year = self.dtstart.year();
         let max_year = self.accept_end.year().saturating_add(1);
-        let step = i32::try_from(self.rule.interval).unwrap_or(1).max(1);
+        let step = i32::try_from(self.rule.interval).unwrap_or(i32::MAX).max(1);
         if self.rule.count.is_none() && year < self.accept_start.year() {
             let steps = (self.accept_start.year() - year) / step;
             year = year.saturating_add(steps.saturating_mul(step));

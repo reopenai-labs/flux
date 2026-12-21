@@ -1735,7 +1735,7 @@ impl Render for TextInput {
                                     let weak_entity = entity.downgrade();
                                     window.on_mouse_event(
                                         move |_event: &MouseUpEvent, phase, _event_window, cx| {
-                                            if phase != DispatchPhase::Bubble {
+                                            if phase != DispatchPhase::Capture {
                                                 return;
                                             }
                                             let _ = weak_entity.update(cx, |this, _cx| {

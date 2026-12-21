@@ -164,6 +164,8 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if self.undo_stack.is_in_flight() {
+            self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
+            cx.notify();
             return;
         }
         let Some(before) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
@@ -202,6 +204,8 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if self.undo_stack.is_in_flight() {
+            self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
+            cx.notify();
             return;
         }
         let Some(before) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {

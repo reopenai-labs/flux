@@ -604,7 +604,7 @@ fn render_project_row_actions(
             MouseButton::Left,
             cx.listener(move |this, _event, _window, cx| {
                 cx.stop_propagation();
-                this.open_project_inspector(project_id, cx);
+                this.toggle_project_inspector_for(project_id, cx);
             }),
         )
         .child("···")

@@ -95,7 +95,9 @@ impl WorkspaceView {
 
     pub(crate) fn close_inspector_drawer(&mut self, cx: &mut Context<'_, Self>) {
         if self.inspector_tab.is_some() {
-            self.flush_inspector_drafts(cx);
+            if !self.flush_inspector_drafts(cx) {
+                return;
+            }
             self.inspector_tab = None;
             self.dismiss_inspector_transient_state(cx);
             self.reset_project_inspector_transient_state(cx);

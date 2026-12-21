@@ -69,7 +69,7 @@ pub struct MultilineInput {
     needs_follow_cursor: bool,
     viewport_width: Rc<Cell<f32>>,
     viewport_height: Rc<Cell<f32>>,
-    lines: Vec<VisualLine>,
+    lines: Rc<[VisualLine]>,
     layout_key: Option<LayoutKey>,
     geometry: Rc<Cell<Bounds<Pixels>>>,
     caret_blink: bool,
@@ -93,7 +93,7 @@ impl MultilineInput {
             needs_follow_cursor: false,
             viewport_width: Rc::new(Cell::new(0.0)),
             viewport_height: Rc::new(Cell::new(0.0)),
-            lines: Vec::new(),
+            lines: Rc::from([]),
             layout_key: None,
             geometry: Rc::new(Cell::new(Bounds::default())),
             caret_blink: true,
@@ -424,6 +424,7 @@ impl MultilineInput {
                 let end = clamp_boundary(&self.value, range.end.max(start));
                 self.value.replace_range(start..end, "");
                 self.selected_range = start..start;
+                self.needs_follow_cursor = true;
                 self.layout_key = None;
             }
             window.notify_text_input_changed(&self.focus_handle);
@@ -579,7 +580,7 @@ impl MultilineInput {
         };
         if needs_relayout {
             let font = window.text_style().font();
-            self.lines = layout_visual_lines(
+            self.lines = Rc::from(layout_visual_lines(
                 window,
                 &self.value,
                 wrap_width,
@@ -587,7 +588,7 @@ impl MultilineInput {
                 font,
                 theme.text_primary,
                 self.marked_range.as_ref(),
-            );
+            ));
             self.layout_key = Some(LayoutKey {
                 value: self.value.clone(),
                 wrap_width_bits: wrap_width.to_bits(),
@@ -703,6 +704,9 @@ impl MultilineInput {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.selection_drag == SelectionDrag::Idle {
+            return;
+        }
         self.selection_drag = SelectionDrag::Idle;
         cx.notify();
     }
@@ -867,7 +871,7 @@ impl EntityInputHandler for MultilineInput {
 }
 
 struct InputCanvasState {
-    lines: Vec<VisualLine>,
+    lines: Rc<[VisualLine]>,
     line_height: f32,
     scroll_y: f32,
     selection_drag: SelectionDrag,
@@ -889,8 +893,6 @@ fn bind_input_actions(input: Div, cx: &mut Context<'_, MultilineInput>) -> Div {
             MouseButton::Left,
             cx.listener(MultilineInput::on_mouse_down),
         )
-        .on_mouse_move(cx.listener(MultilineInput::on_mouse_move))
-        .on_mouse_up(MouseButton::Left, cx.listener(MultilineInput::on_mouse_up))
         .on_key_down(cx.listener(MultilineInput::on_key_down))
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
             let delta = event.delta.pixel_delta(px(20.0));
@@ -946,7 +948,8 @@ impl Render for MultilineInput {
             self.caret_blink_task = None;
             self.caret_blink = true;
         }
-        let lines = self.ensure_layout(window, theme).to_vec();
+        let _ = self.ensure_layout(window, theme);
+        let lines = Rc::clone(&self.lines);
         let line_height = self.line_height();
         let font_size = self.font_size;
         let value_len = self.value.len();
@@ -1091,7 +1094,7 @@ fn render_input_canvas(
                 });
                 let weak_up = entity.downgrade();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble {
+                    if phase != DispatchPhase::Capture {
                         return;
                     }
                     let _ = weak_up.update(cx, |this, cx| {
@@ -1294,7 +1297,7 @@ fn layout_visual_lines(
                     break;
                 }
                 let split = wrap_split(remaining, &shaped, wrap_width);
-                let (head, _) = shaped.split_at(split);
+                let (head, tail) = shaped.split_at(split);
                 visual_lines.push(VisualLine {
                     start: remaining_offset,
                     end: remaining_offset + split,
@@ -1305,14 +1308,7 @@ fn layout_visual_lines(
                 if remaining.is_empty() {
                     break;
                 }
-                shaped = shape_line_with_run(
-                    window,
-                    remaining,
-                    remaining_offset,
-                    font_size,
-                    &base_run,
-                    marked_range,
-                );
+                shaped = tail;
             }
         }
         offset += line_len + 1;

@@ -802,10 +802,6 @@ impl WorkspaceView {
         self.inspector_new_release_date = None;
         self.inspector_link_error = None;
         self.inspector_error = None;
-        self.task_write_queue.clear();
-        self.pending_stage_tasks.clear();
-        self.task_write_in_flight = false;
-        self.write_generation = self.write_generation.wrapping_add(1);
         self.hovered_timeline_task = None;
         self.bar_hovered_task = None;
         self.hovered_stage = None;
@@ -1026,7 +1022,7 @@ impl WorkspaceView {
                         .retain(|id| this.tasks.iter().any(|task| task.id == *id));
                     if this
                         .selected_task_id
-                        .is_some_and(|id| !this.tasks.iter().any(|task| task.id == id))
+                        .is_none_or(|id| !this.tasks.iter().any(|task| task.id == id))
                     {
                         this.selected_task_id = this.selected_task_ids.last().copied();
                     }

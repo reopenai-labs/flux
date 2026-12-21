@@ -163,6 +163,11 @@ impl ProjectRepository {
     /// Persists the exact display order of projects atomically.
     pub fn reorder(&self, ordered_ids: &[ProjectId]) -> Result<(), StorageError> {
         self.db.with_transaction(|tx| {
+            let existing: Vec<ProjectId> = tx
+                .prepare_cached("SELECT id FROM projects ORDER BY sort_order ASC, id ASC")?
+                .query_map([], |row| Ok(ProjectId(row.get(0)?)))?
+                .collect::<Result<_, _>>()?;
+            let existing_set: HashSet<ProjectId> = existing.iter().copied().collect();
             let mut seen: HashSet<ProjectId> = HashSet::with_capacity(ordered_ids.len());
             for id in ordered_ids {
                 if !seen.insert(*id) {
@@ -171,19 +176,10 @@ impl ProjectRepository {
                         id.as_i64()
                     )));
                 }
-                let exists: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM projects WHERE id = ?1",
-                    params![id.as_i64()],
-                    |row| row.get(0),
-                )?;
-                if exists == 0 {
+                if !existing_set.contains(id) {
                     return Err(StorageError::NotFound(format!("project {}", id.as_i64())));
                 }
             }
-            let existing: Vec<ProjectId> = tx
-                .prepare_cached("SELECT id FROM projects ORDER BY sort_order ASC, id ASC")?
-                .query_map([], |row| Ok(ProjectId(row.get(0)?)))?
-                .collect::<Result<_, _>>()?;
             let mut stmt = tx.prepare_cached(
                 "UPDATE projects
                  SET sort_order = ?1, updated_at = unixepoch()

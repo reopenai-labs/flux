@@ -549,10 +549,12 @@ impl WorkspaceView {
 
     /// Flushes any uncommitted inline inspector inputs (project info, task title,
     /// group name) to their current target before switching selection, tabs, or
-    /// closing the inspector drawer.
-    pub(crate) fn flush_inspector_drafts(&mut self, cx: &mut Context<'_, Self>) {
+    /// closing the inspector drawer. Returns `false` if validation failed.
+    pub(crate) fn flush_inspector_drafts(&mut self, cx: &mut Context<'_, Self>) -> bool {
         if self.inspector_tab == Some(InspectorTab::Project) {
             self.submit_project_info(cx);
+            return self.inspector_project_name_error.is_none()
+                && self.inspector_task_space_error.is_none();
         } else if self.inspector_tab == Some(InspectorTab::Task) {
             if self.selected_group_id.is_some() {
                 self.submit_group_rename_from_inspector(cx);
@@ -560,10 +562,13 @@ impl WorkspaceView {
                 self.submit_task_title_from_inspector(cx);
             }
         }
+        true
     }
 
     pub(crate) fn toggle_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<'_, Self>) {
-        self.flush_inspector_drafts(cx);
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         self.dismiss_inspector_transient_state(cx);
         self.reset_project_inspector_transient_state(cx);
         if self.inspector_tab == Some(tab) {
@@ -1119,6 +1124,7 @@ impl WorkspaceView {
                         tracing::error!(error = %err, "failed to update project");
                         // If a newer queued update exists for this same project, propagate our
                         // true DB baseline rollback snapshot into it so it can still roll back cleanly.
+                        let mut rolled_back = false;
                         if let Some((_, _, queued_rollback)) = this
                             .pending_project_updates
                             .iter_mut()
@@ -1132,10 +1138,13 @@ impl WorkspaceView {
                             *project = snapshot;
                             this.project_meta_version = this.project_meta_version.wrapping_add(1);
                             this.bump_sidebar_version();
+                            rolled_back = true;
                         }
                         if this.selected_project_id == Some(project_id) {
                             this.inspector_error = Some("更新项目失败，请重试".into());
-                            this.sync_inspector_inputs(cx);
+                            if rolled_back {
+                                this.sync_inspector_inputs(cx);
+                            }
                         }
                     }
                 }
@@ -1239,19 +1248,27 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let Some(rename) = self.inspector_member_rename.take() else {
-            return;
-        };
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let new_name = rename.input.read(cx).value().trim().to_string();
+        let Some(new_name) = self
+            .inspector_member_rename
+            .as_ref()
+            .map(|rename| rename.input.read(cx).value().trim().to_string())
+        else {
+            return;
+        };
         if new_name.is_empty() {
             self.inspector_error = Some("成员姓名不能为空".into());
             cx.notify();
             return;
         }
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
+            return;
+        };
+        let Some(rename) = self.inspector_member_rename.take() else {
             return;
         };
         let project_repo = self.project_repo.clone();
@@ -1266,19 +1283,19 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(members) => {
-                        if this.selected_project_id == Some(project_id) {
+                if this.selected_project_id == Some(project_id) {
+                    match result {
+                        Ok(members) => {
                             this.project_members = members;
                             this.clear_undo_stack();
                             this.resync_tasks_preserving_view(project_id, cx);
+                            this.inspector_error = None;
+                            this.trigger_inspector_save_feedback(cx);
                         }
-                        this.inspector_error = None;
-                        this.trigger_inspector_save_feedback(cx);
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to rename project member");
-                        this.inspector_error = Some(err.to_string());
+                        Err(err) => {
+                            tracing::error!(error = %err, "failed to rename project member");
+                            this.inspector_error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();

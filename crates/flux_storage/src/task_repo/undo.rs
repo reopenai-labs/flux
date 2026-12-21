@@ -237,6 +237,19 @@ fn validate_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<()
             task.start_date.format_iso()
         )));
     }
+    let existing_owner: Option<i64> = conn
+        .prepare_cached("SELECT project_id FROM gantt_tasks WHERE id = ?1")?
+        .query_row(params![task.id.as_i64()], |row| row.get(0))
+        .optional()?;
+    if let Some(owner) = existing_owner
+        && owner != task.project_id.as_i64()
+    {
+        return Err(StorageError::InvalidData(format!(
+            "task {} already belongs to project {}",
+            task.id.as_i64(),
+            owner
+        )));
+    }
     if let Some(group_id) = task.group_id {
         let group_owner: Option<i64> = conn
             .prepare_cached("SELECT project_id FROM task_groups WHERE id = ?1")?

@@ -637,7 +637,12 @@ impl WorkspaceView {
     }
 
     fn enqueue_stage_write(&mut self, mut job: StageWriteJob, cx: &mut Context<'_, Self>) {
-        if self.undo_stack.is_in_flight() || self.pending_stage_tasks.contains(&job.task_id) {
+        if self.undo_stack.is_in_flight() {
+            self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
+            cx.notify();
+            return;
+        }
+        if self.pending_stage_tasks.contains(&job.task_id) {
             return;
         }
         job.before = self

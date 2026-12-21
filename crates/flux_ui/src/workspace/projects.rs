@@ -35,7 +35,22 @@ impl WorkspaceView {
         self.inspector_tab = Some(InspectorTab::Project);
         self.scroll_releases_to_current_version(cx);
         self.persist_ui_state(cx);
+        self.schedule_timeline_scroll_clamp(cx);
         cx.notify();
+    }
+
+    pub(crate) fn toggle_project_inspector_for(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.selected_project_id == Some(project_id)
+            && self.inspector_tab == Some(InspectorTab::Project)
+        {
+            self.close_inspector_drawer(cx);
+            return;
+        }
+        self.open_project_inspector(project_id, cx);
     }
 
     pub(super) fn open_project_form(
