@@ -214,18 +214,22 @@ pub fn effective_key_for<'a>(
 
 /// Interns a user-configured keystroke string once per unique value so it can be
 /// passed to `gpui::KeyBinding::new` without leaking on repeated rebinds.
-fn intern_keystroke(spec: &str) -> &'static str {
+fn intern_keystroke(spec: &str) -> Option<&'static str> {
+    const MAX_INTERNED_KEYSTROKES: usize = 256;
     static INTERNER: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
     let set = INTERNER.get_or_init(|| Mutex::new(HashSet::new()));
     if let Ok(mut guard) = set.lock() {
         if let Some(&existing) = guard.get(spec) {
-            return existing;
+            return Some(existing);
+        }
+        if guard.len() >= MAX_INTERNED_KEYSTROKES {
+            return None;
         }
         let leaked: &'static str = Box::leak(spec.to_string().into_boxed_str());
         guard.insert(leaked);
-        return leaked;
+        return Some(leaked);
     }
-    Box::leak(spec.to_string().into_boxed_str())
+    None
 }
 
 /// Registers macOS-idiomatic global keybindings for Flux, applying user overrides.
@@ -236,7 +240,8 @@ pub fn register_keybindings(cx: &mut App, overrides: &BTreeMap<String, String>) 
             .get(id)
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .map_or(default, intern_keystroke)
+            .and_then(intern_keystroke)
+            .unwrap_or(default)
     };
 
     cx.bind_keys([
@@ -325,6 +330,8 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
             name: "视图".into(),
             items: vec![
                 MenuItem::action("切换侧边栏", ToggleSidebar),
+                MenuItem::action("切换项目详情面板", ToggleProjectInspector),
+                MenuItem::action("切换任务详情面板", ToggleTaskInspector),
                 MenuItem::action("仅日历视图", ToggleCalendarOnly),
                 MenuItem::action("自动适应列宽", AutoFitColumns),
                 MenuItem::action("跳到今天", JumpToToday),
@@ -373,9 +380,10 @@ pub fn keystroke_to_spec(ks: &Keystroke) -> Option<String> {
     {
         return None;
     }
-    let is_fn_key = raw_key.starts_with('f')
-        && raw_key.len() >= 2
-        && raw_key[1..].chars().all(|c| c.is_ascii_digit());
+    let is_fn_key = raw_key
+        .strip_prefix('f')
+        .and_then(|rest| rest.parse::<u8>().ok())
+        .is_some_and(|num| (1..=12).contains(&num));
     let has_primary_mod = ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt;
     if !has_primary_mod && !is_fn_key {
         return None;

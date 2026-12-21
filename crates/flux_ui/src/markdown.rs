@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -68,41 +69,48 @@ pub(crate) struct CachedMarkdown {
 /// Bounded O(1) cache of parsed Markdown documents and plain-text summaries.
 #[derive(Default)]
 pub(crate) struct MarkdownCache {
-    entries: HashMap<(MarkdownEntityKey, u64), Rc<CachedMarkdown>>,
+    entries: RefCell<HashMap<(MarkdownEntityKey, u64), Rc<CachedMarkdown>>>,
+    order: RefCell<VecDeque<(MarkdownEntityKey, u64)>>,
 }
 
 impl MarkdownCache {
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        self.entries.borrow_mut().clear();
+        self.order.borrow_mut().clear();
     }
 
     pub(crate) fn get_or_parse(
-        &mut self,
+        &self,
         entity: MarkdownEntityKey,
         source: &str,
     ) -> Rc<CachedMarkdown> {
         let hash = fnv1a_64(source.as_bytes());
         let key = (entity, hash);
-        if let Some(doc) = self.entries.get(&key) {
+        if let Some(doc) = self.entries.borrow().get(&key) {
             return Rc::clone(doc);
         }
         let doc = Rc::new(parse_markdown(source));
-        if self.entries.len() >= MARKDOWN_CACHE_CAPACITY {
-            self.entries.clear();
+        let mut entries = self.entries.borrow_mut();
+        let mut order = self.order.borrow_mut();
+        while entries.len() >= MARKDOWN_CACHE_CAPACITY {
+            if let Some(oldest) = order.pop_front() {
+                entries.remove(&oldest);
+            } else {
+                entries.clear();
+                break;
+            }
         }
-        self.entries.insert(key, Rc::clone(&doc));
+        entries.insert(key, Rc::clone(&doc));
+        order.push_back(key);
         doc
     }
 
-    pub(crate) fn peek_preview(
+    pub(crate) fn get_or_parse_preview(
         &self,
         entity: MarkdownEntityKey,
         source: &str,
-    ) -> Option<SharedString> {
-        let hash = fnv1a_64(source.as_bytes());
-        self.entries
-            .get(&(entity, hash))
-            .map(|doc| doc.preview.clone())
+    ) -> SharedString {
+        self.get_or_parse(entity, source).preview.clone()
     }
 }
 
@@ -184,20 +192,24 @@ impl InlineCollector {
         let Some(position) = self.stack.iter().rposition(|state| matches(&state.kind)) else {
             return;
         };
-        let state = self.stack.remove(position);
-        let wrapped = match state.kind {
-            WrapKind::Strong => Inline::Strong(state.items),
-            WrapKind::Emphasis => Inline::Emphasis(state.items),
-            WrapKind::Strikethrough => Inline::Strikethrough(state.items),
-            WrapKind::Link(url) => Inline::Link {
-                inlines: state.items,
-                url,
-            },
-        };
-        if let Some(parent) = self.stack.last_mut() {
-            parent.items.push(wrapped);
-        } else {
-            self.out.push(wrapped);
+        while self.stack.len() > position {
+            let Some(state) = self.stack.pop() else {
+                break;
+            };
+            let wrapped = match state.kind {
+                WrapKind::Strong => Inline::Strong(state.items),
+                WrapKind::Emphasis => Inline::Emphasis(state.items),
+                WrapKind::Strikethrough => Inline::Strikethrough(state.items),
+                WrapKind::Link(url) => Inline::Link {
+                    inlines: state.items,
+                    url,
+                },
+            };
+            if let Some(parent) = self.stack.last_mut() {
+                parent.items.push(wrapped);
+            } else {
+                self.out.push(wrapped);
+            }
         }
     }
 
@@ -908,7 +920,7 @@ mod tests {
 
     #[test]
     fn cache_hits_by_entity_and_content_hash_and_is_bounded() {
-        let mut cache = MarkdownCache::default();
+        let cache = MarkdownCache::default();
         let key = MarkdownEntityKey::Task(TaskId(1));
         let first = cache.get_or_parse(key, "- [ ] a");
         let second = cache.get_or_parse(key, "- [ ] a");
@@ -927,6 +939,6 @@ mod tests {
                 &format!("item {index}"),
             );
         }
-        assert!(cache.entries.len() <= super::MARKDOWN_CACHE_CAPACITY);
+        assert!(cache.entries.borrow().len() <= super::MARKDOWN_CACHE_CAPACITY);
     }
 }

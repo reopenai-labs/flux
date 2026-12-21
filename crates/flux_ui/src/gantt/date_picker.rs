@@ -134,10 +134,10 @@ impl CalendarPickerTarget {
             Self::Stage {
                 field: StageEditorDateField::End,
             } => 100,
+            Self::ProjectReleaseDraft => 200,
             Self::ProjectRelease { release_id } => {
-                200 + usize::try_from(release_id.max(0)).unwrap_or(0)
+                10_000_usize.saturating_add(usize::try_from(release_id.max(0)).unwrap_or(0))
             }
-            Self::ProjectReleaseDraft => 300,
             _ => 0,
         }
     }
@@ -145,7 +145,8 @@ impl CalendarPickerTarget {
     fn day_tag(self) -> &'static str {
         match self {
             Self::TaskField { .. } => "cal-day",
-            Self::ProjectRelease { .. } | Self::ProjectReleaseDraft => "release-cal-day",
+            Self::ProjectRelease { .. } => "release-cal-day",
+            Self::ProjectReleaseDraft => "release-draft-cal-day",
             Self::Stage { .. } => "stage-cal-day",
         }
     }

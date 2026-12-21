@@ -238,7 +238,7 @@ pub(crate) fn render_settings_page(
                                 .bg(theme.sidebar_control)
                                 .border_1()
                                 .border_color(theme.border)
-                                .text_size(px(10.5))
+                                .text_size(theme.font_px(10.5))
                                 .text_color(theme.text_muted)
                                 .child("Esc"),
                         ),
@@ -1642,7 +1642,10 @@ fn render_shortcuts_pane(view: &WorkspaceView, theme: Theme, cx: &ViewActions) -
                 format_keystroke_macos(effective)
             };
 
-            let row_key = idx as u64 + category.len() as u64 * 100 + spec_id.len() as u64 * 1000;
+            let row_key = SHORTCUT_SPECS
+                .iter()
+                .position(|s| s.id == spec_id)
+                .unwrap_or(idx) as u64;
             let keycap = div()
                 .id(("shortcut-keycap", row_key))
                 .h(px(28.0))

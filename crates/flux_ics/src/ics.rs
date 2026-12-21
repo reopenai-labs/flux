@@ -48,6 +48,7 @@ pub fn parse_ics(
                 overrides.remove(&key);
                 cancelled_overrides.insert(key);
             } else {
+                cancelled_overrides.remove(&key);
                 overrides.insert(key, event.clone());
             }
         } else {
@@ -746,6 +747,13 @@ impl RruleExpander<'_> {
 
     fn expand_daily(&mut self) {
         let mut cursor = self.dtstart;
+        if self.rule.count.is_none() && cursor < self.accept_start {
+            let delta = cursor.days_between(self.accept_start);
+            let steps = delta / self.rule.interval;
+            if steps > 0 {
+                cursor = cursor.add_days(steps.saturating_mul(self.rule.interval));
+            }
+        }
         let mut iterations = 0_i64;
         while iterations < 100_000 {
             if cursor > self.accept_end {
@@ -769,10 +777,15 @@ impl RruleExpander<'_> {
         let week_start = self
             .dtstart
             .add_days(-i64::from(self.dtstart.weekday_monday_zero()));
-        let mut week = 0_i64;
-        while week < 20_000 {
-            let period_start =
-                week_start.add_days(week.saturating_mul(7).saturating_mul(self.rule.interval));
+        let period_days = 7_i64.saturating_mul(self.rule.interval);
+        let mut week = if self.rule.count.is_none() && week_start < self.accept_start {
+            (week_start.days_between(self.accept_start) / period_days).saturating_sub(1)
+        } else {
+            0_i64
+        };
+        let mut iterations = 0_i64;
+        while iterations < 20_000 {
+            let period_start = week_start.add_days(week.saturating_mul(period_days));
             if period_start > self.accept_end {
                 break;
             }
@@ -788,6 +801,7 @@ impl RruleExpander<'_> {
                 }
             }
             week += 1;
+            iterations += 1;
         }
     }
 

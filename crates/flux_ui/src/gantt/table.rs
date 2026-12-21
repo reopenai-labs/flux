@@ -25,8 +25,13 @@ pub(super) fn render_table_horizontal_scrollbar(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     let track_w = (pane_width - 8.0).max(40.0);
-    let thumb_w = ((pane_width / total_cols_width) * track_w).clamp(32.0, track_w);
-    let max_scroll = (total_cols_width - pane_width).max(1.0);
+    let safe_total = if total_cols_width.is_finite() && total_cols_width > 0.0 {
+        total_cols_width
+    } else {
+        pane_width.max(1.0)
+    };
+    let thumb_w = ((pane_width / safe_total) * track_w).clamp(32.0, track_w);
+    let max_scroll = (safe_total - pane_width).max(1.0);
     let current_scroll = (-f32::from(view.table_h_scroll.offset().x)).clamp(0.0, max_scroll);
     let thumb_left = (current_scroll / max_scroll) * (track_w - thumb_w);
 
@@ -591,6 +596,44 @@ pub(super) fn render_task_table_row(
                         cx,
                     )
                     .into_any_element(),
+                    7 => {
+                        let preview: SharedString = if task.description.trim().is_empty() {
+                            "—".into()
+                        } else {
+                            view.markdown_cache
+                                .get_or_parse(
+                                    crate::markdown::MarkdownEntityKey::Task(task_id),
+                                    &task.description,
+                                )
+                                .first_line
+                                .clone()
+                        };
+                        div()
+                            .w(px(widths[7]))
+                            .h_full()
+                            .flex_shrink_0()
+                            .px_2()
+                            .border_r_1()
+                            .border_color(theme.grid_line)
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(theme.font_px(12.0))
+                                    .text_color(if task.description.trim().is_empty() {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(preview),
+                            )
+                            .into_any_element()
+                    }
                     _ => div().into_any_element(),
                 }),
         )

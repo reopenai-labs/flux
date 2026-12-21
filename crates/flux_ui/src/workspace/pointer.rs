@@ -676,6 +676,7 @@ impl WorkspaceView {
             if drag.current_date != drag.original_date {
                 self.selected_group_id = None;
                 self.selected_task_id = Some(drag.task_id);
+                self.selected_task_ids.clear();
                 self.sync_inspector_inputs(cx);
                 self.update_stage_plan_async(
                     drag.task_id,

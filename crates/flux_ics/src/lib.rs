@@ -72,12 +72,18 @@ fn http_agent() -> &'static ureq::Agent {
     })
 }
 
-fn read_limited(reader: impl Read) -> Result<Vec<u8>, CalendarError> {
+fn read_limited(reader: impl Read, is_local: bool) -> Result<Vec<u8>, CalendarError> {
     let mut bytes = Vec::new();
     reader
         .take(u64::try_from(MAX_ICS_BYTES + 1).unwrap_or(u64::MAX))
         .read_to_end(&mut bytes)
-        .map_err(|err| CalendarError::Network(err.to_string()))?;
+        .map_err(|err| {
+            if is_local {
+                CalendarError::Io(err.to_string())
+            } else {
+                CalendarError::Network(err.to_string())
+            }
+        })?;
     if bytes.len() > MAX_ICS_BYTES {
         return Err(CalendarError::TooLarge);
     }
@@ -136,7 +142,7 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
             .get(&normalized)
             .call()
             .map_err(|err| classify_ureq_error(&err))?;
-        let bytes = read_limited(response.into_reader())?;
+        let bytes = read_limited(response.into_reader(), false)?;
         return String::from_utf8(bytes).map_err(|err| {
             CalendarError::InvalidFormat(format!("invalid UTF-8 calendar body: {err}"))
         });
@@ -158,7 +164,13 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
             CalendarError::Io(format!("{path}: {err}"))
         }
     })?;
-    let bytes = read_limited(file)?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| CalendarError::Io(format!("{path}: {err}")))?;
+    if !metadata.is_file() {
+        return Err(CalendarError::Io(format!("{path}: not a regular file")));
+    }
+    let bytes = read_limited(file, true)?;
     String::from_utf8(bytes)
         .map_err(|err| CalendarError::InvalidFormat(format!("{path}: invalid UTF-8: {err}")))
 }

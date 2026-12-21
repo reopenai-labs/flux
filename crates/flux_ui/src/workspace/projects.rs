@@ -157,6 +157,9 @@ impl WorkspaceView {
         let Some(form) = self.project_form() else {
             return;
         };
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            return;
+        };
         let description = form.desc_input.read(cx).value().to_string();
         let color_hex = form.color_hex;
         let project_repo = self.project_repo.clone();
@@ -167,6 +170,7 @@ impl WorkspaceView {
             current_version: String::new(),
         };
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -186,6 +190,7 @@ impl WorkspaceView {
                         this.selected_project_id = Some(created.id);
                         this.set_project_form(None);
                         this.reset_project_view_state();
+                        this.sync_inspector_inputs(cx);
                         this.persist_selected_project(created.id, cx);
                         this.reload_calendar(cx);
                         this.load_project_metadata(created.id, cx);
@@ -208,11 +213,15 @@ impl WorkspaceView {
     }
 
     pub(crate) fn delete_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            return;
+        };
         let was_selected = self.selected_project_id == Some(project_id);
         let project_repo = self.project_repo.clone();
         let task_repo = self.task_repo.clone();
 
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -331,6 +340,9 @@ impl WorkspaceView {
         if source_id == target_id {
             return;
         }
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            return;
+        };
         let Some(from_idx) = self.projects.iter().position(|p| p.id == source_id) else {
             return;
         };
@@ -346,6 +358,7 @@ impl WorkspaceView {
         let project_repo = self.project_repo.clone();
 
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { project_repo.reorder(&ordered_ids) })

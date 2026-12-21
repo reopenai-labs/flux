@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use flux_config::{AppConfig, AppState};
 use flux_core::{
@@ -759,6 +760,8 @@ pub struct WorkspaceView {
     window_bounds_subscription: Option<Subscription>,
     persist_task: Option<gpui::Task<()>>,
     persist_config_task: Option<gpui::Task<()>>,
+    state_dirty: bool,
+    config_dirty: bool,
     pub(crate) calendar_render_cache: Option<CalendarRenderCache>,
     pub(crate) derived_gantt_cache: Option<DerivedGanttCache>,
     pub(crate) active_overlay: Option<ActiveOverlay>,
@@ -769,6 +772,9 @@ pub struct WorkspaceView {
     active_cell_edit: Option<ActiveCellEdit>,
     group_name_edit: Option<GroupNameEditState>,
     tasks_epoch: u64,
+    calendar_epoch: u64,
+    members_epoch: u64,
+    releases_epoch: u64,
     pub(crate) tasks_version: u64,
     pub(crate) sidebar_version: u64,
     pub(crate) stage_popover_state: StagePopoverState,
@@ -776,7 +782,7 @@ pub struct WorkspaceView {
     pub(crate) task_write_queue: VecDeque<task_queue::TaskWriteOp>,
     pub(crate) task_write_in_flight: bool,
     pub(crate) write_generation: u64,
-    pending_data_writes: usize,
+    pending_data_writes: Arc<AtomicUsize>,
     undo_stack: undo::UndoStack,
     pub(crate) undo_notice: Option<SharedString>,
     undo_notice_token: u64,
@@ -806,8 +812,10 @@ pub struct WorkspaceView {
     pub(crate) inspector_task_space_error: Option<String>,
     pub(crate) inspector_shift_workdays: bool,
     pub(crate) last_synced_task_id: Option<TaskId>,
+    pub(crate) last_synced_group_id: Option<TaskGroupId>,
+    pub(crate) last_synced_project_id: Option<ProjectId>,
     pub(crate) project_update_in_flight: bool,
-    pub(crate) pending_project_update: Option<(ProjectId, flux_core::UpdateProject)>,
+    pub(crate) pending_project_updates: VecDeque<(ProjectId, flux_core::UpdateProject)>,
     pub(crate) inspector_adding_release: bool,
     pub(crate) inspector_adding_member: bool,
     pub(crate) inspector_save_feedback_seq: u64,

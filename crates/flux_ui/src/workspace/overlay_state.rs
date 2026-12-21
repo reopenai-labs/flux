@@ -726,6 +726,8 @@ impl WorkspaceView {
             || self.filter_menu_open().is_some()
             || self.date_cell_menu().is_some()
             || self.active_dropdown().is_some()
+            || self.inspector_color_picker_open
+            || self.inspector_group_picker_open
     }
 
     /// Enforces the single-active-transient-state invariant inside the inspector:

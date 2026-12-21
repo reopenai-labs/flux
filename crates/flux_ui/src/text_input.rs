@@ -1436,6 +1436,7 @@ impl Render for TextInput {
         let is_window_active = window.is_window_active();
         let is_active = is_focused && is_window_active;
         let is_empty = self.value.is_empty();
+        let is_dragging = self.selection_drag == SelectionDrag::Active;
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
         self.font_size = theme.font_px(self.custom_font_size.unwrap_or(13.0));
@@ -1719,28 +1720,30 @@ impl Render for TextInput {
                                         }
                                     }
                                 });
-                                let weak_entity = entity.downgrade();
-                                window.on_mouse_event(
-                                    move |event: &MouseMoveEvent, phase, event_window, cx| {
-                                        if phase != DispatchPhase::Bubble {
-                                            return;
-                                        }
-                                        let _ = weak_entity.update(cx, |this, cx| {
-                                            this.on_global_mouse_move(event, event_window, cx);
-                                        });
-                                    },
-                                );
-                                let weak_entity = entity.downgrade();
-                                window.on_mouse_event(
-                                    move |_event: &MouseUpEvent, phase, _event_window, cx| {
-                                        if phase != DispatchPhase::Bubble {
-                                            return;
-                                        }
-                                        let _ = weak_entity.update(cx, |this, _cx| {
-                                            this.finish_mouse_selection();
-                                        });
-                                    },
-                                );
+                                if is_dragging {
+                                    let weak_entity = entity.downgrade();
+                                    window.on_mouse_event(
+                                        move |event: &MouseMoveEvent, phase, event_window, cx| {
+                                            if phase != DispatchPhase::Bubble {
+                                                return;
+                                            }
+                                            let _ = weak_entity.update(cx, |this, cx| {
+                                                this.on_global_mouse_move(event, event_window, cx);
+                                            });
+                                        },
+                                    );
+                                    let weak_entity = entity.downgrade();
+                                    window.on_mouse_event(
+                                        move |_event: &MouseUpEvent, phase, _event_window, cx| {
+                                            if phase != DispatchPhase::Bubble {
+                                                return;
+                                            }
+                                            let _ = weak_entity.update(cx, |this, _cx| {
+                                                this.finish_mouse_selection();
+                                            });
+                                        },
+                                    );
+                                }
                             },
                         )
                         .size_full(),

@@ -1532,7 +1532,7 @@ fn render_group_state(
     // Schedule shift
     panel = panel.child(render_schedule_shift_section(
         view,
-        move |this, delta, _workdays, cx| this.shift_group_schedule(group_id, delta, cx),
+        move |this, delta, workdays, cx| this.shift_group_schedule(group_id, delta, workdays, cx),
         theme,
         cx,
     ));

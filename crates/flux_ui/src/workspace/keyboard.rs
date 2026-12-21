@@ -18,6 +18,15 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if let Some(spec_id) = self.recording_shortcut_id {
+            // Allow system quit/minimize/hide shortcuts to pass through even while recording.
+            if event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.shift
+                && matches!(event.keystroke.key.as_str(), "q" | "m" | "h")
+            {
+                return;
+            }
             if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
                 self.cancel_shortcut_recording(cx);
                 cx.stop_propagation();
@@ -120,9 +129,13 @@ impl WorkspaceView {
             || self.date_cell_menu().is_some()
             || self.task_links_popover().is_some()
             || self.assignee_picker.is_some()
+            || self.inspector_color_picker_open
+            || self.inspector_group_picker_open
         {
             self.clear_all_popovers();
             self.close_assignee_picker(cx);
+            self.inspector_color_picker_open = false;
+            self.inspector_group_picker_open = false;
             window.focus(&self.focus_handle, cx);
             cx.notify();
             cx.stop_propagation();

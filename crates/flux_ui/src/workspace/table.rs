@@ -555,7 +555,9 @@ impl WorkspaceView {
         let Some(prompt) = self.take_duplicate_prompt() else {
             return;
         };
+        self.selected_group_id = None;
         self.selected_task_id = Some(prompt.existing_task_id);
+        self.selected_task_ids.clear();
         self.sync_inspector_inputs(cx);
 
         if let Some((idx, task)) = self

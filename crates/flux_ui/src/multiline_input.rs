@@ -7,7 +7,8 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, Div, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, ShapedLine,
-    SharedString, Task, TextRun, UTF16Selection, Window, canvas, div, fill, point, prelude::*, px,
+    SharedString, Task, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point,
+    prelude::*, px,
 };
 
 use crate::Theme;
@@ -38,6 +39,15 @@ struct VisualLine {
     shaped: ShapedLine,
 }
 
+#[derive(PartialEq)]
+struct LayoutKey {
+    value: String,
+    wrap_width_bits: u32,
+    font_size_bits: u32,
+    color: Hsla,
+    marked_range: Option<Range<usize>>,
+}
+
 /// Multi-line plain-text input with soft wrapping, vertical scrolling, selection,
 /// IME composition, local undo/redo, and `Cmd+Enter` submit support.
 pub struct MultilineInput {
@@ -53,7 +63,7 @@ pub struct MultilineInput {
     viewport_width: Rc<Cell<f32>>,
     viewport_height: Rc<Cell<f32>>,
     lines: Vec<VisualLine>,
-    layout_key: Option<(String, u32, Hsla)>,
+    layout_key: Option<LayoutKey>,
     geometry: Rc<Cell<Bounds<Pixels>>>,
     caret_blink: bool,
     caret_blink_task: Option<Task<()>>,
@@ -193,6 +203,7 @@ impl MultilineInput {
     }
 
     fn move_to(&mut self, index: usize, extend: bool) {
+        self.caret_blink = true;
         let index = clamp_boundary(&self.value, index);
         if extend {
             let anchor = if self.selection_reversed {
@@ -367,6 +378,7 @@ impl MultilineInput {
     }
 
     fn record_change(&mut self, cx: &mut Context<'_, Self>) {
+        self.caret_blink = true;
         self.layout_key = None;
         cx.emit(MultilineInputEvent::Changed);
         cx.notify();
@@ -544,8 +556,18 @@ impl MultilineInput {
             300.0
         };
         let wrap_width = (width - PADDING_X * 2.0).max(40.0);
-        let key = (self.value.clone(), wrap_width.to_bits(), theme.text_primary);
-        if self.layout_key.as_ref() != Some(&key) {
+        let font_size_bits = f32::from(self.font_size).to_bits();
+        let needs_relayout = match &self.layout_key {
+            Some(cached) => {
+                cached.value.as_str() != self.value.as_str()
+                    || cached.wrap_width_bits != wrap_width.to_bits()
+                    || cached.font_size_bits != font_size_bits
+                    || cached.color != theme.text_primary
+                    || cached.marked_range != self.marked_range
+            }
+            None => true,
+        };
+        if needs_relayout {
             let font = window.text_style().font();
             self.lines = layout_visual_lines(
                 window,
@@ -554,8 +576,15 @@ impl MultilineInput {
                 self.font_size,
                 font,
                 theme.text_primary,
+                self.marked_range.as_ref(),
             );
-            self.layout_key = Some(key);
+            self.layout_key = Some(LayoutKey {
+                value: self.value.clone(),
+                wrap_width_bits: wrap_width.to_bits(),
+                font_size_bits,
+                color: theme.text_primary,
+                marked_range: self.marked_range.clone(),
+            });
         }
         &self.lines
     }
@@ -596,7 +625,9 @@ impl MultilineInput {
         let line_index = floor_index((local_y - PADDING_Y).max(0.0) / line_height)
             .min(self.lines.len().saturating_sub(1));
         let local_x = (f32::from(position.x - geometry.left()) - PADDING_X).max(0.0);
-        let line = &self.lines[line_index];
+        let Some(line) = self.lines.get(line_index) else {
+            return;
+        };
         let relative = line.shaped.closest_index_for_x(px(local_x));
         let index = clamp_boundary(&self.value, (line.start + relative).min(line.end));
         self.move_to(index, extend);
@@ -604,6 +635,7 @@ impl MultilineInput {
 
     fn caret_blink_tick(&mut self, cx: &mut Context<'_, Self>) {
         if self.caret_blink_task.is_none() {
+            self.caret_blink = true;
             self.caret_blink_task = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
@@ -779,8 +811,29 @@ impl EntityInputHandler for MultilineInput {
         _window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<Bounds<Pixels>> {
-        let _ = range_utf16;
-        Some(element_bounds)
+        let range = utf16_range_to_utf8(&self.value, range_utf16);
+        let offset = clamp_boundary(&self.value, range.start);
+        let line_index = self
+            .lines
+            .iter()
+            .position(|line| offset >= line.start && offset <= line.end)
+            .unwrap_or_else(|| self.lines.len().saturating_sub(1));
+        let line_height = self.line_height();
+        let x = self.lines.get(line_index).map_or_else(
+            || element_bounds.left() + px(PADDING_X),
+            |line| {
+                let local = offset
+                    .saturating_sub(line.start)
+                    .min(line.end.saturating_sub(line.start));
+                element_bounds.left() + px(PADDING_X) + line.shaped.x_for_index(local)
+            },
+        );
+        let y = element_bounds.top() + px(PADDING_Y) + px(f32_from_usize(line_index) * line_height)
+            - px(self.scroll_y);
+        Some(Bounds::from_corners(
+            point(x, y),
+            point(x + px(2.0), y + px(line_height)),
+        ))
     }
 
     fn character_index_for_point(
@@ -806,6 +859,7 @@ impl EntityInputHandler for MultilineInput {
 struct InputCanvasState {
     lines: Vec<VisualLine>,
     line_height: f32,
+    scroll_y: f32,
     value_len: usize,
     cursor: usize,
     sel_start: usize,
@@ -874,9 +928,12 @@ impl Render for MultilineInput {
         let theme = *cx.global::<Theme>();
         self.font_size = theme.font_px(13.0);
         let is_focused = self.focus_handle.is_focused(window);
-        if is_focused {
-            self.caret_blink = true;
+        let is_active = is_focused && window.is_window_active();
+        if is_active {
             self.caret_blink_tick(cx);
+        } else {
+            self.caret_blink_task = None;
+            self.caret_blink = true;
         }
         let lines = self.ensure_layout(window, theme).to_vec();
         let line_height = self.line_height();
@@ -886,7 +943,7 @@ impl Render for MultilineInput {
         let sel_start = clamp_boundary(&self.value, self.selected_range.start);
         let sel_end = clamp_boundary(&self.value, self.selected_range.end.max(sel_start));
         let has_selection = sel_start < sel_end;
-        let show_caret = is_focused && self.caret_blink && !has_selection;
+        let show_caret = is_active && self.caret_blink && !has_selection;
         let is_empty = self.value.is_empty();
         let placeholder_line = if is_empty && !self.placeholder.is_empty() {
             let run = TextRun {
@@ -910,6 +967,7 @@ impl Render for MultilineInput {
         let state = InputCanvasState {
             lines,
             line_height,
+            scroll_y: self.scroll_y,
             value_len,
             cursor,
             sel_start,
@@ -976,7 +1034,11 @@ fn render_input_canvas(
                 for (index, line) in state.lines.iter().enumerate() {
                     let y = bounds.top()
                         + px(PADDING_Y)
-                        + px(f32_from_usize(index) * state.line_height);
+                        + px(f32_from_usize(index) * state.line_height)
+                        - px(state.scroll_y);
+                    if y + line_height_px < bounds.top() || y > bounds.bottom() {
+                        continue;
+                    }
                     let origin = point(bounds.left() + px(PADDING_X), y);
                     if state.has_selection {
                         paint_selection_segment(
@@ -1052,7 +1114,8 @@ fn paint_caret(
         .saturating_sub(line.start)
         .min(line.end.saturating_sub(line.start));
     let x = bounds.left() + px(PADDING_X) + line.shaped.x_for_index(local);
-    let y = bounds.top() + px(PADDING_Y) + px(f32_from_usize(line_index) * state.line_height);
+    let y = bounds.top() + px(PADDING_Y) + px(f32_from_usize(line_index) * state.line_height)
+        - px(state.scroll_y);
     window.paint_quad(fill(
         Bounds::from_corners(
             point(x, y + px(2.0)),
@@ -1065,19 +1128,52 @@ fn paint_caret(
 fn shape_line_with_run(
     window: &mut Window,
     text: &str,
+    text_offset: usize,
     font_size: Pixels,
     base_run: &TextRun,
+    marked_range: Option<&Range<usize>>,
 ) -> ShapedLine {
-    let run = TextRun {
-        len: text.len(),
-        ..base_run.clone()
-    };
-    window.text_system().shape_line(
-        SharedString::from(text.to_string()),
-        font_size,
-        &[run],
-        None,
-    )
+    let mut runs = Vec::new();
+    let text_end = text_offset + text.len();
+    if let Some(marked) = marked_range
+        && marked.start < text_end
+        && marked.end > text_offset
+        && !text.is_empty()
+    {
+        let local_start = marked.start.saturating_sub(text_offset).min(text.len());
+        let local_end = marked.end.saturating_sub(text_offset).min(text.len());
+        if local_start > 0 {
+            runs.push(TextRun {
+                len: local_start,
+                ..base_run.clone()
+            });
+        }
+        if local_end > local_start {
+            runs.push(TextRun {
+                len: local_end - local_start,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(base_run.color),
+                    wavy: false,
+                }),
+                ..base_run.clone()
+            });
+        }
+        if local_end < text.len() {
+            runs.push(TextRun {
+                len: text.len() - local_end,
+                ..base_run.clone()
+            });
+        }
+    } else {
+        runs.push(TextRun {
+            len: text.len(),
+            ..base_run.clone()
+        });
+    }
+    window
+        .text_system()
+        .shape_line(SharedString::from(text.to_string()), font_size, &runs, None)
 }
 
 fn wrap_split(remaining: &str, shaped: &ShapedLine, wrap_width: f32) -> usize {
@@ -1111,6 +1207,7 @@ fn layout_visual_lines(
     font_size: Pixels,
     font: gpui::Font,
     color: Hsla,
+    marked_range: Option<&Range<usize>>,
 ) -> Vec<VisualLine> {
     let base_run = TextRun {
         len: 0,
@@ -1130,10 +1227,24 @@ fn layout_visual_lines(
             visual_lines.push(VisualLine {
                 start: remaining_offset,
                 end: remaining_offset,
-                shaped: shape_line_with_run(window, "", font_size, &base_run),
+                shaped: shape_line_with_run(
+                    window,
+                    "",
+                    remaining_offset,
+                    font_size,
+                    &base_run,
+                    marked_range,
+                ),
             });
         } else {
-            let mut shaped = shape_line_with_run(window, remaining, font_size, &base_run);
+            let mut shaped = shape_line_with_run(
+                window,
+                remaining,
+                remaining_offset,
+                font_size,
+                &base_run,
+                marked_range,
+            );
             while !remaining.is_empty() {
                 if f32::from(shaped.width()) <= wrap_width {
                     visual_lines.push(VisualLine {
@@ -1155,7 +1266,14 @@ fn layout_visual_lines(
                 if remaining.is_empty() {
                     break;
                 }
-                shaped = shape_line_with_run(window, remaining, font_size, &base_run);
+                shaped = shape_line_with_run(
+                    window,
+                    remaining,
+                    remaining_offset,
+                    font_size,
+                    &base_run,
+                    marked_range,
+                );
             }
         }
         offset += line_len + 1;
@@ -1164,14 +1282,15 @@ fn layout_visual_lines(
         visual_lines.push(VisualLine {
             start: 0,
             end: 0,
-            shaped: shape_line_with_run(window, "", font_size, &base_run),
+            shaped: shape_line_with_run(window, "", 0, font_size, &base_run, marked_range),
         });
     }
     visual_lines
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn f32_from_usize(value: usize) -> f32 {
-    f32::from(u16::try_from(value).unwrap_or(u16::MAX))
+    value as f32
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

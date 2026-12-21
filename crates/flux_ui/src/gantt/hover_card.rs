@@ -458,12 +458,10 @@ pub(super) fn render_timeline_hover_card(
     let remarks: SharedString = if task.description.trim().is_empty() {
         "无".into()
     } else {
-        markdown_cache
-            .peek_preview(
-                crate::markdown::MarkdownEntityKey::Task(task.id),
-                &task.description,
-            )
-            .unwrap_or_else(|| crate::markdown::parse_markdown(&task.description).preview)
+        markdown_cache.get_or_parse_preview(
+            crate::markdown::MarkdownEntityKey::Task(task.id),
+            &task.description,
+        )
     };
     let at_risk = task.is_launch_at_risk();
     let launch_text: SharedString = match task.expected_launch_date {
@@ -1381,6 +1379,7 @@ struct HoverCardVisibleKey {
     anchor_x_bits: u32,
     anchor_y_bits: u32,
     origin_x_bits: u32,
+    today: CivilDate,
     timeline_start: CivilDate,
     total_days: usize,
     timeline_scale: TimelineScale,
@@ -1418,6 +1417,7 @@ impl HoverCardKey {
             anchor_x_bits: f32::from(view.hover_anchor.x).to_bits(),
             anchor_y_bits: f32::from(view.hover_anchor.y).to_bits(),
             origin_x_bits: view.timeline_origin_x.get().to_bits(),
+            today,
             timeline_start,
             total_days,
             timeline_scale: view.timeline_scale,
@@ -1456,7 +1456,8 @@ impl Render for HoverCardView {
         };
         let theme = *cx.global::<Theme>();
         workspace.read_with(cx, |view, _app| {
-            if view.active_overlay.is_some()
+            if view.settings_open
+                || view.active_overlay.is_some()
                 || view.active_drag.is_some()
                 || view.confirm_dialog().is_some()
                 || view.group_name_edit().is_some()

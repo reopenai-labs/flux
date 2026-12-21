@@ -79,7 +79,7 @@ impl TaskRepository {
             for task in tasks {
                 write_task_snapshot(tx, task)?;
             }
-            apply_slots(tx, slots)?;
+            apply_slots(tx, project_id, slots)?;
             for item in overrides {
                 crate::calendar_repo::write_override_row(tx, item)?;
             }
@@ -123,7 +123,7 @@ impl TaskRepository {
             for group in groups {
                 upsert_group(tx, group)?;
             }
-            apply_slots(tx, slots)?;
+            apply_slots(tx, project_id, slots)?;
             Ok(())
         })
     }
@@ -172,6 +172,14 @@ fn write_batch_task_fields(
                 "task {} does not belong to project {}",
                 slice.task_id.as_i64(),
                 project_id.as_i64()
+            )));
+        }
+        if slice.end_date < slice.start_date {
+            return Err(StorageError::InvalidData(format!(
+                "task {} end_date {} precedes start_date {}",
+                slice.task_id.as_i64(),
+                slice.end_date.format_iso(),
+                slice.start_date.format_iso()
             )));
         }
         let assignees_json = serialize_string_list(&slice.assignees, "assignees")?;
@@ -333,17 +341,36 @@ fn upsert_group(conn: &rusqlite::Connection, group: &TaskGroup) -> Result<(), St
     Ok(())
 }
 
-fn apply_slots(conn: &rusqlite::Connection, slots: &[TaskOrderSlot]) -> Result<(), StorageError> {
+fn apply_slots(
+    conn: &rusqlite::Connection,
+    project_id: ProjectId,
+    slots: &[TaskOrderSlot],
+) -> Result<(), StorageError> {
+    let mut group_check =
+        conn.prepare_cached("SELECT project_id FROM task_groups WHERE id = ?1")?;
     let mut stmt = conn.prepare_cached(
         "UPDATE gantt_tasks
          SET group_id = ?1, sort_order = ?2, updated_at = unixepoch()
-         WHERE id = ?3",
+         WHERE id = ?3 AND project_id = ?4",
     )?;
     for slot in slots {
+        if let Some(group_id) = slot.group_id {
+            let group_owner: Option<i64> = group_check
+                .query_row(params![group_id.as_i64()], |row| row.get(0))
+                .optional()?;
+            if group_owner != Some(project_id.as_i64()) {
+                return Err(StorageError::InvalidData(format!(
+                    "group {} does not belong to project {}",
+                    group_id.as_i64(),
+                    project_id.as_i64()
+                )));
+            }
+        }
         let affected = stmt.execute(params![
             slot.group_id.map(TaskGroupId::as_i64),
             slot.sort_order,
             slot.task_id.as_i64(),
+            project_id.as_i64(),
         ])?;
         if affected == 0 {
             return Err(StorageError::NotFound(format!(

@@ -64,11 +64,10 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), ConfigErr
 
     #[cfg(unix)]
     {
+        // Best-effort directory fsync: the rename has already succeeded, so do not
+        // report a save failure if the filesystem rejects fsync on the directory.
         if let Ok(dir) = fs::File::open(parent) {
-            dir.sync_all().map_err(|source| ConfigError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
+            let _ = dir.sync_all();
         }
     }
     Ok(())

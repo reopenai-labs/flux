@@ -913,11 +913,7 @@ pub(super) fn upsert_milestone_planned(
 }
 
 pub(super) fn milestone_stage_key(key: MilestoneKey) -> StageKey {
-    match key {
-        MilestoneKey::TestSubmit => StageKey::Dev,
-        MilestoneKey::UatDelivery => StageKey::Test,
-        MilestoneKey::Release => StageKey::Release,
-    }
+    key.stage_key()
 }
 
 pub(super) fn derive_status(stages: &[TaskStage]) -> TaskStatus {
@@ -931,9 +927,9 @@ pub(super) fn derive_status(stages: &[TaskStage]) -> TaskStatus {
     let Some(current) = current else {
         return TaskStatus::Done;
     };
-    if stages
+    if !stages
         .iter()
-        .all(|stage| matches!(stage.state(), StageState::NotStarted))
+        .any(|stage| matches!(stage.state(), StageState::Done | StageState::InProgress))
     {
         return TaskStatus::Pending;
     }

@@ -592,6 +592,7 @@ pub(super) fn render_task_context_menu(
                     cx,
                     move |this, _window, cx| {
                         this.selected_task_ids.clear();
+                        this.selected_task_id = None;
                         this.dissolve_group(gid, cx);
                     },
                 ));

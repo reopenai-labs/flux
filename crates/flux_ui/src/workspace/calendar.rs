@@ -42,6 +42,7 @@ impl WorkspaceView {
 
     /// Reloads cached calendar events, overrides, and sync states from SQLite.
     pub(crate) fn reload_calendar(&mut self, cx: &mut Context<'_, Self>) {
+        let cal_epoch = self.next_calendar_epoch();
         let repo = self.calendar_repo.clone();
         let config = self.config.clone();
         cx.spawn(async move |this, cx| {
@@ -57,6 +58,9 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.calendar_epoch != cal_epoch {
+                    return;
+                }
                 match loaded {
                     Ok((calendar, overrides, sync_states)) => {
                         this.calendar = Arc::new(calendar);
@@ -135,6 +139,7 @@ impl WorkspaceView {
                 this.config
                     .calendar_subscriptions
                     .iter()
+                    .filter(|subscription| subscription.enabled)
                     .map(|subscription| subscription.id.clone())
                     .collect::<HashSet<String>>()
             }) else {
@@ -335,6 +340,7 @@ impl WorkspaceView {
 
     /// Clears cached data for an edited subscription and re-syncs it when enabled.
     fn refresh_edited_calendar_subscription(&mut self, id: String, cx: &mut Context<'_, Self>) {
+        let cal_epoch = self.next_calendar_epoch();
         self.calendar_sync_states.remove(&id);
         let repo = self.calendar_repo.clone();
         let enabled = self
@@ -354,6 +360,9 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.calendar_epoch != cal_epoch {
+                    return;
+                }
                 match result {
                     Ok((events, overrides, sync_states)) => {
                         let filtered = filter_calendar_events(events, &this.config);
@@ -400,6 +409,7 @@ impl WorkspaceView {
         }
         self.calendar_sync_states.remove(&id);
         self.persist_config(cx);
+        let cal_epoch = self.next_calendar_epoch();
         let repo = self.calendar_repo.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -413,6 +423,9 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.calendar_epoch != cal_epoch {
+                    return;
+                }
                 match result {
                     Ok((events, overrides, sync_states)) => {
                         let filtered = filter_calendar_events(events, &this.config);

@@ -171,10 +171,11 @@ impl WorkspaceView {
             .as_ref()
             .map_or(0, |picker| picker.active_index);
         if !query.is_empty() {
+            let query_lower = query.to_lowercase();
             if let Some(existing) = self
                 .project_members
                 .iter()
-                .find(|member| member.name.eq_ignore_ascii_case(&query))
+                .find(|member| member.name.to_lowercase() == query_lower)
             {
                 let name = existing.name.clone();
                 self.toggle_assignee_picker_member(task_id, &name, cx);
@@ -187,7 +188,7 @@ impl WorkspaceView {
             let mut assignees = task.assignees;
             if !assignees
                 .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&query))
+                .any(|existing| existing.to_lowercase() == query_lower)
             {
                 assignees.push(query.clone());
             }
@@ -200,7 +201,6 @@ impl WorkspaceView {
                 "添加成员并指派",
                 cx,
             );
-            self.refresh_project_members_for(task.project_id, cx);
             if let Some(picker) = self.assignee_picker.as_ref() {
                 let input = picker.input.clone();
                 input.update(cx, |input, cx| input.set_value("", cx));

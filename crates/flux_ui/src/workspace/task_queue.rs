@@ -407,12 +407,16 @@ impl WorkspaceView {
             Err(err) => {
                 error!(error = %err, "failed to apply task patch");
                 if same_project {
+                    let dropped = self.drop_pending_task_ops(task_id);
                     if matches!(err, flux_storage::StorageError::Conflict(_)) {
                         self.status_message = Some("内容已被修改，已重新加载任务".into());
+                    } else if dropped > 0 {
+                        self.status_message = Some(format!(
+                            "更新任务失败，已取消 {dropped} 条待保存修改，请重试"
+                        ));
                     } else {
                         self.status_message = Some("更新任务失败，请重试".into());
                     }
-                    self.drop_pending_task_ops(task_id);
                     self.resync_tasks_preserving_view(project_id, cx);
                 }
             }
@@ -464,11 +468,14 @@ impl WorkspaceView {
             }
             Err(err) => {
                 error!(error = %err, "failed to update task stage");
+                let dropped = self.drop_pending_task_ops(task_id);
                 if same_project {
-                    self.status_message = Some(error_message.into());
-                }
-                self.drop_pending_task_ops(task_id);
-                if same_project {
+                    if dropped > 0 {
+                        self.status_message =
+                            Some(format!("{error_message}（已取消 {dropped} 条待保存修改）"));
+                    } else {
+                        self.status_message = Some(error_message.into());
+                    }
                     self.resync_tasks_preserving_view(project_id, cx);
                 }
             }
@@ -500,15 +507,19 @@ impl WorkspaceView {
                         task.description = next;
                     }
                 }
-                _ => {}
+                TaskWriteOp::Patch { .. }
+                | TaskWriteOp::ToggleChecklist { .. }
+                | TaskWriteOp::Stage(_) => {}
             }
         }
         task
     }
 
-    fn drop_pending_task_ops(&mut self, task_id: TaskId) {
+    fn drop_pending_task_ops(&mut self, task_id: TaskId) -> usize {
+        let before = self.task_write_queue.len();
         self.task_write_queue.retain(|op| op.task_id() != task_id);
         self.pending_stage_tasks.remove(&task_id);
+        before.saturating_sub(self.task_write_queue.len())
     }
 }
 

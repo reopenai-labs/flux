@@ -547,7 +547,23 @@ impl WorkspaceView {
         }
     }
 
+    /// Flushes any uncommitted inline inspector inputs (project info, task title,
+    /// group name) to their current target before switching selection, tabs, or
+    /// closing the inspector drawer.
+    pub(crate) fn flush_inspector_drafts(&mut self, cx: &mut Context<'_, Self>) {
+        if self.inspector_tab == Some(InspectorTab::Project) {
+            self.submit_project_info(cx);
+        } else if self.inspector_tab == Some(InspectorTab::Task) {
+            if self.selected_group_id.is_some() {
+                self.submit_group_rename_from_inspector(cx);
+            } else if self.selected_task_id.is_some() && self.selected_task_ids.len() <= 1 {
+                self.submit_task_title_from_inspector(cx);
+            }
+        }
+    }
+
     pub(crate) fn toggle_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<'_, Self>) {
+        self.flush_inspector_drafts(cx);
         self.dismiss_inspector_transient_state(cx);
         self.reset_project_inspector_transient_state(cx);
         if self.inspector_tab == Some(tab) {
@@ -666,35 +682,69 @@ impl WorkspaceView {
     }
 
     pub(crate) fn sync_inspector_inputs(&mut self, cx: &mut Context<'_, Self>) {
-        if self.selected_task_id != self.last_synced_task_id {
+        let task_changed = self.selected_task_id != self.last_synced_task_id;
+        let group_changed = self.selected_group_id != self.last_synced_group_id;
+        let project_changed = self.selected_project_id != self.last_synced_project_id;
+        if task_changed {
             self.last_synced_task_id = self.selected_task_id;
             self.reset_task_link_draft(cx);
             self.inspector_error = None;
             self.inspector_group_picker_open = false;
             self.inspector_desc_resized = false;
         }
+        if group_changed {
+            self.last_synced_group_id = self.selected_group_id;
+        }
+        if project_changed {
+            self.last_synced_project_id = self.selected_project_id;
+        }
         if let Some(project) = self.selected_project().cloned() {
-            set_input_if_changed_unfocused(&self.inspector_project_name_input, &project.name, cx);
-            set_input_if_changed_unfocused(
-                &self.inspector_project_version_input,
-                &project.current_version,
-                cx,
-            );
-            set_input_if_changed_unfocused(
-                &self.inspector_project_task_space_input,
-                &project.task_space_url,
-                cx,
-            );
+            if project_changed {
+                self.inspector_project_name_input
+                    .update(cx, |input, cx| input.set_value(&project.name, cx));
+                self.inspector_project_version_input
+                    .update(cx, |input, cx| {
+                        input.set_value(&project.current_version, cx);
+                    });
+                self.inspector_project_task_space_input
+                    .update(cx, |input, cx| input.set_value(&project.task_space_url, cx));
+            } else {
+                set_input_if_changed_unfocused(
+                    &self.inspector_project_name_input,
+                    &project.name,
+                    cx,
+                );
+                set_input_if_changed_unfocused(
+                    &self.inspector_project_version_input,
+                    &project.current_version,
+                    cx,
+                );
+                set_input_if_changed_unfocused(
+                    &self.inspector_project_task_space_input,
+                    &project.task_space_url,
+                    cx,
+                );
+            }
         }
         if let Some(group_id) = self.selected_group_id
             && let Some(group) = self.task_groups.iter().find(|group| group.id == group_id)
         {
-            set_input_if_changed_unfocused(&self.inspector_group_name_input, &group.name, cx);
+            if group_changed {
+                self.inspector_group_name_input
+                    .update(cx, |input, cx| input.set_value(&group.name, cx));
+            } else {
+                set_input_if_changed_unfocused(&self.inspector_group_name_input, &group.name, cx);
+            }
         }
         if let Some(task_id) = self.selected_task_id
             && let Some(task) = self.tasks.iter().find(|task| task.id == task_id)
         {
-            set_input_if_changed_unfocused(&self.inspector_task_title_input, &task.title, cx);
+            if task_changed {
+                self.inspector_task_title_input
+                    .update(cx, |input, cx| input.set_value(&task.title, cx));
+            } else {
+                set_input_if_changed_unfocused(&self.inspector_task_title_input, &task.title, cx);
+            }
         }
     }
 
@@ -743,6 +793,7 @@ impl WorkspaceView {
         if !self.tasks.iter().any(|task| task.id == task_id) {
             return;
         }
+        self.flush_inspector_drafts(cx);
         self.clear_all_popovers();
         self.selected_group_id = None;
         self.selected_task_id = Some(task_id);
@@ -1003,6 +1054,7 @@ impl WorkspaceView {
         payload: UpdateProject,
         cx: &mut Context<'_, Self>,
     ) {
+        let previous_snapshot = self.projects.iter().find(|p| p.id == project_id).cloned();
         if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
             project.name.clone_from(&payload.name);
             project.description.clone_from(&payload.description);
@@ -1013,7 +1065,16 @@ impl WorkspaceView {
             self.bump_sidebar_version();
         }
         if self.project_update_in_flight {
-            self.pending_project_update = Some((project_id, payload));
+            if let Some((_, existing)) = self
+                .pending_project_updates
+                .iter_mut()
+                .find(|(id, _)| *id == project_id)
+            {
+                *existing = payload;
+            } else {
+                self.pending_project_updates
+                    .push_back((project_id, payload));
+            }
             cx.notify();
             return;
         }
@@ -1030,23 +1091,40 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.project_update_in_flight = false;
-                if let Some((next_id, next_payload)) = this.pending_project_update.take() {
-                    this.persist_project_update(next_id, next_payload, cx);
-                    return;
-                }
                 match result {
                     Ok((_updated, list)) => {
-                        this.projects = list;
-                        this.project_meta_version = this.project_meta_version.wrapping_add(1);
-                        this.bump_sidebar_version();
-                        this.inspector_error = None;
-                        this.sync_inspector_inputs(cx);
-                        this.trigger_inspector_save_feedback(cx);
+                        if this.pending_project_updates.is_empty() {
+                            this.projects = list;
+                            this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                            this.bump_sidebar_version();
+                            this.inspector_error = None;
+                            this.sync_inspector_inputs(cx);
+                            this.trigger_inspector_save_feedback(cx);
+                        }
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "failed to update project");
-                        this.inspector_error = Some("更新项目失败，请重试".into());
+                        if let Some(snapshot) = previous_snapshot
+                            && !this
+                                .pending_project_updates
+                                .iter()
+                                .any(|(id, _)| *id == project_id)
+                            && let Some(project) =
+                                this.projects.iter_mut().find(|p| p.id == project_id)
+                        {
+                            *project = snapshot;
+                            this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                            this.bump_sidebar_version();
+                        }
+                        if this.selected_project_id == Some(project_id) {
+                            this.inspector_error = Some("更新项目失败，请重试".into());
+                            this.sync_inspector_inputs(cx);
+                        }
                     }
+                }
+                if let Some((next_id, next_payload)) = this.pending_project_updates.pop_front() {
+                    this.persist_project_update(next_id, next_payload, cx);
+                    return;
                 }
                 cx.notify();
             });
@@ -1209,11 +1287,18 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(members) = result
-                    && this.selected_project_id == Some(project_id)
-                {
-                    this.project_members = members;
-                    this.trigger_inspector_save_feedback(cx);
+                if this.selected_project_id == Some(project_id) {
+                    match result {
+                        Ok(members) => {
+                            this.project_members = members;
+                            this.inspector_error = None;
+                            this.trigger_inspector_save_feedback(cx);
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "failed to update member status");
+                            this.inspector_error = Some("更新成员状态失败，请重试".into());
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1231,7 +1316,7 @@ impl WorkspaceView {
             .value()
             .trim()
             .to_string();
-        if version.is_empty() || self.inspector_new_release_date.is_none() {
+        if version.is_empty() {
             self.inspector_new_release_version_input
                 .update(cx, |input, cx| input.set_value("", cx));
             self.inspector_new_release_date = None;
@@ -1315,7 +1400,9 @@ impl WorkspaceView {
                         this.trigger_inspector_save_feedback(cx);
                     }
                     Err(err) => {
-                        this.inspector_error = Some(err.to_string());
+                        if this.selected_project_id == Some(project_id) {
+                            this.inspector_error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -1411,7 +1498,9 @@ impl WorkspaceView {
                         this.trigger_inspector_save_feedback(cx);
                     }
                     Err(err) => {
-                        this.inspector_error = Some(err.to_string());
+                        if this.selected_project_id == Some(project_id) {
+                            this.inspector_error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -1451,7 +1540,9 @@ impl WorkspaceView {
                         this.trigger_inspector_save_feedback(cx);
                     }
                     Err(err) => {
-                        this.inspector_error = Some(err.to_string());
+                        if this.selected_project_id == Some(project_id) {
+                            this.inspector_error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -1858,6 +1949,7 @@ impl WorkspaceView {
         &mut self,
         group_id: flux_core::TaskGroupId,
         delta: i64,
+        workdays: bool,
         cx: &mut Context<'_, Self>,
     ) {
         let ids: Vec<TaskId> = self
@@ -1869,7 +1961,7 @@ impl WorkspaceView {
         if ids.is_empty() || delta == 0 {
             return;
         }
-        self.shift_tasks_schedule(&ids, delta, self.inspector_shift_workdays, cx);
+        self.shift_tasks_schedule(&ids, delta, workdays, cx);
     }
 
     pub(crate) fn shift_tasks_schedule(

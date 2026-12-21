@@ -1,6 +1,8 @@
 mod logging;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use flux_assets::FluxAssets;
@@ -9,8 +11,8 @@ use flux_core::AppPaths;
 use flux_storage::Database;
 use flux_ui::{OpenSettings, Quit, Theme, WorkspaceView, register_app_menus, register_keybindings};
 use gpui::{
-    App, AppContext, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, point, px, size,
+    App, AppContext, Bounds, Focusable, TitlebarOptions, WeakEntity, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, point, px, size,
 };
 use tracing::{error, info, warn};
 
@@ -77,13 +79,21 @@ fn main() -> Result<()> {
         .context("failed to open SQLite database")?;
 
     let db_for_quit = db.clone();
+    let workspace_weak_slot: Rc<RefCell<Option<WeakEntity<WorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
     gpui_platform::application()
         .with_assets(FluxAssets)
         .run(move |cx: &mut App| {
             register_keybindings(cx, &config.keybindings);
 
             let db_quit = db_for_quit.clone();
+            let weak_for_quit = Rc::clone(&workspace_weak_slot);
             cx.on_app_quit(move |cx| {
+                if let Some(weak) = weak_for_quit.borrow().as_ref() {
+                    let _ = weak.update(cx, |view, _cx| {
+                        view.flush_pending_persistence();
+                    });
+                }
                 let db = db_quit.clone();
                 let executor = cx.background_executor().clone();
                 async move {
@@ -104,6 +114,7 @@ fn main() -> Result<()> {
             let saved_height = state.window.height.clamp(560.0, 3000.0);
             let bounds = Bounds::centered(None, size(px(saved_width), px(saved_height)), cx);
 
+            let weak_for_open = Rc::clone(&workspace_weak_slot);
             let open_task = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -121,30 +132,45 @@ fn main() -> Result<()> {
                     let theme = Theme::from_config(&config, window.appearance());
                     cx.set_global(theme);
                     let view = cx.new(|cx| WorkspaceView::new(db, paths, config, state, cx));
+                    *weak_for_open.borrow_mut() = Some(view.downgrade());
                     if let Some(notice) = config_notice.clone() {
                         view.update(cx, |view, _cx| view.set_startup_notice(notice));
                     }
                     let focus_handle = view.read(cx).focus_handle(cx);
                     window.focus(&focus_handle, cx);
-                    let view_for_appearance = view.clone();
+                    let weak_for_close = view.downgrade();
+                    window.on_window_should_close(cx, move |_window, cx| {
+                        let _ = weak_for_close.update(cx, |view, _cx| {
+                            view.flush_pending_persistence();
+                        });
+                        true
+                    });
+                    let weak_for_appearance = view.downgrade();
                     let appearance_subscription =
                         window.observe_window_appearance(move |window, cx| {
+                            let Some(entity) = weak_for_appearance.upgrade() else {
+                                return;
+                            };
                             let next_theme = {
-                                let cfg = view_for_appearance.read(cx).config();
+                                let cfg = entity.read(cx).config();
                                 Theme::from_config(cfg, window.appearance())
                             };
                             cx.set_global(next_theme);
-                            view_for_appearance.update(cx, |_view, cx| cx.notify());
+                            entity.update(cx, |_view, cx| cx.notify());
                             cx.refresh_windows();
                         });
                     view.update(cx, |view, cx| {
                         view.set_appearance_subscription(appearance_subscription);
                         let bounds_subscription =
                             cx.observe_window_bounds(window, |view, window, cx| {
-                                let bounds = window.window_bounds().get_bounds();
+                                let window_bounds = window.window_bounds();
+                                let is_windowed =
+                                    matches!(window_bounds, WindowBounds::Windowed(_));
+                                let bounds = window_bounds.get_bounds();
                                 view.handle_window_bounds(
                                     f32::from(bounds.size.width),
                                     f32::from(bounds.size.height),
+                                    is_windowed,
                                     cx,
                                 );
                             });
@@ -179,7 +205,7 @@ fn main() -> Result<()> {
 fn corrupt_backup_path(path: &Path) -> PathBuf {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
+        .map_or(0, |duration| duration.as_millis());
     let file_name = path.file_name().map_or_else(
         || "state.json".to_string(),
         |name| name.to_string_lossy().into_owned(),

@@ -154,13 +154,11 @@ impl WorkspaceView {
         }
         self.recording_shortcut_id = Some(spec_id);
         self.settings_error = None;
-        cx.clear_key_bindings();
         cx.notify();
     }
 
     pub(crate) fn cancel_shortcut_recording(&mut self, cx: &mut Context<'_, Self>) {
         if self.recording_shortcut_id.take().is_some() {
-            register_keybindings(cx, &self.config.keybindings);
             self.settings_error = None;
             cx.notify();
         }
@@ -185,13 +183,21 @@ impl WorkspaceView {
     }
 
     pub(super) fn persist_config(&mut self, cx: &mut Context<'_, Self>) {
+        self.config_dirty = true;
         let config_path = self.paths.config_file();
         let snapshot = self.config.clone();
         let executor = cx.background_executor().clone();
-        self.persist_config_task = Some(cx.background_executor().spawn(async move {
+        self.persist_config_task = Some(cx.spawn(async move |this, cx| {
             executor.timer(Duration::from_millis(250)).await;
-            if let Err(err) = snapshot.save(&config_path) {
+            let result = executor
+                .spawn(async move { snapshot.save(&config_path) })
+                .await;
+            if let Err(err) = result {
                 error!(error = %err, "failed to persist config.toml");
+            } else {
+                let _ = this.update(cx, |this, _| {
+                    this.config_dirty = false;
+                });
             }
         }));
     }

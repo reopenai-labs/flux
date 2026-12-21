@@ -112,6 +112,17 @@ impl StageKey {
     }
 }
 
+impl MilestoneKey {
+    /// Pipeline stage whose completion reaches this milestone.
+    pub const fn stage_key(self) -> StageKey {
+        match self {
+            Self::TestSubmit => StageKey::Dev,
+            Self::UatDelivery => StageKey::Test,
+            Self::Release => StageKey::Release,
+        }
+    }
+}
+
 /// Derived lifecycle state of a `TaskStage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StageState {

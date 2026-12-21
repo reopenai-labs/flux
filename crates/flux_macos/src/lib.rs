@@ -72,6 +72,14 @@ pub fn sync_sidebar_material(window: &impl HasWindowHandle, dark: bool) {
     if !already_matches && let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
         effect_view.setAppearance(Some(&desired));
     }
+    if let Some(window) = ns_view.window() {
+        let window_matches = window
+            .appearance()
+            .is_some_and(|current| current.name().isEqualToString(desired_name));
+        if !window_matches && let Some(desired) = NSAppearance::appearanceNamed(desired_name) {
+            window.setAppearance(Some(&desired));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

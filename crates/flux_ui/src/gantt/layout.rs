@@ -18,7 +18,10 @@ pub(crate) const MIN_TIMELINE_WIDTH: f32 = 240.0;
 /// Clamps the inspector drawer width so the timeline and sidebar keep usable space.
 pub(crate) fn clamp_inspector_width(width: f32, viewport_width: f32, sidebar_reserved: f32) -> f32 {
     let available = (viewport_width - sidebar_reserved - INSPECTOR_RAIL_WIDTH - 160.0).max(0.0);
-    let max = MAX_INSPECTOR_WIDTH.min(available).max(MIN_INSPECTOR_WIDTH);
+    if available < MIN_INSPECTOR_WIDTH {
+        return width.clamp(0.0, available);
+    }
+    let max = MAX_INSPECTOR_WIDTH.min(available);
     width.clamp(MIN_INSPECTOR_WIDTH, max)
 }
 
@@ -273,7 +276,7 @@ pub(super) fn compute_visible_day_range(
     timeline_scroll_left: f32,
     viewport_width: f32,
 ) -> (usize, usize) {
-    if total_days == 0 || day_width <= 0.0 {
+    if total_days == 0 || !day_width.is_finite() || day_width <= 0.0 {
         return (0, 0);
     }
     let scroll_x = (-timeline_scroll_left).max(0.0);
@@ -311,6 +314,9 @@ pub(super) fn timeline_date_at_x(
     timeline_start: CivilDate,
     day_width: f32,
 ) -> CivilDate {
+    if !day_width.is_finite() || day_width <= 0.0 {
+        return timeline_start;
+    }
     let offset = ((x - content_origin_x) / day_width).floor() as i64;
     timeline_start.add_days(offset)
 }

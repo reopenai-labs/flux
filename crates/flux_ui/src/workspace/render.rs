@@ -59,6 +59,11 @@ impl Render for WorkspaceView {
             .flex()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.recording_shortcut_id.is_some() {
+                    this.on_root_key_down(event, window, cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::on_root_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -123,9 +128,15 @@ impl Render for WorkspaceView {
                 this.auto_fit_column_widths(cx);
             }))
             .on_action(cx.listener(|this, _: &UndoAction, _window, cx| {
+                if !this.can_handle_workspace_action() {
+                    return;
+                }
                 this.handle_undo(cx);
             }))
             .on_action(cx.listener(|this, _: &RedoAction, _window, cx| {
+                if !this.can_handle_workspace_action() {
+                    return;
+                }
                 this.handle_redo(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {

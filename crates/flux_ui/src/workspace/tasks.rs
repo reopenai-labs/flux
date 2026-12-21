@@ -90,7 +90,9 @@ impl WorkspaceView {
     }
 
     pub(crate) fn close_inspector_drawer(&mut self, cx: &mut Context<'_, Self>) {
-        if self.inspector_tab.take().is_some() {
+        if self.inspector_tab.is_some() {
+            self.flush_inspector_drafts(cx);
+            self.inspector_tab = None;
             self.dismiss_inspector_transient_state(cx);
             self.reset_project_inspector_transient_state(cx);
             self.persist_ui_state(cx);
@@ -108,6 +110,8 @@ impl WorkspaceView {
             || self.selected_task_ids.first() != Some(&task_id)
             || self.selected_group_id.is_some()
         {
+            self.flush_inspector_drafts(cx);
+            self.commit_markdown_edit(cx);
             self.selected_group_id = None;
             self.selected_task_id = Some(task_id);
             self.selected_task_ids = vec![task_id];
@@ -119,6 +123,7 @@ impl WorkspaceView {
 
     /// Selects one group for the group inspector state.
     pub(crate) fn select_group(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
+        self.flush_inspector_drafts(cx);
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }

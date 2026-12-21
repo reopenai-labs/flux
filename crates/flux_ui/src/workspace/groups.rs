@@ -96,6 +96,7 @@ impl WorkspaceView {
         let task_repo = self.task_repo.clone();
         let member_ids_bg = member_ids.clone();
         self.selected_task_ids.clear();
+        self.selected_task_id = None;
 
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -430,6 +431,12 @@ impl WorkspaceView {
             }
         }
         self.task_groups.retain(|g| !small_groups.contains(&g.id));
+        if self
+            .selected_group_id
+            .is_some_and(|gid| small_groups.contains(&gid))
+        {
+            self.selected_group_id = None;
+        }
     }
 
     pub(crate) fn remove_selected_tasks_from_group(&mut self, cx: &mut Context<'_, Self>) {
@@ -477,6 +484,7 @@ impl WorkspaceView {
 
         self.prune_small_groups_in_memory();
         self.selected_task_ids.clear();
+        self.selected_task_id = None;
         self.bump_filter_version();
         self.bump_tasks_version();
 

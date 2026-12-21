@@ -374,6 +374,8 @@ impl WorkspaceView {
             window_bounds_subscription: None,
             persist_task: None,
             persist_config_task: None,
+            state_dirty: false,
+            config_dirty: false,
             calendar_render_cache: None,
             derived_gantt_cache: None,
             active_overlay: None,
@@ -384,6 +386,9 @@ impl WorkspaceView {
             active_cell_edit: None,
             group_name_edit: None,
             tasks_epoch: 0,
+            calendar_epoch: 0,
+            members_epoch: 0,
+            releases_epoch: 0,
             tasks_version: 0,
             sidebar_version: 0,
             stage_popover_state: super::StagePopoverState::default(),
@@ -391,7 +396,7 @@ impl WorkspaceView {
             task_write_queue: std::collections::VecDeque::new(),
             task_write_in_flight: false,
             write_generation: 0,
-            pending_data_writes: 0,
+            pending_data_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             undo_stack: super::undo::UndoStack::new(),
             undo_notice: None,
             undo_notice_token: 0,
@@ -421,8 +426,10 @@ impl WorkspaceView {
             inspector_task_space_error: None,
             inspector_shift_workdays: false,
             last_synced_task_id: None,
+            last_synced_group_id: None,
+            last_synced_project_id: None,
             project_update_in_flight: false,
-            pending_project_update: None,
+            pending_project_updates: std::collections::VecDeque::new(),
             inspector_adding_release: false,
             inspector_adding_member: false,
             inspector_save_feedback_seq: 0,
@@ -466,7 +473,13 @@ impl WorkspaceView {
     }
 
     /// Handles window bounds updates without mutating state during render.
-    pub fn handle_window_bounds(&mut self, width: f32, height: f32, cx: &mut Context<'_, Self>) {
+    pub fn handle_window_bounds(
+        &mut self,
+        width: f32,
+        height: f32,
+        is_windowed: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
         let prev_sidebar = self.sidebar_width;
         let prev_pane = self.table_pane_width;
         let prev_inspector = self.inspector_width;
@@ -474,8 +487,9 @@ impl WorkspaceView {
         let widths_changed = (self.sidebar_width - prev_sidebar).abs() > 0.01
             || (self.table_pane_width - prev_pane).abs() > 0.01
             || (self.inspector_width - prev_inspector).abs() > 0.01;
-        let geometry_changed = (self.state.window.width - width).abs() > 1.0
-            || (self.state.window.height - height).abs() > 1.0;
+        let geometry_changed = is_windowed
+            && ((self.state.window.width - width).abs() > 1.0
+                || (self.state.window.height - height).abs() > 1.0);
         if geometry_changed {
             self.state.window = WindowGeometry { width, height };
             self.persist_ui_state(cx);
@@ -484,6 +498,24 @@ impl WorkspaceView {
         }
         if widths_changed {
             cx.notify();
+        }
+    }
+
+    /// Immediately flushes any pending debounced `state.json` / `config.toml` writes.
+    pub fn flush_pending_persistence(&mut self) {
+        self.persist_task = None;
+        self.persist_config_task = None;
+        if self.state_dirty {
+            self.state_dirty = false;
+            if let Err(err) = self.state.save(&self.paths.state_file()) {
+                error!(error = %err, "failed to flush state.json on shutdown");
+            }
+        }
+        if self.config_dirty {
+            self.config_dirty = false;
+            if let Err(err) = self.config.save(&self.paths.config_file()) {
+                error!(error = %err, "failed to flush config.toml on shutdown");
+            }
         }
     }
 
@@ -609,18 +641,28 @@ impl WorkspaceView {
         self.state.inspector_tab = self.inspector_tab.map(|tab| tab.as_str().to_string());
         self.state.inspector_width = Some(self.inspector_width);
         self.state.inspector_desc_height = Some(self.inspector_desc_height);
+        self.state_dirty = true;
         let state_snapshot = self.state.clone();
         let state_path = self.paths.state_file();
         let executor = cx.background_executor().clone();
-        self.persist_task = Some(cx.background_executor().spawn(async move {
+        self.persist_task = Some(cx.spawn(async move |this, cx| {
             executor.timer(Duration::from_millis(250)).await;
-            if let Err(err) = state_snapshot.save(&state_path) {
+            let result = executor
+                .spawn(async move { state_snapshot.save(&state_path) })
+                .await;
+            if let Err(err) = result {
                 error!(error = %err, "failed to persist state.json");
+            } else {
+                let _ = this.update(cx, |this, _| {
+                    this.state_dirty = false;
+                });
             }
         }));
     }
 
-    pub(super) fn bootstrap_data(&self, cx: &mut Context<'_, Self>) {
+    pub(super) fn bootstrap_data(&mut self, cx: &mut Context<'_, Self>) {
+        let epoch = self.next_tasks_epoch();
+        let cal_epoch = self.next_calendar_epoch();
         let project_repo = self.project_repo.clone();
         let task_repo = self.task_repo.clone();
         let calendar_repo = self.calendar_repo.clone();
@@ -668,6 +710,9 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.tasks_epoch != epoch {
+                    return;
+                }
                 match loaded {
                     Ok((
                         projects,
@@ -694,9 +739,11 @@ impl WorkspaceView {
                         this.task_groups = groups;
                         this.bump_tasks_version();
                         this.sync_inspector_inputs(cx);
-                        this.calendar = Arc::new(calendar);
-                        this.calendar_overrides = overrides;
-                        this.calendar_sync_states = sync_states;
+                        if this.calendar_epoch == cal_epoch {
+                            this.calendar = Arc::new(calendar);
+                            this.calendar_overrides = overrides;
+                            this.calendar_sync_states = sync_states;
+                        }
                         this.selected_task_ids.clear();
                         this.scroll_timeline_to_default();
                         this.scroll_releases_to_current_version(cx);
@@ -711,6 +758,21 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn next_calendar_epoch(&mut self) -> u64 {
+        self.calendar_epoch = self.calendar_epoch.wrapping_add(1);
+        self.calendar_epoch
+    }
+
+    pub(crate) fn next_members_epoch(&mut self) -> u64 {
+        self.members_epoch = self.members_epoch.wrapping_add(1);
+        self.members_epoch
+    }
+
+    pub(crate) fn next_releases_epoch(&mut self) -> u64 {
+        self.releases_epoch = self.releases_epoch.wrapping_add(1);
+        self.releases_epoch
     }
 
     pub(crate) fn selected_project(&self) -> Option<&Project> {
@@ -778,10 +840,6 @@ impl WorkspaceView {
         self.inspector_link_custom_mode = false;
         self.inspector_color_picker_open = false;
         self.inspector_group_picker_open = false;
-        self.task_write_queue.clear();
-        self.pending_stage_tasks.clear();
-        self.task_write_in_flight = false;
-        self.write_generation = self.write_generation.wrapping_add(1);
         self.hovered_timeline_task = None;
         self.bar_hovered_task = None;
         self.hovered_stage = None;
@@ -808,10 +866,19 @@ impl WorkspaceView {
         if self.selected_project_id == Some(project_id) {
             return;
         }
+        self.flush_inspector_drafts(cx);
         self.selected_project_id = Some(project_id);
+        self.tasks.clear();
+        self.task_groups.clear();
+        self.project_members.clear();
+        self.project_releases.clear();
+        self.markdown_cache.clear();
+        self.bump_tasks_version();
+        self.project_meta_version = self.project_meta_version.wrapping_add(1);
         self.clear_project_ephemeral_state();
         self.reset_project_inspector_transient_state(cx);
         self.persist_selected_project(project_id, cx);
+        cx.notify();
         let task_repo = self.task_repo.clone();
         let project_repo = self.project_repo.clone();
         let epoch = self.next_tasks_epoch();
@@ -975,6 +1042,8 @@ impl WorkspaceView {
         project_id: ProjectId,
         cx: &mut Context<'_, Self>,
     ) {
+        let members_epoch = self.next_members_epoch();
+        let releases_epoch = self.next_releases_epoch();
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -988,12 +1057,18 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Ok((members, releases, all)) = result {
-                    this.releases_by_project = all;
+                    if this.releases_epoch == releases_epoch {
+                        this.releases_by_project = all;
+                    }
                     if this.selected_project_id == Some(project_id) {
-                        this.project_members = members;
-                        this.apply_project_releases_and_preserve_scroll(releases);
+                        if this.members_epoch == members_epoch {
+                            this.project_members = members;
+                        }
+                        if this.releases_epoch == releases_epoch {
+                            this.apply_project_releases_and_preserve_scroll(releases);
+                            this.scroll_releases_to_current_version(cx);
+                        }
                         this.project_meta_version = this.project_meta_version.wrapping_add(1);
-                        this.scroll_releases_to_current_version(cx);
                         this.sync_inspector_inputs(cx);
                         this.bump_sidebar_version();
                     }
@@ -1009,6 +1084,7 @@ impl WorkspaceView {
         project_id: ProjectId,
         cx: &mut Context<'_, Self>,
     ) {
+        let members_epoch = self.next_members_epoch();
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1017,6 +1093,7 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.selected_project_id == Some(project_id)
+                    && this.members_epoch == members_epoch
                     && let Ok(members) = result
                 {
                     this.project_members = members;
@@ -1032,6 +1109,7 @@ impl WorkspaceView {
         project_id: ProjectId,
         cx: &mut Context<'_, Self>,
     ) {
+        let releases_epoch = self.next_releases_epoch();
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1044,6 +1122,9 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.releases_epoch != releases_epoch {
+                    return;
+                }
                 if let Ok((releases, all, projects)) = result {
                     this.releases_by_project = all;
                     this.projects = projects;

@@ -3,8 +3,25 @@ use flux_core::{ProjectId, Task, TaskFieldSlice, TaskGroup, TaskGroupId, TaskId,
 use flux_storage::{CalendarRepository, StorageError, TaskOrderSlot, TaskRepository};
 use gpui::{Context, SharedString};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tracing::error;
+
+/// RAII guard for in-flight background data writes that block undo/redo.
+pub(crate) struct DataWriteGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for DataWriteGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .counter
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+}
 
 const UNDO_STACK_LIMIT: usize = 10;
 
@@ -192,20 +209,35 @@ pub(super) struct DeleteUndoSnapshot {
 
 impl WorkspaceView {
     /// Acquires permission for a normal (non-undo) async data write.
+    /// Acquires an RAII guard for a background data write.
     ///
     /// Refused while an undo/redo transaction is in flight so the two cannot
-    /// race on SQLite. Every successful acquisition must be paired with
-    /// [`Self::release_data_write_guard`] when the write callback runs.
+    /// race on SQLite. Automatically releases when dropped (including on task
+    /// cancellation or early return).
+    pub(crate) fn acquire_data_write_token(&self) -> Option<DataWriteGuard> {
+        if self.undo_stack.is_in_flight() {
+            return None;
+        }
+        self.pending_data_writes.fetch_add(1, Ordering::SeqCst);
+        Some(DataWriteGuard {
+            counter: Arc::clone(&self.pending_data_writes),
+        })
+    }
+
     pub(crate) fn acquire_data_write_guard(&mut self) -> bool {
         if self.undo_stack.is_in_flight() {
             return false;
         }
-        self.pending_data_writes = self.pending_data_writes.saturating_add(1);
+        self.pending_data_writes.fetch_add(1, Ordering::SeqCst);
         true
     }
 
     pub(crate) fn release_data_write_guard(&mut self) {
-        self.pending_data_writes = self.pending_data_writes.saturating_sub(1);
+        let _ = self
+            .pending_data_writes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
     }
 
     pub(crate) fn is_undo_in_flight(&self) -> bool {
@@ -303,11 +335,12 @@ impl WorkspaceView {
             && self.stage_wait_editor().is_none()
             && self.stage_popover_state.confirm.is_none()
             && self.stage_popover_state.inline_reason.is_none()
+            && self.assignee_picker.is_none()
             && self.active_drag.is_none()
             && self.pending_stage_tasks.is_empty()
             && self.task_write_queue.is_empty()
             && !self.task_write_in_flight
-            && self.pending_data_writes == 0
+            && self.pending_data_writes.load(Ordering::SeqCst) == 0
             && !self.undo_stack.is_in_flight()
     }
 
@@ -366,7 +399,12 @@ impl WorkspaceView {
             return;
         }
         if self.tasks_epoch != epoch {
-            self.undo_stack.cancel_in_flight();
+            if result.is_ok() {
+                self.undo_stack.finish_success(direction, entry);
+                self.resync_tasks_preserving_view(project_id, cx);
+            } else {
+                self.undo_stack.cancel_in_flight();
+            }
             return;
         }
         let label = entry.label;

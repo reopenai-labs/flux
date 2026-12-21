@@ -245,6 +245,7 @@ pub fn local_date_time_from_unix(seconds: i64) -> (CivilDate, u32) {
 /// Returns a Unix timestamp at the start of `date` in the local timezone.
 pub(crate) fn local_day_start_timestamp(date: CivilDate) -> i64 {
     let base = date.to_epoch_days().saturating_mul(86_400);
+    let tz = jiff::tz::TimeZone::system();
     // The local date is monotonic in the timestamp; search a two-day margin around
     // UTC midnight for the first instant whose local date is `date`. Binary search
     // handles arbitrary offsets including 30-minute DST transitions.
@@ -252,7 +253,11 @@ pub(crate) fn local_day_start_timestamp(date: CivilDate) -> i64 {
     let mut hi = base.saturating_add(2 * 86_400);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if local_date_from_timestamp(mid) < date {
+        let mid_date = jiff::Timestamp::from_second(mid).map_or_else(
+            |_| CivilDate::from_epoch_days(0),
+            |timestamp| civil_from_jiff(timestamp.to_zoned(tz.clone()).date()),
+        );
+        if mid_date < date {
             lo = mid.saturating_add(1);
         } else {
             hi = mid;
