@@ -344,16 +344,7 @@ fn render_task_properties(
     let task_id = task.id;
     let assignee_btn = render_task_assignee_button(view, task, theme, cx);
     let group_btn = render_task_group_dropdown(view, task, theme, cx);
-
-    let launch_danger = task.is_launch_at_risk();
-    let launch_btn = render_date_field_button(
-        task_id,
-        DateField::ExpectedLaunch,
-        task.expected_launch_date,
-        launch_danger,
-        theme,
-        cx,
-    );
+    let release_btn = render_task_release_button(view, task, theme, cx);
     let start_btn = render_date_field_button(
         task_id,
         DateField::StartDate,
@@ -381,9 +372,77 @@ fn render_task_properties(
         .gap_1()
         .child(render_property_row("负责人", assignee_btn, theme))
         .child(render_property_row("分组", group_btn, theme))
-        .child(render_property_row("预计上线", launch_btn, theme))
+        .child(render_property_row("所属版本", release_btn, theme))
         .child(render_property_row("开始日期", start_btn, theme))
         .child(render_property_row("结束日期", end_btn, theme))
+}
+
+fn render_task_release_button(
+    view: &WorkspaceView,
+    task: &Task,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> AnyElement {
+    let task_id = task.id;
+    let release = task
+        .release_id
+        .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid));
+    let (label, color): (SharedString, Hsla) = if let Some(rel) = release {
+        if rel.released {
+            let suffix = rel
+                .release_date
+                .map_or_else(String::new, |d| format!(" · {}", d.format_iso()));
+            (format!("{} ✓{suffix}", rel.version).into(), theme.success)
+        } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
+            (
+                format!("⚠ {} (+{overdue}d)", rel.version).into(),
+                theme.danger,
+            )
+        } else {
+            let suffix = rel
+                .release_date
+                .map_or_else(String::new, |d| format!(" · {}", d.format_iso()));
+            (
+                format!("{}{suffix}", rel.version).into(),
+                theme.text_primary,
+            )
+        }
+    } else {
+        ("未分配".into(), theme.text_muted)
+    };
+
+    div()
+        .id("inspector-task-release-btn")
+        .w_full()
+        .h(px(28.0))
+        .px_2()
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .cursor_pointer()
+        .text_size(theme.font_px(12.5))
+        .font_features(tabular_nums())
+        .text_color(color)
+        .hover(move |s| s.bg(theme.surface_hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let pos = gpui::point(event.position.x - px(160.0), event.position.y + px(14.0));
+                this.open_release_picker(task_id, pos, window, cx);
+            }),
+        )
+        .child(div().min_w_0().truncate().child(label))
+        .child(
+            gpui::svg()
+                .path("icons/chevron-down.svg")
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(theme.text_muted),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -698,7 +757,6 @@ fn render_date_field_button(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> AnyElement {
     let id_tag = match field {
-        DateField::ExpectedLaunch => "inspector-date-launch",
         DateField::StartDate => "inspector-date-start",
         DateField::EndDate => "inspector-date-end",
     };
@@ -716,7 +774,6 @@ fn render_date_field_button(
     };
 
     let group_tag = match field {
-        DateField::ExpectedLaunch => "date-launch-group",
         DateField::StartDate => "date-start-group",
         DateField::EndDate => "date-end-group",
     };

@@ -1,13 +1,13 @@
 use flux_core::{
-    CivilDate, MAX_TASK_LINKS, MilestoneKey, NewTask, ProjectId, Task, TaskId, TaskLink, TaskPatch,
+    MAX_TASK_LINKS, NewTask, ProjectId, ProjectReleaseId, Task, TaskId, TaskLink, TaskPatch,
     fnv1a_64, normalize_assignees, validate_external_url,
 };
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Database, StorageError};
 
-const TASK_LIST_BY_PROJECT_SQL: &str = "SELECT id, project_id, title, priority, assignees_json, expected_launch_date, start_date, end_date, status, sort_order, group_id, description, links_json FROM gantt_tasks WHERE project_id = ?1 ORDER BY sort_order ASC, id ASC";
-const TASK_BY_ID_SQL: &str = "SELECT id, project_id, title, priority, assignees_json, expected_launch_date, start_date, end_date, status, sort_order, group_id, description, links_json FROM gantt_tasks WHERE id = ?1";
+const TASK_LIST_BY_PROJECT_SQL: &str = "SELECT id, project_id, title, priority, assignees_json, release_id, completed_at, start_date, end_date, status, sort_order, group_id, description, links_json FROM gantt_tasks WHERE project_id = ?1 ORDER BY sort_order ASC, id ASC";
+const TASK_BY_ID_SQL: &str = "SELECT id, project_id, title, priority, assignees_json, release_id, completed_at, start_date, end_date, status, sort_order, group_id, description, links_json FROM gantt_tasks WHERE id = ?1";
 const STAGE_FOR_TASK_SQL: &str = "SELECT id, task_id, stage_key, sort_order, planned_end, ready_at, started_at, completed_at, skipped, wait_reason, note, assignees_json FROM task_stages WHERE task_id = ?1 ORDER BY sort_order ASC, id ASC";
 const STAGE_BY_ID_SQL: &str = "SELECT id, task_id, stage_key, sort_order, planned_end, ready_at, started_at, completed_at, skipped, wait_reason, note, assignees_json FROM task_stages WHERE id = ?1 AND task_id = ?2";
 const MILESTONE_FOR_TASK_SQL: &str = "SELECT task_id, key, planned_date, actual_at FROM task_milestones WHERE task_id = ?1 ORDER BY id ASC";
@@ -29,7 +29,6 @@ pub(crate) use stages::backfill_stage_invariants;
 use stages::seed_default_milestones;
 use stages::seed_default_stages;
 use stages::sync_task_status;
-use stages::upsert_milestone_planned;
 
 impl TaskRepository {
     pub fn new(db: Database) -> Self {
@@ -62,9 +61,11 @@ impl TaskRepository {
         let end = input.end_date.max(start);
         let assignees = normalize_assignees(&input.assignees);
         let assignees_json = serialize_string_list(&assignees, "assignees")?;
-        let expected_launch = input.expected_launch_date.map(CivilDate::format_iso);
 
         self.db.with_transaction(|tx| {
+            if let Some(release_id) = input.release_id {
+                ensure_release_belongs_to_project(tx, input.project_id, release_id)?;
+            }
             let next_order: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(sort_order) + 1, 0)
                  FROM gantt_tasks WHERE project_id = ?1",
@@ -75,14 +76,14 @@ impl TaskRepository {
             tx.execute(
                 "INSERT INTO gantt_tasks
                  (project_id, title, priority, assignees_json,
-                  expected_launch_date, start_date, end_date, sort_order)
+                  release_id, start_date, end_date, sort_order)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     input.project_id.as_i64(),
                     title,
                     input.priority.as_str(),
                     assignees_json,
-                    expected_launch,
+                    input.release_id.map(ProjectReleaseId::as_i64),
                     start.format_iso(),
                     end.format_iso(),
                     next_order,
@@ -91,7 +92,7 @@ impl TaskRepository {
             let task_id = TaskId(tx.last_insert_rowid());
             upsert_members_active(tx, input.project_id, &assignees)?;
             seed_default_stages(tx, task_id)?;
-            seed_default_milestones(tx, task_id, input.expected_launch_date)?;
+            seed_default_milestones(tx, task_id, None)?;
             sync_task_status(tx, task_id, flux_core::now_unix_seconds())?;
             fetch_task_with_pipeline(tx, task_id)
         })
@@ -115,9 +116,10 @@ impl TaskRepository {
                 Some(items) => normalize_assignees(items),
                 None => existing.assignees.clone(),
             };
-            let expected_launch = patch
-                .expected_launch_date
-                .unwrap_or(existing.expected_launch_date);
+            let release_id = patch.release_id.unwrap_or(existing.release_id);
+            if let Some(rid) = release_id {
+                ensure_release_belongs_to_project(tx, existing.project_id, rid)?;
+            }
             let start = patch.start_date.unwrap_or(existing.start_date);
             let end = patch.end_date.unwrap_or(existing.end_date).max(start);
             let description = patch
@@ -153,14 +155,13 @@ impl TaskRepository {
                 serialize_links(&existing.links, existing.links_raw_corrupted.as_deref())?
             };
             let assignees_json = serialize_string_list(&assignees, "assignees")?;
-            let expected_launch_raw = expected_launch.map(CivilDate::format_iso);
 
             let affected = tx.execute(
                 "UPDATE gantt_tasks
                  SET title = ?1,
                      priority = ?2,
                      assignees_json = ?3,
-                     expected_launch_date = ?4,
+                     release_id = ?4,
                      start_date = ?5,
                      end_date = ?6,
                      description = ?7,
@@ -171,7 +172,7 @@ impl TaskRepository {
                     title,
                     priority.as_str(),
                     assignees_json,
-                    expected_launch_raw,
+                    release_id.map(ProjectReleaseId::as_i64),
                     start.format_iso(),
                     end.format_iso(),
                     description,
@@ -183,9 +184,6 @@ impl TaskRepository {
                 return Err(StorageError::NotFound(format!("task {}", id.as_i64())));
             }
             upsert_members_active(tx, existing.project_id, &assignees)?;
-            if patch.expected_launch_date.is_some() {
-                upsert_milestone_planned(tx, id, MilestoneKey::Release, expected_launch)?;
-            }
             fetch_task_with_pipeline(tx, id)
         })
     }
@@ -308,6 +306,25 @@ impl TaskRepository {
             Ok(())
         })
     }
+}
+
+fn ensure_release_belongs_to_project(
+    conn: &rusqlite::Connection,
+    project_id: ProjectId,
+    release_id: ProjectReleaseId,
+) -> Result<(), StorageError> {
+    let owner: Option<i64> = conn
+        .prepare_cached("SELECT project_id FROM project_releases WHERE id = ?1")?
+        .query_row(params![release_id.as_i64()], |row| row.get(0))
+        .optional()?;
+    if owner != Some(project_id.as_i64()) {
+        return Err(StorageError::InvalidData(format!(
+            "release {} does not belong to project {}",
+            release_id.as_i64(),
+            project_id.as_i64()
+        )));
+    }
+    Ok(())
 }
 
 mod groups;

@@ -144,7 +144,7 @@ fn setup_single_task(
         title: title.into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -186,22 +186,24 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
 
     let start = CivilDate::parse_iso("2026-12-14").ok_or("valid date")?;
     let launch = start.add_days(6);
+    let release_a = project_repo.create_release(project.id, "v1.0", Some(launch), "")?;
+    let release_b = project_repo.create_release(project.id, "v1.1", Some(start.add_days(5)), "")?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "Design Gantt".into(),
         priority: TaskPriority::P0,
         assignees: vec!["张三".into(), "李四".into()],
-        expected_launch_date: Some(launch),
+        release_id: Some(release_a.id),
         start_date: start,
         end_date: start.add_days(4),
         status: TaskStatus::InProgress,
     })?;
     assert_eq!(task.priority, TaskPriority::P0);
     assert_eq!(task.assignees, vec!["张三", "李四"]);
-    assert_eq!(task.expected_launch_date, Some(launch));
+    assert_eq!(task.release_id, Some(release_a.id));
     assert_eq!(task.status, TaskStatus::Pending);
     assert_eq!(task.duration_workdays(&WorkCalendar::weekday_only()), 5);
-    assert!(!task.is_launch_at_risk());
+    assert!(!task.is_release_overdue(release_a.release_date));
     assert_eq!(task.stages.len(), StageKey::ALL.len());
     assert_eq!(task.stages[0].stage_key, StageKey::Design);
     assert_eq!(task.stages[0].state(), StageState::NotStarted);
@@ -213,7 +215,7 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
             title: Some("Implement Gantt".into()),
             priority: Some(TaskPriority::P2),
             assignees: Some(vec!["王五".into()]),
-            expected_launch_date: Some(Some(start.add_days(5))),
+            release_id: Some(Some(release_b.id)),
             start_date: Some(start.add_days(1)),
             end_date: Some(start.add_days(7)),
             ..TaskPatch::default()
@@ -222,8 +224,13 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
     assert_eq!(updated.title, "Implement Gantt");
     assert_eq!(updated.priority, TaskPriority::P2);
     assert_eq!(updated.assignees, vec!["王五"]);
+    assert_eq!(updated.release_id, Some(release_b.id));
     assert_eq!(updated.status, TaskStatus::Pending);
-    assert!(updated.is_launch_at_risk());
+    assert!(updated.is_release_overdue(release_b.release_date));
+    assert_eq!(
+        updated.release_overdue_days(release_b.release_date),
+        Some(2)
+    );
     assert_eq!(task_repo.list_by_project(project.id)?.len(), 1);
 
     let second = task_repo.create(&NewTask {
@@ -231,7 +238,7 @@ fn crud_tasks_with_full_fields_and_cascade_delete() -> Result<(), Box<dyn std::e
         title: "Second Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: start,
         end_date: start.add_days(2),
         status: TaskStatus::Pending,
@@ -270,7 +277,7 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
         title: "Delivery".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: Some(day(12)),
+        release_id: None,
         start_date: day(0),
         end_date: day(10),
         status: TaskStatus::Pending,
@@ -389,7 +396,7 @@ fn skip_and_jump_to_later_stages() -> Result<(), Box<dyn std::error::Error>> {
         title: "Skip stages".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -564,7 +571,7 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
         title: "Rollback task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -727,7 +734,7 @@ fn update_stage_dates_and_delete_stage() -> Result<(), Box<dyn std::error::Error
         title: "Edit task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -846,7 +853,7 @@ fn editing_stage_completion_resyncs_next_stage_wait_anchor()
         title: "Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -975,7 +982,7 @@ fn stage_expected_delivery_can_be_set_updated_and_cleared() -> Result<(), Box<dy
         title: "Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -1030,7 +1037,7 @@ fn wait_info_can_be_updated_before_and_after_wait_ends() -> Result<(), Box<dyn s
         title: "Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -1115,7 +1122,7 @@ fn invalid_transitions_are_rejected() -> Result<(), Box<dyn std::error::Error>> 
         title: "Task".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(2),
         status: TaskStatus::Pending,
@@ -1163,7 +1170,7 @@ fn task_groups_crud_reorder_and_auto_prune() -> Result<(), Box<dyn std::error::E
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(0),
             end_date: day(3),
             status: TaskStatus::Pending,
@@ -1236,7 +1243,7 @@ fn group_requires_two_project_tasks_and_skipped_stages_are_locked()
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(0),
             end_date: day(2),
             status: TaskStatus::Pending,
@@ -1308,7 +1315,7 @@ fn explicit_stage_actions_transition_stages() -> Result<(), Box<dyn std::error::
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(1),
             end_date: day(5),
             status: TaskStatus::Pending,
@@ -1486,7 +1493,7 @@ fn reset_stage_returns_to_waiting_or_not_started() -> Result<(), Box<dyn std::er
         title: "Reset".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(1),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -1517,7 +1524,7 @@ fn reset_stage_returns_to_waiting_or_not_started() -> Result<(), Box<dyn std::er
         title: "First".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(1),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -1560,7 +1567,7 @@ fn update_stage_reconciles_anchor_and_rejects_out_of_order_edits()
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(0),
             end_date: day(5),
             status: TaskStatus::Pending,
@@ -1641,7 +1648,7 @@ fn rollback_revives_skipped_anchor_and_delete_recomputes_neighbors()
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(0),
             end_date: day(5),
             status: TaskStatus::Pending,
@@ -1716,7 +1723,7 @@ fn backfill_repairs_dirty_wait_anchors_and_preserves_updated_at()
             title: "Dirty".into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(0),
             end_date: day(5),
             status: TaskStatus::Pending,
@@ -1820,7 +1827,7 @@ fn delete_many_removes_tasks_and_prunes_undersized_groups() -> Result<(), Box<dy
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(0),
             end_date: day(3),
             status: TaskStatus::Pending,
@@ -1873,7 +1880,7 @@ fn update_stage_with_wait_is_atomic_and_applies_both_fields()
         title: "Atomic".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(5),
         status: TaskStatus::Pending,
@@ -1950,7 +1957,6 @@ fn restore_task_snapshot_preserves_ids_after_update_and_delete()
             title: Some("改名任务".into()),
             priority: Some(TaskPriority::P0),
             assignees: Some(vec!["张三".into()]),
-            expected_launch_date: Some(Some(day(9))),
             start_date: Some(day(1)),
             end_date: Some(day(8)),
             ..TaskPatch::default()
@@ -2013,7 +2019,7 @@ fn restore_deleted_tasks_restores_groups_slots_and_overrides()
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(0),
             end_date: day(3),
             status: TaskStatus::Pending,
@@ -2103,7 +2109,7 @@ fn restore_project_organization_and_group_meta_round_trip() -> Result<(), Box<dy
             title: title.into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: day(0),
             end_date: day(3),
             status: TaskStatus::Pending,
@@ -2179,7 +2185,7 @@ fn patch_task_validates_and_round_trips_links() -> Result<(), Box<dyn std::error
         title: "任务".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(2),
         status: TaskStatus::Pending,
@@ -2261,7 +2267,7 @@ fn patch_task_preserves_corrupted_links_raw() -> Result<(), Box<dyn std::error::
         title: "任务".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(2),
         status: TaskStatus::Pending,
@@ -2316,7 +2322,7 @@ fn toggle_checklist_range_checks_base_hash_and_marker() -> Result<(), Box<dyn st
         title: "任务".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(0),
         end_date: day(2),
         status: TaskStatus::Pending,
@@ -2376,7 +2382,7 @@ fn starting_stage_earlier_extends_task_start_date_without_shrinking()
         title: "任务".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(3),
         end_date: day(8),
         status: TaskStatus::Pending,
@@ -2391,7 +2397,7 @@ fn starting_stage_earlier_extends_task_start_date_without_shrinking()
         title: "后启动".into(),
         priority: TaskPriority::P1,
         assignees: Vec::new(),
-        expected_launch_date: None,
+        release_id: None,
         start_date: day(1),
         end_date: day(6),
         status: TaskStatus::Pending,
@@ -2413,12 +2419,13 @@ fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std
         color_hex: PROJECT_COLORS[0],
         current_version: String::new(),
     })?;
+    let release = project_repo.create_release(project.id, "v1.0", Some(day(10)), "")?;
     let task = task_repo.create(&NewTask {
         project_id: project.id,
         title: "任务".into(),
         priority: TaskPriority::P1,
         assignees: vec!["Alice".into()],
-        expected_launch_date: Some(day(10)),
+        release_id: Some(release.id),
         start_date: day(2),
         end_date: day(6),
         status: TaskStatus::Pending,
@@ -2430,7 +2437,7 @@ fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std
     after.assignees = vec!["Bob".into()];
     after.start_date = day(0);
     after.end_date = day(4);
-    after.expected_launch_date = None;
+    after.release_id = None;
     after.stage_planned_ends = vec![(design, Some(day(1)))];
 
     task_repo.apply_batch_task_fields(project.id, std::slice::from_ref(&after))?;
@@ -2443,7 +2450,7 @@ fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std
     assert_eq!(updated.assignees, vec!["Bob"]);
     assert_eq!(updated.start_date, day(0));
     assert_eq!(updated.end_date, day(4));
-    assert_eq!(updated.expected_launch_date, None);
+    assert_eq!(updated.release_id, None);
     assert_eq!(
         updated
             .stages
@@ -2452,12 +2459,6 @@ fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std
             .and_then(|stage| stage.planned_end),
         Some(day(1))
     );
-    assert_eq!(
-        updated
-            .milestone(MilestoneKey::Release)
-            .and_then(|milestone| milestone.planned_date),
-        None
-    );
     assert!(
         project_repo
             .list_members(project.id)?
@@ -2465,19 +2466,29 @@ fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std
             .any(|member| member.name == "Bob")
     );
 
-    task_repo.restore_batch_task_fields(project.id, std::slice::from_ref(&before))?;
+    // Restoring while the release still exists restores release_id without fallback.
+    let fell_back =
+        task_repo.restore_batch_task_fields(project.id, std::slice::from_ref(&before))?;
+    assert!(!fell_back);
     let restored = task_repo
         .list_by_project(project.id)?
         .into_iter()
         .find(|item| item.id == task.id)
         .ok_or("restored task")?;
+    assert_eq!(restored.release_id, Some(release.id));
     assert_eq!(TaskFieldSlice::from_task(&restored), before);
-    assert_eq!(
-        restored
-            .milestone(MilestoneKey::Release)
-            .and_then(|milestone| milestone.planned_date),
-        Some(day(10))
-    );
+
+    // E3: deleting the release before undo gracefully degrades to release_id = None.
+    project_repo.delete_release(project.id, release.id)?;
+    let fell_back_after_delete =
+        task_repo.restore_batch_task_fields(project.id, std::slice::from_ref(&before))?;
+    assert!(fell_back_after_delete);
+    let degraded = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|item| item.id == task.id)
+        .ok_or("degraded task")?;
+    assert_eq!(degraded.release_id, None);
 
     let wrong_project =
         task_repo.apply_batch_task_fields(ProjectId(999), std::slice::from_ref(&after));

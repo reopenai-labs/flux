@@ -503,11 +503,14 @@ impl WorkspaceView {
             input
         });
         let subscription =
-            cx.subscribe_in(&input, window, |this, _, event, _window, cx| match event {
-                TextInputEvent::Submit => this.submit_stage_wait_editor(cx),
-                TextInputEvent::Cancel => this.close_stage_wait_editor(cx),
-                TextInputEvent::NextField | TextInputEvent::PrevField => {
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+                TextInputEvent::Submit | TextInputEvent::NextField | TextInputEvent::PrevField => {
                     this.submit_stage_wait_editor(cx);
+                    window.focus(&this.focus_handle, cx);
+                }
+                TextInputEvent::Cancel => {
+                    this.close_stage_wait_editor(cx);
+                    window.focus(&this.focus_handle, cx);
                 }
                 _ => {}
             });

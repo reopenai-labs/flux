@@ -1,20 +1,18 @@
 use std::sync::Arc;
 
-use flux_core::{CivilDate, MemberStatus, PROJECT_COLORS, ProjectMember, ProjectRelease};
+use flux_core::{MemberStatus, PROJECT_COLORS, ProjectMember};
 use gpui::{
-    Context, Div, Focusable, FontFeatures, FontWeight, Hsla, MouseButton, SharedString, div,
-    prelude::*, px, rgb, svg,
+    Context, Div, Focusable, FontFeatures, FontWeight, Hsla, MouseButton, div, prelude::*, px, rgb,
+    svg,
 };
 
 use crate::Theme;
-use crate::workspace::{DatePickerTarget, MarkdownTarget, WorkspaceView};
+use crate::workspace::{MarkdownTarget, WorkspaceView};
 
 use super::{
     compute_notes_height_bounds, render_inline_markdown_section, render_inspector_close_button,
 };
 
-// 4 release rows (4 * 29 + 3 * 2 gap + 8 padding + 2 border).
-const RELEASES_LIST_HEIGHT: f32 = 132.0;
 // 6 member rows (6 * 29 + 5 * 2 gap + 8 padding + 2 border).
 const MEMBERS_LIST_HEIGHT: f32 = 194.0;
 
@@ -36,13 +34,6 @@ fn estimate_project_other_sections_height(view: &WorkspaceView) -> f32 {
             0.0
         };
     let notes_chrome_h = 62.0;
-    let releases_h = 54.0
-        + RELEASES_LIST_HEIGHT
-        + if view.inspector_adding_release {
-            38.0
-        } else {
-            0.0
-        };
     let members_h = 54.0
         + MEMBERS_LIST_HEIGHT
         + if view.inspector_adding_member {
@@ -50,7 +41,7 @@ fn estimate_project_other_sections_height(view: &WorkspaceView) -> f32 {
         } else {
             0.0
         };
-    header_h + basic_h + notes_chrome_h + releases_h + members_h + 16.0
+    header_h + basic_h + notes_chrome_h + members_h + 16.0
 }
 
 fn tabular_nums() -> FontFeatures {
@@ -116,7 +107,6 @@ pub(crate) fn render_project_panel(
         theme,
         cx,
     ));
-    panel = panel.child(render_releases_section(view, theme, cx));
     panel = panel.child(render_members_section(view, window, theme, cx));
     if let Some(error) = view.inspector_error.clone() {
         panel = panel.child(
@@ -126,9 +116,6 @@ pub(crate) fn render_project_panel(
                 .text_color(theme.danger)
                 .child(error),
         );
-    }
-    if let Some(popover) = render_release_date_popover(view, theme, cx) {
-        panel = panel.child(popover);
     }
     (
         panel,
@@ -438,347 +425,6 @@ fn render_basic_properties(
     }
 
     section
-}
-
-fn render_section_header(
-    title: &'static str,
-    count: usize,
-    add_id: &'static str,
-    on_add: impl Fn(
-        &mut WorkspaceView,
-        &gpui::MouseDownEvent,
-        &mut gpui::Window,
-        &mut Context<'_, WorkspaceView>,
-    ) + 'static,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .text_size(theme.font_px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_muted)
-                        .child(title),
-                )
-                .when(count > 0, |el| {
-                    el.child(
-                        div()
-                            .text_size(theme.font_px(11.0))
-                            .text_color(theme.text_muted.opacity(0.75))
-                            .font_features(tabular_nums())
-                            .child(format!("{count}")),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .id(add_id)
-                .size(px(22.0))
-                .rounded(px(5.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(theme.font_px(15.0))
-                .text_color(theme.text_muted)
-                .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                .on_mouse_down(MouseButton::Left, cx.listener(on_add))
-                .child("+"),
-        )
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_releases_section(
-    view: &WorkspaceView,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    let releases = view.project_releases.clone();
-    let adding = view.inspector_adding_release;
-    let draft_date_label: SharedString = view
-        .inspector_new_release_date
-        .map_or_else(|| "日期".into(), |d| d.format_iso().into());
-
-    let mut section = div()
-        .w_full()
-        .py(px(14.0))
-        .border_t_1()
-        .border_color(theme.grid_line)
-        .flex()
-        .flex_col()
-        .gap_1p5()
-        .child(render_section_header(
-            "发布计划",
-            releases.len(),
-            "inspector-toggle-add-release",
-            |this, _event, window, cx| {
-                cx.stop_propagation();
-                this.inspector_adding_release = !this.inspector_adding_release;
-                if this.inspector_adding_release {
-                    let handle = this
-                        .inspector_new_release_version_input
-                        .read(cx)
-                        .focus_handle(cx);
-                    window.focus(&handle, cx);
-                } else {
-                    this.inspector_new_release_date = None;
-                }
-                cx.notify();
-            },
-            theme,
-            cx,
-        ));
-
-    if adding {
-        section = section.child(
-            div()
-                .w_full()
-                .py_1()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_this, _event, _window, cx| {
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(view.inspector_new_release_version_input.clone()),
-                )
-                .child(
-                    div()
-                        .id("inspector-new-release-date")
-                        .h(px(28.0))
-                        .px_2()
-                        .rounded(px(6.0))
-                        .bg(theme.surface)
-                        .border_1()
-                        .border_color(theme.grid_line)
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .text_size(theme.font_px(11.5))
-                        .font_features(tabular_nums())
-                        .text_color(if view.inspector_new_release_date.is_some() {
-                            theme.text_primary
-                        } else {
-                            theme.text_muted
-                        })
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                let pos = gpui::point(
-                                    event.position.x - px(180.0),
-                                    event.position.y + px(14.0),
-                                );
-                                this.open_project_release_draft_date_picker(pos, cx);
-                            }),
-                        )
-                        .child(draft_date_label),
-                ),
-        );
-    }
-
-    let mut list = div()
-        .id("inspector-releases-scroll")
-        .w_full()
-        .h(px(RELEASES_LIST_HEIGHT))
-        .min_h_0()
-        .p_1()
-        .rounded(px(8.0))
-        .bg(theme.surface)
-        .border_1()
-        .border_color(theme.grid_line)
-        .overflow_y_scroll()
-        .track_scroll(&view.inspector_releases_scroll)
-        .flex()
-        .flex_col()
-        .gap_0p5();
-
-    if releases.is_empty() && !adding {
-        list = list.child(
-            div()
-                .px_2()
-                .py_1p5()
-                .text_size(theme.font_px(12.0))
-                .text_color(theme.text_muted)
-                .child("暂无发布计划"),
-        );
-    } else {
-        for release in &releases {
-            list = list.child(render_release_row(release, theme, cx));
-        }
-        let anchor_idx = super::release_list_anchor_index(&releases, flux_core::CivilDate::today());
-        let remaining_from_anchor = releases.len().saturating_sub(anchor_idx);
-        if anchor_idx > 0 && remaining_from_anchor < 4 {
-            #[allow(clippy::cast_precision_loss)]
-            let spacer_h = ((4 - remaining_from_anchor) as f32) * 31.0;
-            list = list.child(div().w_full().h(px(spacer_h)).flex_shrink_0());
-        }
-    }
-
-    section.child(list)
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_release_row(
-    release: &ProjectRelease,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> gpui::Stateful<Div> {
-    let release_id = release.id;
-    let raw_id = u64::try_from(release_id.as_i64()).unwrap_or(0);
-    let released = release.released;
-    let date_label: SharedString = release
-        .release_date
-        .map_or_else(|| "待定".into(), |d| d.format_iso().into());
-
-    div()
-        .id(("release-row", raw_id))
-        .group("release-row-group")
-        .w_full()
-        .h(px(29.0))
-        .flex_shrink_0()
-        .px_1p5()
-        .rounded(px(6.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .hover(move |s| s.bg(theme.surface_hover))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .id(("release-check", raw_id))
-                        .size(px(14.0))
-                        .flex_shrink_0()
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(if released {
-                            theme.accent_fill
-                        } else {
-                            theme.text_muted.opacity(0.45)
-                        })
-                        .bg(if released {
-                            theme.accent_fill
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .when(!released, |el| {
-                            el.hover(move |s| s.border_color(theme.accent))
-                        })
-                        .text_size(theme.font_px(9.5))
-                        .text_color(theme.on_accent)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_project_release(release_id, !released, cx);
-                            }),
-                        )
-                        .when(released, |el| el.child("✓")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(theme.font_px(12.5))
-                        .text_color(if released {
-                            theme.text_muted
-                        } else {
-                            theme.text_primary
-                        })
-                        .when(released, gpui::Styled::line_through)
-                        .child(release.version.clone()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .id(("release-date", raw_id))
-                        .h(px(21.0))
-                        .px_1p5()
-                        .rounded(px(4.0))
-                        .bg(theme.surface)
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .text_size(theme.font_px(11.5))
-                        .font_features(tabular_nums())
-                        .text_color(if release.release_date.is_some() {
-                            theme.text_secondary
-                        } else {
-                            theme.text_muted
-                        })
-                        .hover(move |s| s.text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                let pos = gpui::point(
-                                    event.position.x - px(180.0),
-                                    event.position.y + px(14.0),
-                                );
-                                this.open_release_date_picker(release_id, pos, cx);
-                            }),
-                        )
-                        .child(date_label),
-                )
-                .child(
-                    div()
-                        .id(("release-delete", raw_id))
-                        .size(px(20.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .opacity(0.0)
-                        .group_hover("release-row-group", |s| s.opacity(1.0))
-                        .text_size(theme.font_px(13.0))
-                        .text_color(theme.text_muted)
-                        .hover(move |s| s.bg(theme.danger.opacity(0.12)).text_color(theme.danger))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.delete_project_release(release_id, cx);
-                            }),
-                        )
-                        .child("×"),
-                ),
-        )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1278,57 +924,4 @@ fn render_project_footer(
                 .child("删除项目"),
         )
         .child(super::render_save_feedback(view, theme))
-}
-
-fn render_release_date_popover(
-    view: &WorkspaceView,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Option<gpui::AnyElement> {
-    let picker = view.active_date_picker().copied()?;
-    match picker.target {
-        DatePickerTarget::ProjectRelease { release_id, .. } => {
-            let selected_date = view
-                .project_releases
-                .iter()
-                .find(|r| r.id == release_id)
-                .and_then(|r| r.release_date);
-            let occupied: Vec<(CivilDate, String)> = view
-                .project_releases
-                .iter()
-                .filter(|r| r.id != release_id)
-                .filter_map(|r| r.release_date.map(|d| (d, r.version.clone())))
-                .collect();
-            Some(
-                crate::gantt::render_calendar_popover(
-                    picker,
-                    selected_date,
-                    None,
-                    &occupied,
-                    theme,
-                    cx,
-                )
-                .into_any_element(),
-            )
-        }
-        DatePickerTarget::ProjectReleaseDraft { .. } => {
-            let occupied: Vec<(CivilDate, String)> = view
-                .project_releases
-                .iter()
-                .filter_map(|r| r.release_date.map(|d| (d, r.version.clone())))
-                .collect();
-            Some(
-                crate::gantt::render_calendar_popover(
-                    picker,
-                    view.inspector_new_release_date,
-                    None,
-                    &occupied,
-                    theme,
-                    cx,
-                )
-                .into_any_element(),
-            )
-        }
-        DatePickerTarget::TaskField { .. } => None,
-    }
 }

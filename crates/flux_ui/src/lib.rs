@@ -7,6 +7,7 @@ mod gantt;
 mod inspector;
 mod markdown;
 mod multiline_input;
+mod release_picker;
 mod settings;
 mod sidebar;
 mod text_input;

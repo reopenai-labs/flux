@@ -48,6 +48,7 @@ impl WorkspaceView {
         self.filter_priority = None;
         self.filter_stage = None;
         self.filter_assignee = None;
+        self.filter_release = None;
         self.filter_risky_only = false;
         self.filter_progress = None;
         self.search_query.clear();
@@ -358,7 +359,6 @@ impl WorkspaceView {
             return;
         };
         let initial_date = match field {
-            DateField::ExpectedLaunch => task.expected_launch_date.unwrap_or(task.end_date),
             DateField::StartDate => task.start_date,
             DateField::EndDate => task.end_date,
         };
@@ -429,6 +429,84 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn open_release_picker_draft_date_picker(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self
+            .active_date_picker()
+            .is_some_and(|p| p.target == DatePickerTarget::ReleasePickerDraft)
+        {
+            self.set_active_date_picker(None);
+            cx.notify();
+            return;
+        }
+        let initial = self
+            .release_picker
+            .as_ref()
+            .and_then(|p| p.new_release_date)
+            .unwrap_or_else(CivilDate::today);
+        self.set_active_date_picker(Some(ActiveDatePicker {
+            target: DatePickerTarget::ReleasePickerDraft,
+            view_month: initial.first_of_month(),
+            position,
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn open_timeline_release_editor_date_picker(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self
+            .active_date_picker()
+            .is_some_and(|p| p.target == DatePickerTarget::TimelineReleaseEditorDraft)
+        {
+            self.set_active_date_picker(None);
+            cx.notify();
+            return;
+        }
+        let initial = self
+            .timeline_release_editor
+            .as_ref()
+            .and_then(|e| e.release_date)
+            .unwrap_or_else(CivilDate::today);
+        self.set_active_date_picker(Some(ActiveDatePicker {
+            target: DatePickerTarget::TimelineReleaseEditorDraft,
+            view_month: initial.first_of_month(),
+            position,
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn open_publish_dialog_date_picker(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self
+            .active_date_picker()
+            .is_some_and(|p| p.target == DatePickerTarget::PublishDialogDraft)
+        {
+            self.set_active_date_picker(None);
+            cx.notify();
+            return;
+        }
+        let initial = self
+            .publish_release_dialog
+            .as_ref()
+            .and_then(|d| d.new_release_date)
+            .unwrap_or_else(CivilDate::today);
+        self.set_active_date_picker(Some(ActiveDatePicker {
+            target: DatePickerTarget::PublishDialogDraft,
+            view_month: initial.first_of_month(),
+            position,
+        }));
+        cx.notify();
+    }
+
     pub(crate) fn pick_date_picker_date(
         &mut self,
         date: Option<CivilDate>,
@@ -451,20 +529,43 @@ impl WorkspaceView {
             }
             DatePickerTarget::ProjectReleaseDraft { project_id: _ } => {
                 self.inspector_new_release_date = date;
-                if date.is_some() {
-                    let has_version = !self
-                        .inspector_new_release_version_input
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .is_empty();
-                    if has_version {
-                        self.submit_new_release(cx);
-                    } else if let Some(window) = window {
-                        let handle = gpui::Focusable::focus_handle(
-                            self.inspector_new_release_version_input.read(cx),
-                            cx,
-                        );
+                if let Some(window) = window {
+                    let handle = gpui::Focusable::focus_handle(
+                        self.inspector_new_release_version_input.read(cx),
+                        cx,
+                    );
+                    window.focus(&handle, cx);
+                }
+                cx.notify();
+            }
+            DatePickerTarget::ReleasePickerDraft => {
+                if let Some(picker) = self.release_picker.as_mut() {
+                    picker.new_release_date = date;
+                    if let Some(window) = window {
+                        let handle =
+                            gpui::Focusable::focus_handle(picker.new_version_input.read(cx), cx);
+                        window.focus(&handle, cx);
+                    }
+                }
+                cx.notify();
+            }
+            DatePickerTarget::TimelineReleaseEditorDraft => {
+                if let Some(editor) = self.timeline_release_editor.as_mut() {
+                    editor.release_date = date;
+                    if let Some(window) = window {
+                        let handle =
+                            gpui::Focusable::focus_handle(editor.version_input.read(cx), cx);
+                        window.focus(&handle, cx);
+                    }
+                }
+                cx.notify();
+            }
+            DatePickerTarget::PublishDialogDraft => {
+                if let Some(dialog) = self.publish_release_dialog.as_mut() {
+                    dialog.new_release_date = date;
+                    if let Some(window) = window {
+                        let handle =
+                            gpui::Focusable::focus_handle(dialog.new_version_input.read(cx), cx);
                         window.focus(&handle, cx);
                     }
                 }
@@ -496,9 +597,6 @@ impl WorkspaceView {
         let scope = WorkScope::task(existing.project_id, task_id);
 
         match field {
-            DateField::ExpectedLaunch => {
-                patch.expected_launch_date = Some(chosen);
-            }
             DateField::StartDate => {
                 let Some(date) = chosen else {
                     cx.notify();
@@ -676,7 +774,7 @@ impl WorkspaceView {
             title: format!("{} 副本", task.title),
             priority: task.priority,
             assignees: task.assignees.clone(),
-            expected_launch_date: task.expected_launch_date,
+            release_id: task.release_id,
             start_date: task.start_date,
             end_date: task.end_date,
             status: task.status,

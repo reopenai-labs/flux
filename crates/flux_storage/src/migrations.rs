@@ -31,7 +31,79 @@ pub fn migrations() -> Migrations<'static> {
             backfill_inspector_metadata,
         ),
         M::up(include_str!("migrations/017_project_task_space.sql")),
+        M::up_with_hook(
+            include_str!("migrations/018_release_driven_model.sql"),
+            backfill_release_driven_model,
+        ),
     ])
+}
+
+/// Migrates legacy per-task `expected_launch_date` values into matching existing
+/// `project_releases` (never creating new releases) and backfills `completed_at`
+/// for already-done tasks.
+fn backfill_release_driven_model(tx: &Transaction<'_>) -> HookResult {
+    let legacy_tasks = {
+        let mut stmt = tx.prepare(
+            "SELECT id, project_id, expected_launch_date
+             FROM gantt_tasks
+             WHERE expected_launch_date IS NOT NULL
+               AND length(trim(expected_launch_date)) > 0
+             ORDER BY project_id ASC, expected_launch_date ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected.push(row?);
+        }
+        collected
+    };
+
+    // Assign each task to the existing release covering its legacy expected_launch_date:
+    // exact same date first (unreleased before released), otherwise the earliest existing
+    // release with release_date > expected_launch_date. Never create new releases.
+    let mut find_covering_release = tx.prepare(
+        "SELECT id FROM project_releases
+         WHERE project_id = ?1
+           AND release_date IS NOT NULL
+           AND release_date >= ?2
+         ORDER BY release_date ASC, released ASC, id ASC
+         LIMIT 1",
+    )?;
+    let mut bind_task = tx.prepare("UPDATE gantt_tasks SET release_id = ?1 WHERE id = ?2")?;
+
+    for (task_id, project_id, raw_date) in legacy_tasks {
+        let Some(date) = CivilDate::parse_iso(raw_date.trim()) else {
+            continue;
+        };
+        let date_iso = date.format_iso();
+        let matched_id: Option<i64> = match find_covering_release
+            .query_row(rusqlite::params![project_id, &date_iso], |row| row.get(0))
+        {
+            Ok(id) => Some(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(release_id) = matched_id {
+            bind_task.execute(rusqlite::params![release_id, task_id])?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE gantt_tasks
+         SET completed_at = end_date
+         WHERE status = 'done'
+           AND completed_at IS NULL
+           AND length(end_date) = 10
+           AND date(end_date) IS NOT NULL",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Backfills project releases, project members and task descriptions from legacy columns.
@@ -500,12 +572,19 @@ mod tests {
                 (3, "待发布".to_string(), Some("2026-06-01".to_string())),
             ]
         );
-        let duplicate_date = conn.execute(
+        // Migration 018 allows multiple releases on the same date, while keeping
+        // case-insensitive version uniqueness per project.
+        conn.execute(
             "INSERT INTO project_releases (project_id, version, release_date)
              VALUES (1, '2.1.0', '2026-05-01')",
             [],
+        )?;
+        let duplicate_version = conn.execute(
+            "INSERT INTO project_releases (project_id, version, release_date)
+             VALUES (1, '2.1.0', '2026-05-02')",
+            [],
         );
-        assert!(duplicate_date.is_err());
+        assert!(duplicate_version.is_err());
 
         let members: Vec<String> = conn
             .prepare(
@@ -534,6 +613,77 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(links, "[]");
+        Ok(())
+    }
+
+    #[test]
+    fn migration_018_backfills_expected_launch_date_and_completed_at()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut conn = rusqlite::Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        migrations().to_version(&mut conn, 17)?;
+
+        conn.execute(
+            "INSERT INTO projects (id, name, color_hex, sort_order) VALUES (1, 'Alpha', 2451179, 0)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO project_releases (id, project_id, version, release_date, released)
+             VALUES (10, 1, 'v2.0', '2027-04-18', 0)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO project_releases (id, project_id, version, release_date, released)
+             VALUES (11, 1, 'v1.0', '2024-03-15', 1)",
+            [],
+        )?;
+        // Task 1 matches existing v2.0 by exact expected_launch_date.
+        conn.execute(
+            "INSERT INTO gantt_tasks
+                (id, project_id, title, priority, assignees_json, expected_launch_date, start_date, end_date, status, sort_order)
+             VALUES (1, 1, 'Match exact', 'P1', '[]', '2027-04-18', '2027-04-10', '2027-04-18', 'in_progress', 0)",
+            [],
+        )?;
+        // Task 2 falls before v1.0 (2024-03-15) -> assigned to covering release v1.0, no new release created.
+        conn.execute(
+            "INSERT INTO gantt_tasks
+                (id, project_id, title, priority, assignees_json, expected_launch_date, start_date, end_date, status, sort_order)
+             VALUES (2, 1, 'Old done', 'P1', '[]', '2024-03-10', '2024-03-01', '2024-03-09', 'done', 1)",
+            [],
+        )?;
+        // Task 3 is after all existing releases -> stays unassigned (NULL), no new release created.
+        conn.execute(
+            "INSERT INTO gantt_tasks
+                (id, project_id, title, priority, assignees_json, expected_launch_date, start_date, end_date, status, sort_order)
+             VALUES (3, 1, 'Future beyond all', 'P1', '[]', '2027-05-20', '2027-05-10', '2027-05-19', 'pending', 2)",
+            [],
+        )?;
+
+        migrations().to_latest(&mut conn)?;
+
+        let release_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM project_releases", [], |r| r.get(0))?;
+        assert_eq!(release_count, 2);
+
+        let r1: Option<i64> =
+            conn.query_row("SELECT release_id FROM gantt_tasks WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(r1, Some(10));
+
+        let (r2_id, completed_at): (Option<i64>, Option<String>) = conn.query_row(
+            "SELECT release_id, completed_at FROM gantt_tasks WHERE id = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(r2_id, Some(11));
+        assert_eq!(completed_at.as_deref(), Some("2024-03-09"));
+
+        let r3_id: Option<i64> =
+            conn.query_row("SELECT release_id FROM gantt_tasks WHERE id = 3", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(r3_id, None);
         Ok(())
     }
 }

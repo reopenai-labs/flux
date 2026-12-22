@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use flux_core::{
-    CivilDate, MemberStatus, NewProject, Project, ProjectId, ProjectMember, ProjectRelease,
-    ProjectReleaseId, ProjectTaskSummary, UpdateProject,
+    CivilDate, MAX_RELEASE_NOTES_CHARS, MemberStatus, NewProject, Project, ProjectId,
+    ProjectMember, ProjectRelease, ProjectReleaseId, ProjectTaskSummary, TaskId, UpdateProject,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -10,10 +10,32 @@ use crate::{Database, StorageError};
 
 const PROJECT_LIST_SQL: &str = "SELECT id, name, description, color_hex, current_version, task_space_url, sort_order FROM projects ORDER BY sort_order ASC, id ASC";
 const PROJECT_BY_ID_SQL: &str = "SELECT id, name, description, color_hex, current_version, task_space_url, sort_order FROM projects WHERE id = ?1";
-const RELEASE_LIST_BY_PROJECT_SQL: &str = "SELECT id, project_id, version, release_date, released FROM project_releases WHERE project_id = ?1 ORDER BY release_date IS NULL ASC, release_date ASC, id ASC";
-const RELEASE_LIST_ALL_SQL: &str = "SELECT id, project_id, version, release_date, released FROM project_releases ORDER BY project_id ASC, release_date IS NULL ASC, release_date ASC, id ASC";
-const RELEASE_BY_ID_SQL: &str =
-    "SELECT id, project_id, version, release_date, released FROM project_releases WHERE id = ?1";
+const RELEASE_LIST_BY_PROJECT_SQL: &str = "SELECT id, project_id, version, release_date, released, notes FROM project_releases WHERE project_id = ?1 ORDER BY release_date IS NULL ASC, release_date ASC, id ASC";
+const RELEASE_LIST_ALL_SQL: &str = "SELECT id, project_id, version, release_date, released, notes FROM project_releases ORDER BY project_id ASC, release_date IS NULL ASC, release_date ASC, id ASC";
+const RELEASE_BY_ID_SQL: &str = "SELECT id, project_id, version, release_date, released, notes FROM project_releases WHERE id = ?1";
+
+/// How unfinished (`status != 'done'`) tasks bound to a release are handled when publishing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnfinishedReleasePolicy {
+    /// Keep all tasks bound (used when there are no unfinished tasks).
+    KeepBound,
+    /// Move unfinished tasks to an existing unreleased version in the same project.
+    MoveToExisting(ProjectReleaseId),
+    /// Create a new unreleased version and move unfinished tasks to it atomically.
+    MoveToNew {
+        version: String,
+        release_date: Option<CivilDate>,
+    },
+    /// Unbind unfinished tasks (`release_id = NULL`) so they stay in active backlog.
+    Unbind,
+}
+
+/// Result of atomically publishing a project release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishReleaseOutcome {
+    pub published: ProjectRelease,
+    pub created_next: Option<ProjectRelease>,
+}
 
 /// Repository for managing `Project` records, members, and release milestones.
 #[derive(Clone)]
@@ -363,47 +385,45 @@ impl ProjectRepository {
         project_id: ProjectId,
         version: &str,
         release_date: Option<CivilDate>,
+        notes: &str,
     ) -> Result<ProjectRelease, StorageError> {
         let version = normalized_version(version)?;
+        let notes = normalized_release_notes(notes)?;
         self.db.with_transaction(|tx| {
-            let exists: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM projects WHERE id = ?1",
-                params![project_id.as_i64()],
-                |row| row.get(0),
-            )?;
-            if exists == 0 {
-                return Err(StorageError::NotFound(format!(
-                    "project {}",
-                    project_id.as_i64()
-                )));
-            }
-            ensure_release_date_available(tx, project_id, release_date, None)?;
-            let conflict_version: Option<String> = tx
+            insert_release_in_tx(tx, project_id, &version, release_date, &notes)
+        })
+    }
+
+    /// Atomically creates an unreleased version milestone and binds `task_id` to it.
+    pub fn create_release_and_bind_task(
+        &self,
+        project_id: ProjectId,
+        task_id: TaskId,
+        version: &str,
+        release_date: Option<CivilDate>,
+        notes: &str,
+    ) -> Result<ProjectRelease, StorageError> {
+        let version = normalized_version(version)?;
+        let notes = normalized_release_notes(notes)?;
+        self.db.with_transaction(|tx| {
+            let task_owner: Option<i64> = tx
                 .query_row(
-                    "SELECT version FROM project_releases
-                     WHERE project_id = ?1 AND version = ?2 COLLATE NOCASE",
-                    params![project_id.as_i64(), version],
+                    "SELECT project_id FROM gantt_tasks WHERE id = ?1",
+                    params![task_id.as_i64()],
                     |row| row.get(0),
                 )
                 .optional()?;
-            if conflict_version.is_some() {
-                return Err(StorageError::InvalidData(format!(
-                    "版本「{version}」已存在"
-                )));
+            if task_owner != Some(project_id.as_i64()) {
+                return Err(StorageError::NotFound(format!("task {}", task_id.as_i64())));
             }
+            let release = insert_release_in_tx(tx, project_id, &version, release_date, &notes)?;
             tx.execute(
-                "INSERT INTO project_releases (project_id, version, release_date, released)
-                 VALUES (?1, ?2, ?3, 0)",
-                params![
-                    project_id.as_i64(),
-                    version,
-                    release_date.map(CivilDate::format_iso),
-                ],
+                "UPDATE gantt_tasks
+                 SET release_id = ?1, updated_at = unixepoch()
+                 WHERE id = ?2",
+                params![release.id.as_i64(), task_id.as_i64()],
             )?;
-            let id = tx.last_insert_rowid();
-            let mut stmt = tx.prepare_cached(RELEASE_BY_ID_SQL)?;
-            stmt.query_row(params![id], map_release_row)
-                .map_err(StorageError::from)
+            Ok(release)
         })
     }
 
@@ -415,8 +435,10 @@ impl ProjectRepository {
         version: &str,
         release_date: Option<CivilDate>,
         released: bool,
+        notes: &str,
     ) -> Result<ProjectRelease, StorageError> {
         let version = normalized_version(version)?;
+        let notes = normalized_release_notes(notes)?;
         self.db.with_transaction(|tx| {
             let existing: Option<(i64,)> = tx
                 .query_row(
@@ -431,7 +453,11 @@ impl ProjectRepository {
                     release_id.as_i64()
                 )));
             };
-            ensure_release_date_available(tx, project_id, release_date, Some(release_id))?;
+            if was_released == 0 && released {
+                return Err(StorageError::InvalidData(
+                    "请通过发布版本流程标记为已发布".into(),
+                ));
+            }
             let conflict: Option<String> = tx
                 .query_row(
                     "SELECT version FROM project_releases
@@ -447,12 +473,13 @@ impl ProjectRepository {
             }
             tx.execute(
                 "UPDATE project_releases
-                 SET version = ?1, release_date = ?2, released = ?3, updated_at = unixepoch()
-                 WHERE id = ?4 AND project_id = ?5",
+                 SET version = ?1, release_date = ?2, released = ?3, notes = ?4, updated_at = unixepoch()
+                 WHERE id = ?5 AND project_id = ?6",
                 params![
                     version,
                     release_date.map(CivilDate::format_iso),
                     i64::from(released),
+                    notes,
                     release_id.as_i64(),
                     project_id.as_i64(),
                 ],
@@ -496,6 +523,261 @@ impl ProjectRepository {
             Ok(())
         })
     }
+
+    /// Atomically publishes a release, applying `policy` to any truly unfinished
+    /// tasks (still having incomplete pre-release stages), marking all remaining
+    /// bound tasks (ready-to-release / done) as shipped ("已上线"), and syncing
+    /// `projects.current_version`.
+    pub fn publish_release(
+        &self,
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+        policy: &UnfinishedReleasePolicy,
+    ) -> Result<PublishReleaseOutcome, StorageError> {
+        self.db.with_transaction(|tx| {
+            let released_flag: Option<i64> = tx
+                .query_row(
+                    "SELECT released FROM project_releases WHERE id = ?1 AND project_id = ?2",
+                    params![release_id.as_i64(), project_id.as_i64()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match released_flag {
+                None => {
+                    return Err(StorageError::NotFound(format!(
+                        "release {}",
+                        release_id.as_i64()
+                    )));
+                }
+                Some(flag) if flag != 0 => {
+                    return Err(StorageError::InvalidData("该版本已发布".into()));
+                }
+                Some(_) => {}
+            }
+
+            let created_next = apply_unfinished_release_policy(tx, project_id, release_id, policy)?;
+            mark_release_tasks_shipped(tx, project_id, release_id)?;
+
+            tx.execute(
+                "UPDATE project_releases
+                 SET released = 1, updated_at = unixepoch()
+                 WHERE id = ?1 AND project_id = ?2",
+                params![release_id.as_i64(), project_id.as_i64()],
+            )?;
+            recompute_current_version(tx, project_id)?;
+
+            let mut stmt = tx.prepare_cached(RELEASE_BY_ID_SQL)?;
+            let published = stmt.query_row(params![release_id.as_i64()], map_release_row)?;
+            Ok(PublishReleaseOutcome {
+                published,
+                created_next,
+            })
+        })
+    }
+
+    /// Reverts a published release back to unreleased without altering task statuses.
+    pub fn unpublish_release(
+        &self,
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+    ) -> Result<ProjectRelease, StorageError> {
+        self.db.with_transaction(|tx| {
+            let affected = tx.execute(
+                "UPDATE project_releases
+                 SET released = 0, updated_at = unixepoch()
+                 WHERE id = ?1 AND project_id = ?2",
+                params![release_id.as_i64(), project_id.as_i64()],
+            )?;
+            if affected == 0 {
+                return Err(StorageError::NotFound(format!(
+                    "release {}",
+                    release_id.as_i64()
+                )));
+            }
+            recompute_current_version(tx, project_id)?;
+            let mut stmt = tx.prepare_cached(RELEASE_BY_ID_SQL)?;
+            stmt.query_row(params![release_id.as_i64()], map_release_row)
+                .map_err(StorageError::from)
+        })
+    }
+}
+
+const UNFINISHED_PRE_RELEASE_FILTER: &str = "project_id = ?1
+    AND release_id = ?2
+    AND status <> 'done'
+    AND (
+        NOT EXISTS (SELECT 1 FROM task_stages s WHERE s.task_id = gantt_tasks.id)
+        OR EXISTS (
+            SELECT 1 FROM task_stages s
+            WHERE s.task_id = gantt_tasks.id
+              AND s.stage_key <> 'release'
+              AND s.skipped = 0
+              AND s.completed_at IS NULL
+        )
+    )";
+
+fn apply_unfinished_release_policy(
+    tx: &Connection,
+    project_id: ProjectId,
+    release_id: ProjectReleaseId,
+    policy: &UnfinishedReleasePolicy,
+) -> Result<Option<ProjectRelease>, StorageError> {
+    match policy {
+        UnfinishedReleasePolicy::KeepBound => {
+            let sql =
+                format!("SELECT COUNT(*) FROM gantt_tasks WHERE {UNFINISHED_PRE_RELEASE_FILTER}");
+            let unfinished_count: i64 = tx.query_row(
+                &sql,
+                params![project_id.as_i64(), release_id.as_i64()],
+                |row| row.get(0),
+            )?;
+            if unfinished_count > 0 {
+                return Err(StorageError::InvalidData(
+                    "该版本仍有未完成前置阶段的任务，请先选择顺延或取消版本绑定".into(),
+                ));
+            }
+            Ok(None)
+        }
+        UnfinishedReleasePolicy::MoveToExisting(target_id) => {
+            if *target_id == release_id {
+                return Err(StorageError::InvalidData(
+                    "不能将未完成任务顺延到正在发布的同一版本".into(),
+                ));
+            }
+            let target_ok: Option<i64> = tx
+                .query_row(
+                    "SELECT released FROM project_releases WHERE id = ?1 AND project_id = ?2",
+                    params![target_id.as_i64(), project_id.as_i64()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match target_ok {
+                Some(0) => {}
+                Some(_) => {
+                    return Err(StorageError::InvalidData(
+                        "目标顺延版本已发布，请选择未发布版本".into(),
+                    ));
+                }
+                None => {
+                    return Err(StorageError::NotFound(format!(
+                        "release {}",
+                        target_id.as_i64()
+                    )));
+                }
+            }
+            let sql = format!(
+                "UPDATE gantt_tasks
+                 SET release_id = ?3, updated_at = unixepoch()
+                 WHERE {UNFINISHED_PRE_RELEASE_FILTER}"
+            );
+            tx.execute(
+                &sql,
+                params![project_id.as_i64(), release_id.as_i64(), target_id.as_i64()],
+            )?;
+            Ok(None)
+        }
+        UnfinishedReleasePolicy::MoveToNew {
+            version,
+            release_date,
+        } => {
+            let normalized = normalized_version(version)?;
+            let next = insert_release_in_tx(tx, project_id, &normalized, *release_date, "")?;
+            let sql = format!(
+                "UPDATE gantt_tasks
+                 SET release_id = ?3, updated_at = unixepoch()
+                 WHERE {UNFINISHED_PRE_RELEASE_FILTER}"
+            );
+            tx.execute(
+                &sql,
+                params![project_id.as_i64(), release_id.as_i64(), next.id.as_i64()],
+            )?;
+            Ok(Some(next))
+        }
+        UnfinishedReleasePolicy::Unbind => {
+            let sql = format!(
+                "UPDATE gantt_tasks
+                 SET release_id = NULL, updated_at = unixepoch()
+                 WHERE {UNFINISHED_PRE_RELEASE_FILTER}"
+            );
+            tx.execute(&sql, params![project_id.as_i64(), release_id.as_i64()])?;
+            Ok(None)
+        }
+    }
+}
+
+fn mark_release_tasks_shipped(
+    tx: &Connection,
+    project_id: ProjectId,
+    release_id: ProjectReleaseId,
+) -> Result<(), StorageError> {
+    let now = flux_core::now_unix_seconds();
+    let today_iso = flux_core::date_from_unix(now).format_iso();
+    let ready_task_ids: Vec<i64> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id FROM gantt_tasks
+             WHERE project_id = ?1
+               AND release_id = ?2
+               AND status <> 'done'
+               AND EXISTS (SELECT 1 FROM task_stages s WHERE s.task_id = gantt_tasks.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_stages s
+                   WHERE s.task_id = gantt_tasks.id
+                     AND s.stage_key <> 'release'
+                     AND s.skipped = 0
+                     AND s.completed_at IS NULL
+               )",
+        )?;
+        stmt.query_map(params![project_id.as_i64(), release_id.as_i64()], |row| {
+            row.get(0)
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    if ready_task_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut update_stage = tx.prepare_cached(
+        "UPDATE task_stages
+         SET started_at = COALESCE(started_at, ?1),
+             completed_at = COALESCE(completed_at, MAX(COALESCE(started_at, ?1), ?1))
+         WHERE task_id = ?2 AND stage_key = 'release' AND skipped = 0",
+    )?;
+    let mut query_stage_completed = tx.prepare_cached(
+        "SELECT completed_at FROM task_stages
+         WHERE task_id = ?1 AND stage_key = 'release' AND skipped = 0",
+    )?;
+    let mut upsert_milestone = tx.prepare_cached(
+        "INSERT INTO task_milestones (task_id, key, planned_date, actual_at)
+         VALUES (?1, 'release', NULL, ?2)
+         ON CONFLICT(task_id, key) DO UPDATE
+         SET actual_at = COALESCE(task_milestones.actual_at, excluded.actual_at)",
+    )?;
+    let mut update_task = tx.prepare_cached(
+        "UPDATE gantt_tasks
+         SET status = 'done',
+             completed_at = COALESCE(completed_at, ?1),
+             start_date = MIN(start_date, ?1),
+             updated_at = ?2
+         WHERE id = ?3",
+    )?;
+
+    for task_id in ready_task_ids {
+        update_stage.execute(params![now, task_id])?;
+        let actual_at: i64 = query_stage_completed
+            .query_row(params![task_id], |row| row.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten()
+            .unwrap_or(now);
+        upsert_milestone.execute(params![task_id, actual_at])?;
+        let completed_iso = flux_core::date_from_unix(actual_at).format_iso();
+        let effective_iso = if completed_iso.as_str() < today_iso.as_str() {
+            &today_iso
+        } else {
+            &completed_iso
+        };
+        update_task.execute(params![effective_iso, now, task_id])?;
+    }
+    Ok(())
 }
 
 /// Inserts an active project member only when no existing row matches (preserves departed status).
@@ -544,31 +826,61 @@ fn normalized_version(raw: &str) -> Result<String, StorageError> {
     Ok(trimmed.to_string())
 }
 
-fn ensure_release_date_available(
+fn normalized_release_notes(raw: &str) -> Result<String, StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_RELEASE_NOTES_CHARS {
+        return Err(StorageError::InvalidData(format!(
+            "版本说明不能超过 {MAX_RELEASE_NOTES_CHARS} 个字符"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn insert_release_in_tx(
     conn: &Connection,
     project_id: ProjectId,
+    version: &str,
     release_date: Option<CivilDate>,
-    exclude: Option<ProjectReleaseId>,
-) -> Result<(), StorageError> {
-    let Some(date) = release_date else {
-        return Ok(());
-    };
-    let exclude_raw = exclude.map_or(-1, ProjectReleaseId::as_i64);
-    let existing: Option<String> = conn
+    notes: &str,
+) -> Result<ProjectRelease, StorageError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM projects WHERE id = ?1",
+        params![project_id.as_i64()],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        return Err(StorageError::NotFound(format!(
+            "project {}",
+            project_id.as_i64()
+        )));
+    }
+    let conflict_version: Option<String> = conn
         .query_row(
             "SELECT version FROM project_releases
-             WHERE project_id = ?1 AND release_date = ?2 AND id <> ?3
-             LIMIT 1",
-            params![project_id.as_i64(), date.format_iso(), exclude_raw],
+             WHERE project_id = ?1 AND version = ?2 COLLATE NOCASE",
+            params![project_id.as_i64(), version],
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(version) = existing {
+    if let Some(conflict) = conflict_version {
         return Err(StorageError::InvalidData(format!(
-            "该日期已被版本「{version}」占用，同一项目不支持同日多版本"
+            "版本「{conflict}」已存在"
         )));
     }
-    Ok(())
+    conn.execute(
+        "INSERT INTO project_releases (project_id, version, release_date, released, notes)
+         VALUES (?1, ?2, ?3, 0, ?4)",
+        params![
+            project_id.as_i64(),
+            version,
+            release_date.map(CivilDate::format_iso),
+            notes,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    let mut stmt = conn.prepare_cached(RELEASE_BY_ID_SQL)?;
+    stmt.query_row(params![id], map_release_row)
+        .map_err(StorageError::from)
 }
 
 fn recompute_current_version(conn: &Connection, project_id: ProjectId) -> Result<(), StorageError> {
@@ -733,6 +1045,7 @@ fn map_release_row(row: &Row<'_>) -> rusqlite::Result<ProjectRelease> {
         version: row.get(2)?,
         release_date,
         released: released_raw != 0,
+        notes: row.get(5)?,
     })
 }
 
@@ -845,7 +1158,7 @@ mod tests {
             title: "T".into(),
             priority: flux_core::TaskPriority::P1,
             assignees: vec!["Alice".into(), "Bob".into()],
-            expected_launch_date: None,
+            release_id: None,
             start_date: flux_core::CivilDate::from_epoch_days(20_000),
             end_date: flux_core::CivilDate::from_epoch_days(20_002),
             status: flux_core::TaskStatus::Pending,
@@ -887,10 +1200,11 @@ mod tests {
     }
 
     #[test]
-    fn releases_enforce_unique_date_and_sync_current_version()
+    fn releases_allow_same_day_enforce_unique_version_and_sync_current_version()
     -> Result<(), Box<dyn std::error::Error>> {
         let db = Database::open_in_memory()?;
-        let repo = ProjectRepository::new(db);
+        let repo = ProjectRepository::new(db.clone());
+        let task_repo = crate::TaskRepository::new(db);
         let project = repo.create(&NewProject {
             name: "Releases".into(),
             description: String::new(),
@@ -899,19 +1213,71 @@ mod tests {
         })?;
         let day_a = CivilDate::parse_iso("2026-12-20").ok_or("date")?;
         let day_b = CivilDate::parse_iso("2026-12-25").ok_or("date")?;
-        let r1 = repo.create_release(project.id, "1.0.0", Some(day_a))?;
-        let r2 = repo.create_release(project.id, "1.1.0", Some(day_b))?;
+        let r1 = repo.create_release(project.id, "1.0.0", Some(day_a), "主版本")?;
+        assert_eq!(r1.notes, "主版本");
+        let r2 = repo.create_release(project.id, "1.1.0", Some(day_b), "")?;
+        // Same-day multi-release is allowed (e.g. main release + hotfix).
+        let r1_hotfix = repo.create_release(project.id, "1.0.1", Some(day_a), "热修")?;
+        assert_eq!(r1_hotfix.release_date, Some(day_a));
+        // Case-insensitive duplicate version within the same project is rejected.
         assert!(
-            repo.create_release(project.id, "1.2.0", Some(day_a))
+            repo.create_release(project.id, " 1.0.0 ", Some(day_b), "")
                 .is_err()
         );
         // Undated drafts do not collide.
-        let draft_a = repo.create_release(project.id, "2.0.0-rc1", None)?;
-        let draft_b = repo.create_release(project.id, "2.0.0-rc2", None)?;
+        let draft_a = repo.create_release(project.id, "2.0.0-rc1", None, "")?;
+        let draft_b = repo.create_release(project.id, "2.0.0-rc2", None, "")?;
         assert_ne!(draft_a.id, draft_b.id);
 
-        let r1 = repo.update_release(project.id, r1.id, "1.0.0", Some(day_a), true)?;
+        // Atomic create-and-bind task.
+        let task = task_repo.create(&flux_core::NewTask {
+            project_id: project.id,
+            title: "Hotfix".into(),
+            priority: flux_core::TaskPriority::P0,
+            assignees: Vec::new(),
+            release_id: None,
+            start_date: day_a,
+            end_date: day_a,
+            status: flux_core::TaskStatus::Pending,
+        })?;
+        let bound = repo.create_release_and_bind_task(
+            project.id,
+            task.id,
+            "1.0.2",
+            Some(day_a),
+            "紧急修复",
+        )?;
+        let reloaded_task = task_repo
+            .list_by_project(project.id)?
+            .into_iter()
+            .find(|item| item.id == task.id)
+            .ok_or("task")?;
+        assert_eq!(reloaded_task.release_id, Some(bound.id));
+
+        // Direct update_release cannot bypass publish_release to mark released=true.
+        assert!(
+            repo.update_release(project.id, r1.id, "1.0.0", Some(day_a), true, "已上线")
+                .is_err()
+        );
+        let r1 = repo.update_release(project.id, r1.id, "1.0.0", Some(day_a), false, "已上线")?;
+        assert_eq!(r1.notes, "已上线");
+        let r1 = repo
+            .publish_release(
+                project.id,
+                r1.id,
+                &super::UnfinishedReleasePolicy::KeepBound,
+            )?
+            .published;
         assert!(r1.released);
+        // Publishing an already-published release is rejected.
+        assert!(
+            repo.publish_release(
+                project.id,
+                r1.id,
+                &super::UnfinishedReleasePolicy::KeepBound
+            )
+            .is_err()
+        );
         let project_row = repo
             .list()?
             .into_iter()
@@ -919,7 +1285,11 @@ mod tests {
             .ok_or("project")?;
         assert_eq!(project_row.current_version, "1.0.0");
 
-        let _ = repo.update_release(project.id, r2.id, "1.1.0", Some(day_b), true)?;
+        let _ = repo.publish_release(
+            project.id,
+            r2.id,
+            &super::UnfinishedReleasePolicy::KeepBound,
+        )?;
         let project_row = repo
             .list()?
             .into_iter()
@@ -934,6 +1304,128 @@ mod tests {
             .find(|item| item.id == project.id)
             .ok_or("project")?;
         assert_eq!(project_row.current_version, "1.0.0");
+
+        // Deleting a bound release sets task.release_id to NULL.
+        repo.delete_release(project.id, bound.id)?;
+        let unbound_task = task_repo
+            .list_by_project(project.id)?
+            .into_iter()
+            .find(|item| item.id == task.id)
+            .ok_or("task")?;
+        assert_eq!(unbound_task.release_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn publish_release_handles_unfinished_policies_and_unpublish_is_reversible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let repo = ProjectRepository::new(db.clone());
+        let task_repo = crate::TaskRepository::new(db);
+        let project = repo.create(&NewProject {
+            name: "PublishFlow".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[0],
+            current_version: String::new(),
+        })?;
+        let day_a = CivilDate::parse_iso("2026-04-18").ok_or("date")?;
+        let day_b = CivilDate::parse_iso("2026-04-28").ok_or("date")?;
+        let v1 = repo.create_release(project.id, "v2.4", Some(day_a), "")?;
+        let ready = task_repo.create(&flux_core::NewTask {
+            project_id: project.id,
+            title: "Ready to ship".into(),
+            priority: flux_core::TaskPriority::P1,
+            assignees: Vec::new(),
+            release_id: Some(v1.id),
+            start_date: day_a.add_days(-5),
+            end_date: day_a,
+            status: flux_core::TaskStatus::Pending,
+        })?;
+        // Advance all pre-release stages so `ready` sits at Release ("待上线").
+        for stage in &ready.stages {
+            if stage.stage_key != flux_core::StageKey::Release {
+                task_repo.apply_stage_action(
+                    ready.id,
+                    &flux_core::StageAction::Delete { stage_id: stage.id },
+                    100,
+                )?;
+            }
+        }
+        let ready_before = task_repo
+            .list_by_project(project.id)?
+            .into_iter()
+            .find(|t| t.id == ready.id)
+            .ok_or("ready task")?;
+        assert!(ready_before.is_ready_for_release());
+        assert_eq!(ready_before.stage_display_label(), "待上线");
+
+        let unfinished = task_repo.create(&flux_core::NewTask {
+            project_id: project.id,
+            title: "Still coding".into(),
+            priority: flux_core::TaskPriority::P1,
+            assignees: Vec::new(),
+            release_id: Some(v1.id),
+            start_date: day_a.add_days(-3),
+            end_date: day_a,
+            status: flux_core::TaskStatus::Pending,
+        })?;
+
+        // Publish with MoveToNew atomically creates v2.5, moves the unfinished task,
+        // and automatically marks the ready-to-release task as 已上线 (Done).
+        let outcome = repo.publish_release(
+            project.id,
+            v1.id,
+            &super::UnfinishedReleasePolicy::MoveToNew {
+                version: "v2.5".into(),
+                release_date: Some(day_b),
+            },
+        )?;
+        assert!(outcome.published.released);
+        let v2 = outcome.created_next.ok_or("next release created")?;
+        assert_eq!(v2.version, "v2.5");
+        let shipped = task_repo
+            .list_by_project(project.id)?
+            .into_iter()
+            .find(|t| t.id == ready.id)
+            .ok_or("shipped task")?;
+        assert_eq!(shipped.release_id, Some(v1.id));
+        assert_eq!(shipped.status, flux_core::TaskStatus::Done);
+        assert_eq!(shipped.stage_display_label(), "已上线");
+        assert!(shipped.completed_at.is_some());
+
+        let moved = task_repo
+            .list_by_project(project.id)?
+            .into_iter()
+            .find(|t| t.id == unfinished.id)
+            .ok_or("task")?;
+        assert_eq!(moved.release_id, Some(v2.id));
+        let proj = repo
+            .list()?
+            .into_iter()
+            .find(|p| p.id == project.id)
+            .ok_or("project")?;
+        assert_eq!(proj.current_version, "v2.4");
+
+        // Unpublish reverts released=false and clears current_version without altering tasks.
+        let reverted = repo.unpublish_release(project.id, v1.id)?;
+        assert!(!reverted.released);
+        let proj_after = repo
+            .list()?
+            .into_iter()
+            .find(|p| p.id == project.id)
+            .ok_or("project")?;
+        assert_eq!(proj_after.current_version, "");
+
+        // Publish v2.5 with Unbind clears release_id on unfinished tasks.
+        let outcome2 =
+            repo.publish_release(project.id, v2.id, &super::UnfinishedReleasePolicy::Unbind)?;
+        assert!(outcome2.published.released);
+        let unbound = task_repo
+            .list_by_project(project.id)?
+            .into_iter()
+            .find(|t| t.id == unfinished.id)
+            .ok_or("task")?;
+        assert_eq!(unbound.release_id, None);
         Ok(())
     }
 }

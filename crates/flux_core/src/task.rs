@@ -1,4 +1,6 @@
-use crate::{CivilDate, ProjectId, StageId, TaskMilestone, TaskStage};
+use crate::{
+    CivilDate, ProjectId, ProjectRelease, ProjectReleaseId, StageId, TaskMilestone, TaskStage,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -380,7 +382,7 @@ pub struct TaskPatch {
     pub title: Option<String>,
     pub priority: Option<TaskPriority>,
     pub assignees: Option<Vec<String>>,
-    pub expected_launch_date: Option<Option<CivilDate>>,
+    pub release_id: Option<Option<ProjectReleaseId>>,
     pub start_date: Option<CivilDate>,
     pub end_date: Option<CivilDate>,
     pub description: Option<String>,
@@ -395,7 +397,7 @@ pub struct TaskFieldSlice {
     pub assignees: Vec<String>,
     pub start_date: CivilDate,
     pub end_date: CivilDate,
-    pub expected_launch_date: Option<CivilDate>,
+    pub release_id: Option<ProjectReleaseId>,
     pub stage_planned_ends: Vec<(StageId, Option<CivilDate>)>,
 }
 
@@ -408,7 +410,7 @@ impl TaskFieldSlice {
             assignees: task.assignees.clone(),
             start_date: task.start_date,
             end_date: task.end_date,
-            expected_launch_date: task.expected_launch_date,
+            release_id: task.release_id,
             stage_planned_ends: task
                 .stages
                 .iter()
@@ -426,7 +428,10 @@ pub struct Task {
     pub title: String,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    pub expected_launch_date: Option<CivilDate>,
+    /// Assigned project release version (`None` means unassigned / backlog).
+    pub release_id: Option<ProjectReleaseId>,
+    /// Calendar date when the task entered `TaskStatus::Done` (cleared if reopened).
+    pub completed_at: Option<CivilDate>,
     pub start_date: CivilDate,
     pub end_date: CivilDate,
     pub status: TaskStatus,
@@ -456,10 +461,83 @@ impl Task {
         calendar.workdays_inclusive(self.start_date, end, scope)
     }
 
-    /// Returns `true` when the scheduled end date exceeds the expected launch date.
-    pub fn is_launch_at_risk(&self) -> bool {
-        self.expected_launch_date
-            .is_some_and(|launch| self.end_date > launch && self.status != TaskStatus::Done)
+    /// Returns the number of calendar days by which an unfinished task's schedule
+    /// exceeds its assigned release date, or `None` when on time / done / undated.
+    pub fn release_overdue_days(&self, release_date: Option<CivilDate>) -> Option<i64> {
+        if self.status == TaskStatus::Done {
+            return None;
+        }
+        let date = release_date?;
+        let overdue = date.days_between(self.end_date);
+        (overdue > 0).then_some(overdue)
+    }
+
+    /// Returns `true` when an unfinished task's scheduled end exceeds its release date.
+    pub fn is_release_overdue(&self, release_date: Option<CivilDate>) -> bool {
+        self.release_overdue_days(release_date).is_some()
+    }
+
+    /// Classifies this task into `Active`, `CoolingOff` (7 days), or `Historical`.
+    pub fn lifecycle_tier(
+        &self,
+        releases: &[ProjectRelease],
+        today: CivilDate,
+    ) -> TaskLifecycleTier {
+        if self.status != TaskStatus::Done {
+            return TaskLifecycleTier::Active;
+        }
+        if self.release_id.is_some_and(|rid| {
+            releases
+                .iter()
+                .any(|release| release.id == rid && release.released)
+        }) {
+            return TaskLifecycleTier::Historical;
+        }
+        let completed = self.completed_at.unwrap_or(self.end_date);
+        if completed.days_between(today) >= COOLING_OFF_DAYS {
+            TaskLifecycleTier::Historical
+        } else {
+            TaskLifecycleTier::CoolingOff
+        }
+    }
+}
+
+/// Number of calendar days a completed task stays in the active workspace
+/// (cooling off) before settling into the historical layer.
+pub const COOLING_OFF_DAYS: i64 = 7;
+
+/// Three-tier task lifecycle layer driving viewport-based timeline history evolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskLifecycleTier {
+    /// Unfinished task (always stays in the active workspace).
+    Active,
+    /// Completed within the last 7 days and not bound to a published release.
+    CoolingOff,
+    /// Completed at least 7 days ago or bound to a published release.
+    Historical,
+}
+
+/// Computes the collective lifecycle tier of a [`TaskGroup`] from its member tasks:
+/// - Any `Active` member keeps the whole group in `Active`.
+/// - Otherwise any `CoolingOff` member keeps the whole group in `CoolingOff`.
+/// - Only when all members are `Historical` does the group settle into `Historical`.
+pub fn group_lifecycle_tier(
+    tasks: &[&Task],
+    releases: &[ProjectRelease],
+    today: CivilDate,
+) -> TaskLifecycleTier {
+    let mut has_cooling_off = false;
+    for task in tasks {
+        match task.lifecycle_tier(releases, today) {
+            TaskLifecycleTier::Active => return TaskLifecycleTier::Active,
+            TaskLifecycleTier::CoolingOff => has_cooling_off = true,
+            TaskLifecycleTier::Historical => {}
+        }
+    }
+    if has_cooling_off {
+        TaskLifecycleTier::CoolingOff
+    } else {
+        TaskLifecycleTier::Historical
     }
 }
 
@@ -470,7 +548,7 @@ pub struct NewTask {
     pub title: String,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    pub expected_launch_date: Option<CivilDate>,
+    pub release_id: Option<ProjectReleaseId>,
     pub start_date: CivilDate,
     pub end_date: CivilDate,
     pub status: TaskStatus,
@@ -609,5 +687,89 @@ mod tests {
         for status in TaskStatus::ALL {
             assert_eq!(TaskStatus::parse(status.as_str()), Some(status));
         }
+    }
+
+    #[test]
+    fn lifecycle_tier_and_group_rules_match_prd_truth_table() {
+        use super::{
+            CivilDate, ProjectId, ProjectRelease, ProjectReleaseId, Task, TaskId,
+            TaskLifecycleTier, group_lifecycle_tier,
+        };
+
+        let today = CivilDate::from_epoch_days(20_100);
+        let make =
+            |id: i64, status: TaskStatus, completed_at: Option<CivilDate>, rid: Option<i64>| Task {
+                id: TaskId(id),
+                project_id: ProjectId(1),
+                title: format!("T{id}"),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                release_id: rid.map(ProjectReleaseId),
+                completed_at,
+                start_date: today.add_days(-10),
+                end_date: today.add_days(-2),
+                status,
+                sort_order: id,
+                group_id: None,
+                stages: Vec::new(),
+                milestones: Vec::new(),
+                description: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
+            };
+        let releases = vec![
+            ProjectRelease {
+                id: ProjectReleaseId(1),
+                project_id: ProjectId(1),
+                version: "v1.0".into(),
+                release_date: Some(today.add_days(-1)),
+                released: true,
+                notes: String::new(),
+            },
+            ProjectRelease {
+                id: ProjectReleaseId(2),
+                project_id: ProjectId(1),
+                version: "v1.1".into(),
+                release_date: Some(today.add_days(5)),
+                released: false,
+                notes: String::new(),
+            },
+        ];
+
+        let active = make(1, TaskStatus::InProgress, None, Some(2));
+        let cooling = make(2, TaskStatus::Done, Some(today.add_days(-3)), Some(2));
+        let old_done = make(3, TaskStatus::Done, Some(today.add_days(-7)), Some(2));
+        let shipped = make(4, TaskStatus::Done, Some(today), Some(1));
+
+        assert_eq!(
+            active.lifecycle_tier(&releases, today),
+            TaskLifecycleTier::Active
+        );
+        assert_eq!(
+            cooling.lifecycle_tier(&releases, today),
+            TaskLifecycleTier::CoolingOff
+        );
+        assert_eq!(
+            old_done.lifecycle_tier(&releases, today),
+            TaskLifecycleTier::Historical
+        );
+        assert_eq!(
+            shipped.lifecycle_tier(&releases, today),
+            TaskLifecycleTier::Historical
+        );
+
+        // Group rules: any Active -> Active; all Done + any CoolingOff -> CoolingOff; all Historical -> Historical.
+        assert_eq!(
+            group_lifecycle_tier(&[&active, &old_done], &releases, today),
+            TaskLifecycleTier::Active
+        );
+        assert_eq!(
+            group_lifecycle_tier(&[&cooling, &old_done], &releases, today),
+            TaskLifecycleTier::CoolingOff
+        );
+        assert_eq!(
+            group_lifecycle_tier(&[&old_done, &shipped], &releases, today),
+            TaskLifecycleTier::Historical
+        );
     }
 }

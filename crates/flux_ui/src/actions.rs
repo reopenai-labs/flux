@@ -12,6 +12,7 @@ actions!(
         NewTaskAction,
         ToggleSidebar,
         ToggleProjectInspector,
+        ToggleReleasesInspector,
         ToggleTaskInspector,
         ToggleCalendarOnly,
         AutoFitColumns,
@@ -141,6 +142,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         editable: true,
     },
     ShortcutSpec {
+        id: "toggle_releases_inspector",
+        category: "视图",
+        label: "切换版本管理面板",
+        default_key: "cmd-shift-r",
+        editable: true,
+    },
+    ShortcutSpec {
         id: "toggle_task_inspector",
         category: "视图",
         label: "切换任务详情面板",
@@ -256,6 +264,11 @@ pub fn register_keybindings(cx: &mut App, overrides: &BTreeMap<String, String>) 
             None,
         ),
         KeyBinding::new(
+            key("toggle_releases_inspector", "cmd-shift-r"),
+            ToggleReleasesInspector,
+            None,
+        ),
+        KeyBinding::new(
             key("toggle_task_inspector", "cmd-shift-i"),
             ToggleTaskInspector,
             None,
@@ -331,6 +344,7 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
             items: vec![
                 MenuItem::action("切换侧边栏", ToggleSidebar),
                 MenuItem::action("切换项目详情面板", ToggleProjectInspector),
+                MenuItem::action("切换版本管理面板", ToggleReleasesInspector),
                 MenuItem::action("切换任务详情面板", ToggleTaskInspector),
                 MenuItem::action("仅日历视图", ToggleCalendarOnly),
                 MenuItem::action("自动适应列宽", AutoFitColumns),
@@ -346,7 +360,7 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
                         MenuItem::action(col_label(1, "优先级"), ToggleColPriority),
                         MenuItem::action(col_label(2, "负责人"), ToggleColAssignee),
                         MenuItem::action(col_label(3, "当前阶段"), ToggleColStage),
-                        MenuItem::action(col_label(4, "预计上线"), ToggleColExpectedLaunch),
+                        MenuItem::action(col_label(4, "版本"), ToggleColExpectedLaunch),
                         MenuItem::action(col_label(5, "开始日期"), ToggleColStartDate),
                         MenuItem::action(col_label(6, "结束日期"), ToggleColEndDate),
                     ],

@@ -99,22 +99,8 @@ pub(crate) fn apply_patch_to_task(task: &Task, patch: &TaskPatch) -> Task {
     if let Some(assignees) = &patch.assignees {
         next.assignees = normalize_assignees(assignees);
     }
-    if let Some(expected) = patch.expected_launch_date {
-        next.expected_launch_date = expected;
-        if let Some(milestone) = next
-            .milestones
-            .iter_mut()
-            .find(|milestone| milestone.key == flux_core::MilestoneKey::Release)
-        {
-            milestone.planned_date = expected;
-        } else {
-            next.milestones.push(flux_core::TaskMilestone {
-                task_id: next.id,
-                key: flux_core::MilestoneKey::Release,
-                planned_date: expected,
-                actual_at: None,
-            });
-        }
+    if let Some(release_id) = patch.release_id {
+        next.release_id = release_id;
     }
     if let Some(start) = patch.start_date {
         next.start_date = start;

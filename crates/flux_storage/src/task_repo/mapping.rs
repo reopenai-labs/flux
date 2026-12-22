@@ -5,6 +5,7 @@ use crate::StorageError;
 use flux_core::CivilDate;
 use flux_core::MilestoneKey;
 use flux_core::ProjectId;
+use flux_core::ProjectReleaseId;
 use flux_core::StageId;
 use flux_core::StageKey;
 use flux_core::Task;
@@ -94,39 +95,39 @@ pub(super) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     let assignees_raw: String = row.get(4)?;
     let assignees = parse_json_list(&assignees_raw, 4, "assignees_json")?;
 
-    let expected_launch_raw: Option<String> = row.get(5)?;
-    let expected_launch_date =
-        parse_optional_date(expected_launch_raw.as_deref(), 5, "expected_launch_date")?;
+    let release_id_raw: Option<i64> = row.get(5)?;
+    let completed_at_raw: Option<String> = row.get(6)?;
+    let completed_at = parse_optional_date(completed_at_raw.as_deref(), 6, "completed_at")?;
 
-    let start_str: String = row.get(6)?;
-    let end_str: String = row.get(7)?;
+    let start_str: String = row.get(7)?;
+    let end_str: String = row.get(8)?;
     let start_date = CivilDate::parse_iso(&start_str).ok_or_else(|| {
         conversion_error(
-            6,
+            7,
             rusqlite::types::Type::Text,
             format!("invalid start_date `{start_str}`"),
         )
     })?;
     let end_date = CivilDate::parse_iso(&end_str).ok_or_else(|| {
         conversion_error(
-            7,
+            8,
             rusqlite::types::Type::Text,
             format!("invalid end_date `{end_str}`"),
         )
     })?;
 
-    let status_raw: String = row.get(8)?;
+    let status_raw: String = row.get(9)?;
     let status = TaskStatus::parse(&status_raw).ok_or_else(|| {
         conversion_error(
-            8,
+            9,
             rusqlite::types::Type::Text,
             format!("invalid status `{status_raw}`"),
         )
     })?;
 
-    let group_id_raw: Option<i64> = row.get(10)?;
-    let description: String = row.get(11)?;
-    let links_raw: String = row.get(12)?;
+    let group_id_raw: Option<i64> = row.get(11)?;
+    let description: String = row.get(12)?;
+    let links_raw: String = row.get(13)?;
     let (links, links_raw_corrupted) = match serde_json::from_str::<Vec<TaskLink>>(&links_raw) {
         Ok(links) => (links, None),
         Err(err) => {
@@ -145,11 +146,12 @@ pub(super) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         title: row.get(2)?,
         priority,
         assignees,
-        expected_launch_date,
+        release_id: release_id_raw.map(ProjectReleaseId),
+        completed_at,
         start_date,
         end_date,
         status,
-        sort_order: row.get(9)?,
+        sort_order: row.get(10)?,
         group_id: group_id_raw.map(TaskGroupId),
         stages: Vec::new(),
         milestones: Vec::new(),

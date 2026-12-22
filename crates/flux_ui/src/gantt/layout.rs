@@ -1,13 +1,13 @@
 use crate::Theme;
 use crate::workspace::WorkspaceView;
 use flux_core::{
-    CalendarSpan, CivilDate, DayKind, Project, ProjectRelease, Task, TaskGroup, TaskId,
-    WorkdayOverride,
+    CalendarSpan, CivilDate, DayKind, Project, ProjectRelease, ProjectReleaseId, Task, TaskGroup,
+    TaskId, TaskLifecycleTier, WorkdayOverride, group_lifecycle_tier,
 };
 use gpui::{
     Context, FontWeight, Hsla, IntoElement, Render, SharedString, Window, div, prelude::*, px, rgb,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const INSPECTOR_RAIL_WIDTH: f32 = 36.0;
 pub(crate) const INSPECTOR_DRAWER_WIDTH: f32 = 340.0;
@@ -29,11 +29,21 @@ pub(super) const HEADER_HEIGHT: f32 = 46.0;
 
 pub(super) const ROW_HEIGHT: f32 = 40.0;
 
+pub(super) const HISTORY_DIVIDER_HEIGHT: f32 = 26.0;
+
+pub(super) const HISTORY_RELEASE_HEADER_HEIGHT: f32 = 26.0;
+
+pub(super) const HISTORY_ANCHOR_BAR_HEIGHT: f32 = 32.0;
+
+pub(super) const HISTORY_BUFFER_DAYS: i64 = 0;
+
+pub(super) const HISTORY_EVICT_DAYS: i64 = 3;
+
 pub(super) const GROUP_HEADER_HEIGHT: f32 = 28.0;
 
 pub(super) const GROUP_MARGIN_Y: f32 = 5.0;
 
-pub(super) const MILESTONE_TRACK_HEIGHT: f32 = 20.0;
+pub(super) const MILESTONE_TRACK_HEIGHT: f32 = 24.0;
 
 /// Height of the bottom holiday calendar track.
 pub(super) const CALENDAR_TRACK_HEIGHT: f32 = 26.0;
@@ -59,8 +69,10 @@ pub(super) const EXPECTED_NEAR_DAYS: i64 = 3;
 
 #[derive(Clone)]
 pub(super) struct ProjectReleaseMilestone {
+    pub(super) id: ProjectReleaseId,
     pub(super) date: CivilDate,
     pub(super) label: SharedString,
+    pub(super) released: bool,
 }
 
 pub(super) const COLUMN_HEADERS: [&str; 8] = [
@@ -68,7 +80,7 @@ pub(super) const COLUMN_HEADERS: [&str; 8] = [
     "优先级",
     "负责人",
     "当前阶段",
-    "预计上线",
+    "版本",
     "开始日期",
     "结束日期",
     "备注",
@@ -156,22 +168,35 @@ impl Render for DragColumnPreview {
     }
 }
 
-pub(super) enum VisualBlock<'a> {
+pub(crate) enum VisualBlock<'a> {
     Solo(&'a Task),
     Group {
         group: &'a TaskGroup,
         tasks: Vec<&'a Task>,
     },
+    /// Light divider separating active/cooling-off work from historical tasks in viewport.
+    HistoryDivider {
+        count: usize,
+    },
+    /// Lightweight release chapter header grouping historical tasks by release version.
+    HistoryReleaseHeader {
+        release_id: Option<ProjectReleaseId>,
+        version: SharedString,
+        release_date: Option<CivilDate>,
+        count: usize,
+    },
 }
 
-pub(super) fn build_visual_blocks<'a>(
+pub(crate) fn build_visual_blocks<'a>(
     tasks: &[&'a Task],
     groups: &'a [TaskGroup],
 ) -> Vec<VisualBlock<'a>> {
-    let mut blocks: Vec<VisualBlock<'a>> = Vec::new();
+    let group_map: std::collections::HashMap<flux_core::TaskGroupId, &'a TaskGroup> =
+        groups.iter().map(|g| (g.id, g)).collect();
+    let mut blocks: Vec<VisualBlock<'a>> = Vec::with_capacity(tasks.len());
     for &task in tasks {
         if let Some(gid) = task.group_id
-            && let Some(group) = groups.iter().find(|g| g.id == gid)
+            && let Some(&group) = group_map.get(&gid)
         {
             if let Some(VisualBlock::Group {
                 group: existing,
@@ -197,20 +222,16 @@ pub(super) fn group_box_height(task_count: usize) -> f32 {
     GROUP_HEADER_HEIGHT + f32_from_usize(task_count) * ROW_HEIGHT
 }
 
-pub(super) fn blocks_total_height(blocks: &[VisualBlock<'_>], blank_rows: usize) -> f32 {
-    let content: f32 = blocks
-        .iter()
-        .map(|block| match block {
-            VisualBlock::Solo(_) => ROW_HEIGHT,
-            VisualBlock::Group { tasks, .. } => {
-                group_box_height(tasks.len()) + GROUP_MARGIN_Y * 2.0
-            }
-        })
-        .sum();
+pub(crate) fn blocks_total_height(blocks: &[VisualBlock<'_>], blank_rows: usize) -> f32 {
+    let content: f32 = blocks.iter().map(visual_block_outer_height).sum();
     content + f32_from_usize(blank_rows) * ROW_HEIGHT
 }
 
-pub(super) const HORIZONTAL_OVERSCAN_DAYS: usize = 7;
+pub(crate) fn blocks_total_height_for_workspace(blocks: &[VisualBlock<'_>]) -> f32 {
+    blocks_total_height(blocks, 0)
+}
+
+pub(super) const HORIZONTAL_OVERSCAN_DAYS: usize = 2;
 
 pub(super) const VERTICAL_OVERSCAN_PX: f32 = 400.0;
 
@@ -218,7 +239,457 @@ pub(super) fn visual_block_outer_height(block: &VisualBlock<'_>) -> f32 {
     match block {
         VisualBlock::Solo(_) => ROW_HEIGHT,
         VisualBlock::Group { tasks, .. } => group_box_height(tasks.len()) + GROUP_MARGIN_Y * 2.0,
+        VisualBlock::HistoryDivider { .. } => HISTORY_DIVIDER_HEIGHT,
+        VisualBlock::HistoryReleaseHeader { .. } => HISTORY_RELEASE_HEADER_HEIGHT,
     }
+}
+
+/// Cache key for skipping per-frame historical release grouping/sorting during 120Hz scrolling.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PartitionCacheKey {
+    pub(crate) view_start: CivilDate,
+    pub(crate) view_end: CivilDate,
+    pub(crate) today: CivilDate,
+    pub(crate) tasks_version: u64,
+    pub(crate) filter_version: u64,
+    pub(crate) releases_hash: u64,
+    pub(crate) filters_active: bool,
+    pub(crate) dragged_task_id: Option<TaskId>,
+    pub(crate) retained_revision: u64,
+}
+
+/// Index-based cached block so `WorkspaceView` can reuse partition results without borrows.
+#[derive(Clone)]
+pub(crate) enum CachedVisualBlock {
+    Solo(usize),
+    Group {
+        group_idx: usize,
+        task_indices: Vec<usize>,
+    },
+    HistoryDivider {
+        count: usize,
+    },
+    HistoryReleaseHeader {
+        release_id: Option<ProjectReleaseId>,
+        version: SharedString,
+        release_date: Option<CivilDate>,
+        count: usize,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedViewportPartition {
+    pub(crate) key: PartitionCacheKey,
+    pub(crate) blocks: Vec<CachedVisualBlock>,
+    pub(crate) active_task_count: usize,
+    pub(crate) collapse_active_to_sticky_bar: bool,
+}
+
+/// Computes a fast deterministic fingerprint over project releases for partition cache invalidation.
+pub(crate) fn hash_releases_for_cache(releases: &[ProjectRelease]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for release in releases {
+        mix(&mut hash, &release.id.as_i64().to_le_bytes());
+        mix(&mut hash, release.version.as_bytes());
+        mix(&mut hash, &[u8::from(release.released)]);
+        if let Some(date) = release.release_date {
+            mix(&mut hash, &date.to_epoch_days().to_le_bytes());
+        } else {
+            mix(&mut hash, &[0xff]);
+        }
+    }
+    hash
+}
+
+impl CachedViewportPartition {
+    pub(crate) fn from_partition(
+        key: PartitionCacheKey,
+        partition: &ViewportPartition<'_>,
+        visible_tasks: &[&Task],
+        task_groups: &[TaskGroup],
+    ) -> Self {
+        let task_idx_map: HashMap<TaskId, usize> = visible_tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+        let group_idx_map: HashMap<flux_core::TaskGroupId, usize> = task_groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.id, i))
+            .collect();
+        let blocks = partition
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                VisualBlock::Solo(task) => task_idx_map
+                    .get(&task.id)
+                    .copied()
+                    .map(CachedVisualBlock::Solo),
+                VisualBlock::Group { group, tasks } => {
+                    let group_idx = *group_idx_map.get(&group.id)?;
+                    let task_indices: Vec<usize> = tasks
+                        .iter()
+                        .filter_map(|t| task_idx_map.get(&t.id).copied())
+                        .collect();
+                    (!task_indices.is_empty()).then_some(CachedVisualBlock::Group {
+                        group_idx,
+                        task_indices,
+                    })
+                }
+                VisualBlock::HistoryDivider { count } => {
+                    Some(CachedVisualBlock::HistoryDivider { count: *count })
+                }
+                VisualBlock::HistoryReleaseHeader {
+                    release_id,
+                    version,
+                    release_date,
+                    count,
+                } => Some(CachedVisualBlock::HistoryReleaseHeader {
+                    release_id: *release_id,
+                    version: version.clone(),
+                    release_date: *release_date,
+                    count: *count,
+                }),
+            })
+            .collect();
+        Self {
+            key,
+            blocks,
+            active_task_count: partition.active_task_count,
+            collapse_active_to_sticky_bar: partition.collapse_active_to_sticky_bar,
+        }
+    }
+
+    pub(crate) fn materialize<'a>(
+        &self,
+        visible_tasks: &[&'a Task],
+        task_groups: &'a [TaskGroup],
+    ) -> Vec<VisualBlock<'a>> {
+        self.blocks
+            .iter()
+            .filter_map(|block| match block {
+                CachedVisualBlock::Solo(idx) => {
+                    visible_tasks.get(*idx).copied().map(VisualBlock::Solo)
+                }
+                CachedVisualBlock::Group {
+                    group_idx,
+                    task_indices,
+                } => {
+                    let group = task_groups.get(*group_idx)?;
+                    let tasks: Vec<&'a Task> = task_indices
+                        .iter()
+                        .filter_map(|&idx| visible_tasks.get(idx).copied())
+                        .collect();
+                    (!tasks.is_empty()).then_some(VisualBlock::Group { group, tasks })
+                }
+                CachedVisualBlock::HistoryDivider { count } => {
+                    Some(VisualBlock::HistoryDivider { count: *count })
+                }
+                CachedVisualBlock::HistoryReleaseHeader {
+                    release_id,
+                    version,
+                    release_date,
+                    count,
+                } => Some(VisualBlock::HistoryReleaseHeader {
+                    release_id: *release_id,
+                    version: version.clone(),
+                    release_date: *release_date,
+                    count: *count,
+                }),
+            })
+            .collect()
+    }
+}
+
+/// Partitioned viewport layout for daily scheduling vs. historical timeline evolution (PRD Module 1).
+pub(crate) struct ViewportPartition<'a> {
+    pub(crate) blocks: Vec<VisualBlock<'a>>,
+    pub(crate) active_task_count: usize,
+    pub(crate) collapse_active_to_sticky_bar: bool,
+    pub(crate) in_buffer_history_ids: HashSet<TaskId>,
+    pub(crate) evict_keep_history_ids: HashSet<TaskId>,
+}
+
+fn block_date_span(block: &VisualBlock<'_>) -> Option<(CivilDate, CivilDate)> {
+    match block {
+        VisualBlock::Solo(task) => Some((task.start_date, task.end_date.max(task.start_date))),
+        VisualBlock::Group { tasks, .. } => {
+            let min_start = tasks.iter().map(|t| t.start_date).min()?;
+            let max_end = tasks.iter().map(|t| t.end_date.max(t.start_date)).max()?;
+            Some((min_start, max_end))
+        }
+        VisualBlock::HistoryDivider { .. } | VisualBlock::HistoryReleaseHeader { .. } => None,
+    }
+}
+
+fn block_primary_release_id(
+    block: &VisualBlock<'_>,
+    release_dates: &std::collections::HashMap<flux_core::ProjectReleaseId, Option<CivilDate>>,
+) -> Option<ProjectReleaseId> {
+    match block {
+        VisualBlock::Solo(task) => task.release_id,
+        VisualBlock::Group { tasks, .. } => tasks
+            .iter()
+            .filter_map(|t| t.release_id)
+            .max_by_key(|rid| (release_dates.get(rid).copied().flatten(), rid.as_i64())),
+        VisualBlock::HistoryDivider { .. } | VisualBlock::HistoryReleaseHeader { .. } => None,
+    }
+}
+
+fn block_task_ids(block: &VisualBlock<'_>) -> Vec<TaskId> {
+    match block {
+        VisualBlock::Solo(task) => vec![task.id],
+        VisualBlock::Group { tasks, .. } => tasks.iter().map(|t| t.id).collect(),
+        VisualBlock::HistoryDivider { .. } | VisualBlock::HistoryReleaseHeader { .. } => Vec::new(),
+    }
+}
+
+fn block_is_historical(
+    block: &VisualBlock<'_>,
+    releases: &[ProjectRelease],
+    today: CivilDate,
+    dragged_task_id: Option<TaskId>,
+) -> bool {
+    match block {
+        VisualBlock::Solo(task) => {
+            if dragged_task_id == Some(task.id) {
+                return false;
+            }
+            task.lifecycle_tier(releases, today) == TaskLifecycleTier::Historical
+        }
+        VisualBlock::Group { tasks, .. } => {
+            if let Some(drag_id) = dragged_task_id
+                && tasks.iter().any(|t| t.id == drag_id)
+            {
+                return false;
+            }
+            group_lifecycle_tier(tasks, releases, today) == TaskLifecycleTier::Historical
+        }
+        VisualBlock::HistoryDivider { .. } | VisualBlock::HistoryReleaseHeader { .. } => false,
+    }
+}
+
+struct GroupedHistory<'a> {
+    blocks: Vec<VisualBlock<'a>>,
+    total_task_count: usize,
+    in_buffer_ids: HashSet<TaskId>,
+    evict_keep_ids: HashSet<TaskId>,
+}
+
+fn group_visible_history_by_release<'a>(
+    historical_blocks: Vec<VisualBlock<'a>>,
+    releases: &[ProjectRelease],
+    view_start: CivilDate,
+    view_end: CivilDate,
+    retained_history_ids: &HashSet<TaskId>,
+) -> GroupedHistory<'a> {
+    let buf_start = view_start.add_days(-HISTORY_BUFFER_DAYS);
+    let buf_end = view_end.add_days(HISTORY_BUFFER_DAYS);
+    let evict_start = view_start.add_days(-HISTORY_EVICT_DAYS);
+    let evict_end = view_end.add_days(HISTORY_EVICT_DAYS);
+
+    let release_map: HashMap<ProjectReleaseId, &ProjectRelease> =
+        releases.iter().map(|r| (r.id, r)).collect();
+    let release_date_map: HashMap<ProjectReleaseId, Option<CivilDate>> =
+        releases.iter().map(|r| (r.id, r.release_date)).collect();
+
+    let mut in_buffer_ids = HashSet::new();
+    let mut evict_keep_ids = HashSet::new();
+    let mut total_task_count = 0usize;
+    let mut release_buckets: Vec<(Option<ProjectReleaseId>, Vec<VisualBlock<'a>>, usize)> =
+        Vec::new();
+    let mut bucket_index: HashMap<Option<ProjectReleaseId>, usize> = HashMap::new();
+
+    for block in historical_blocks {
+        let ids = block_task_ids(&block);
+        let span = block_date_span(&block);
+        let in_buf = span.is_some_and(|(start, end)| end >= buf_start && start <= buf_end);
+        let in_evict = span.is_some_and(|(start, end)| end >= evict_start && start <= evict_end);
+        if in_buf {
+            in_buffer_ids.extend(ids.iter().copied());
+        }
+        if in_evict {
+            evict_keep_ids.extend(ids.iter().copied());
+        }
+        let retained = in_evict && ids.iter().any(|id| retained_history_ids.contains(id));
+        if in_buf || retained {
+            let count = ids.len();
+            total_task_count += count;
+            let rid = block_primary_release_id(&block, &release_date_map)
+                .filter(|id| release_map.contains_key(id));
+            if let Some(&idx) = bucket_index.get(&rid) {
+                release_buckets[idx].1.push(block);
+                release_buckets[idx].2 += count;
+            } else {
+                let idx = release_buckets.len();
+                bucket_index.insert(rid, idx);
+                release_buckets.push((rid, vec![block], count));
+            }
+        }
+    }
+
+    // Sort release chapters: dated releases desc -> undated releases desc -> unbound ("其他已上线") last.
+    release_buckets.sort_by(|a, b| {
+        let key_for = |rid: Option<ProjectReleaseId>| -> (u8, Option<CivilDate>, i64) {
+            match rid.and_then(|id| release_map.get(&id).copied()) {
+                Some(rel) if rel.release_date.is_some() => (2, rel.release_date, rel.id.as_i64()),
+                Some(rel) => (1, None, rel.id.as_i64()),
+                None => (0, None, 0),
+            }
+        };
+        key_for(b.0).cmp(&key_for(a.0))
+    });
+
+    let mut blocks: Vec<VisualBlock<'a>> = Vec::new();
+    for (rid, bucket_blocks, bucket_count) in release_buckets {
+        let (version, release_date): (SharedString, Option<CivilDate>) =
+            match rid.and_then(|id| release_map.get(&id).copied()) {
+                Some(rel) => (rel.version.clone().into(), rel.release_date),
+                None => ("其他已上线".into(), None),
+            };
+        blocks.push(VisualBlock::HistoryReleaseHeader {
+            release_id: rid,
+            version,
+            release_date,
+            count: bucket_count,
+        });
+        blocks.extend(bucket_blocks);
+    }
+
+    GroupedHistory {
+        blocks,
+        total_task_count,
+        in_buffer_ids,
+        evict_keep_ids,
+    }
+}
+
+/// Partitions visual blocks into active/cooling-off workspace and viewport-driven
+/// historical evolution blocks grouped by release version (release date desc),
+/// with strict `[view_start, view_end]` intersection (±3d drag eviction) and
+/// sticky-bar collapse detection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn partition_viewport_blocks<'a>(
+    raw_blocks: Vec<VisualBlock<'a>>,
+    releases: &[ProjectRelease],
+    today: CivilDate,
+    view_start: CivilDate,
+    view_end: CivilDate,
+    retained_history_ids: &HashSet<TaskId>,
+    dragged_task_id: Option<TaskId>,
+) -> ViewportPartition<'a> {
+    let mut active_blocks = Vec::new();
+    let mut historical_blocks = Vec::new();
+    let mut active_task_count = 0usize;
+    let mut any_active_in_view = false;
+    let mut all_active_to_right = true;
+
+    for block in raw_blocks {
+        if block_is_historical(&block, releases, today, dragged_task_id) {
+            historical_blocks.push(block);
+        } else {
+            let count = match &block {
+                VisualBlock::Solo(_) => 1,
+                VisualBlock::Group { tasks, .. } => tasks.len(),
+                VisualBlock::HistoryDivider { .. } | VisualBlock::HistoryReleaseHeader { .. } => 0,
+            };
+            active_task_count += count;
+            if let Some((start, end)) = block_date_span(&block) {
+                if end >= view_start && start <= view_end {
+                    any_active_in_view = true;
+                }
+                if start <= view_end {
+                    all_active_to_right = false;
+                }
+            }
+            active_blocks.push(block);
+        }
+    }
+
+    let grouped = group_visible_history_by_release(
+        historical_blocks,
+        releases,
+        view_start,
+        view_end,
+        retained_history_ids,
+    );
+
+    let today_near_viewport = today >= view_start.add_days(-7) && today <= view_end.add_days(7);
+    let collapse_active_to_sticky_bar =
+        active_task_count > 0 && !today_near_viewport && !any_active_in_view && all_active_to_right;
+
+    let mut blocks = Vec::new();
+    if collapse_active_to_sticky_bar {
+        blocks.extend(grouped.blocks);
+    } else {
+        blocks.extend(active_blocks);
+        if !grouped.blocks.is_empty() {
+            if active_task_count > 0 {
+                blocks.push(VisualBlock::HistoryDivider {
+                    count: grouped.total_task_count,
+                });
+            }
+            blocks.extend(grouped.blocks);
+        }
+    }
+
+    ViewportPartition {
+        blocks,
+        active_task_count,
+        collapse_active_to_sticky_bar,
+        in_buffer_history_ids: grouped.in_buffer_ids,
+        evict_keep_history_ids: grouped.evict_keep_ids,
+    }
+}
+
+/// Finds the first visible task at or below `scroll_y` and its Y offset for Scroll Anchoring.
+pub(super) fn find_top_anchor_task(
+    blocks: &[VisualBlock<'_>],
+    scroll_y: f32,
+) -> Option<(TaskId, f32)> {
+    let mut y = 0.0_f32;
+    for block in blocks {
+        let h = visual_block_outer_height(block);
+        if y + h > scroll_y {
+            match block {
+                VisualBlock::Solo(task) => return Some((task.id, y)),
+                VisualBlock::Group { tasks, .. } => {
+                    if let Some(first) = tasks.first() {
+                        return Some((first.id, y));
+                    }
+                }
+                VisualBlock::HistoryDivider { .. } | VisualBlock::HistoryReleaseHeader { .. } => {}
+            }
+        }
+        y += h;
+    }
+    None
+}
+
+/// Finds the current Y offset of `anchor_task_id` within `blocks`.
+pub(crate) fn find_task_y_offset(
+    blocks: &[VisualBlock<'_>],
+    anchor_task_id: TaskId,
+) -> Option<f32> {
+    let mut y = 0.0_f32;
+    for block in blocks {
+        match block {
+            VisualBlock::Solo(task) if task.id == anchor_task_id => return Some(y),
+            VisualBlock::Group { tasks, .. } if tasks.iter().any(|t| t.id == anchor_task_id) => {
+                return Some(y);
+            }
+            _ => {}
+        }
+        y += visual_block_outer_height(block);
+    }
+    None
 }
 
 pub(super) struct VisibleBlockRange {
@@ -406,5 +877,204 @@ mod tests {
         let expected_available = 700.0 - INSPECTOR_RAIL_WIDTH - 160.0;
         assert!((narrow - expected_available).abs() < f32::EPSILON);
         assert!(narrow >= MIN_INSPECTOR_WIDTH);
+    }
+
+    #[test]
+    fn viewport_partition_handles_history_band_sticky_bar_and_scroll_anchoring() {
+        use super::{
+            VisualBlock, build_visual_blocks, find_task_y_offset, find_top_anchor_task,
+            partition_viewport_blocks,
+        };
+        use flux_core::{
+            CivilDate, ProjectId, ProjectRelease, ProjectReleaseId, Task, TaskId, TaskPriority,
+            TaskStatus,
+        };
+        use std::collections::HashSet;
+
+        let today = CivilDate::from_epoch_days(20_200);
+        let make =
+            |id: i64, start_off: i64, end_off: i64, status: TaskStatus, rid: Option<i64>| Task {
+                id: TaskId(id),
+                project_id: ProjectId(1),
+                title: format!("T{id}"),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                release_id: rid.map(ProjectReleaseId),
+                completed_at: (status == TaskStatus::Done).then(|| today.add_days(end_off)),
+                start_date: today.add_days(start_off),
+                end_date: today.add_days(end_off),
+                status,
+                sort_order: id,
+                group_id: None,
+                stages: Vec::new(),
+                milestones: Vec::new(),
+                description: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
+            };
+        let releases = vec![ProjectRelease {
+            id: ProjectReleaseId(1),
+            project_id: ProjectId(1),
+            version: "v1.0".into(),
+            release_date: Some(today.add_days(-40)),
+            released: true,
+            notes: String::new(),
+        }];
+        let active_task = make(1, -2, 5, TaskStatus::InProgress, None);
+        let old_task = make(2, -45, -40, TaskStatus::Done, Some(1));
+        let refs = vec![&active_task, &old_task];
+
+        // 1. Daily scheduling view around today: active stays visible, distant history hidden.
+        let daily = partition_viewport_blocks(
+            build_visual_blocks(&refs, &[]),
+            &releases,
+            today,
+            today.add_days(-5),
+            today.add_days(15),
+            &HashSet::new(),
+            None,
+        );
+        assert!(!daily.collapse_active_to_sticky_bar);
+        assert_eq!(daily.active_task_count, 1);
+        assert_eq!(daily.blocks.len(), 1);
+
+        // 2. Dragged left into history: active collapses into sticky bar, release header + history appear at top.
+        let history = partition_viewport_blocks(
+            build_visual_blocks(&refs, &[]),
+            &releases,
+            today,
+            today.add_days(-55),
+            today.add_days(-35),
+            &HashSet::new(),
+            None,
+        );
+        assert!(history.collapse_active_to_sticky_bar);
+        assert_eq!(history.active_task_count, 1);
+        assert_eq!(history.blocks.len(), 2);
+        assert!(matches!(
+            &history.blocks[0],
+            VisualBlock::HistoryReleaseHeader {
+                release_id: Some(ProjectReleaseId(1)),
+                count: 1,
+                ..
+            }
+        ));
+        assert!(matches!(history.blocks[1], VisualBlock::Solo(t) if t.id == TaskId(2)));
+
+        // 3. E12: project with 0 active tasks never collapses into a "0 项" sticky bar.
+        let only_old = vec![&old_task];
+        let zero_active = partition_viewport_blocks(
+            build_visual_blocks(&only_old, &[]),
+            &releases,
+            today,
+            today.add_days(-55),
+            today.add_days(-35),
+            &HashSet::new(),
+            None,
+        );
+        assert!(!zero_active.collapse_active_to_sticky_bar);
+        assert_eq!(zero_active.active_task_count, 0);
+
+        // 4. Scroll anchoring includes the 26px release header height deterministically.
+        let anchor = find_top_anchor_task(&history.blocks, 0.0);
+        assert_eq!(
+            anchor,
+            Some((TaskId(2), super::HISTORY_RELEASE_HEADER_HEIGHT))
+        );
+        assert_eq!(
+            find_task_y_offset(&history.blocks, TaskId(2)),
+            Some(super::HISTORY_RELEASE_HEADER_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn viewport_partition_tight_intersection_and_eviction() {
+        use super::{VisualBlock, build_visual_blocks, partition_viewport_blocks};
+        use flux_core::{
+            CivilDate, ProjectId, ProjectRelease, ProjectReleaseId, Task, TaskId, TaskPriority,
+            TaskStatus,
+        };
+        use std::collections::HashSet;
+
+        let today = CivilDate::from_epoch_days(20_200);
+        let make =
+            |id: i64, start_off: i64, end_off: i64, status: TaskStatus, rid: Option<i64>| Task {
+                id: TaskId(id),
+                project_id: ProjectId(1),
+                title: format!("T{id}"),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                release_id: rid.map(ProjectReleaseId),
+                completed_at: (status == TaskStatus::Done).then(|| today.add_days(end_off)),
+                start_date: today.add_days(start_off),
+                end_date: today.add_days(end_off),
+                status,
+                sort_order: id,
+                group_id: None,
+                stages: Vec::new(),
+                milestones: Vec::new(),
+                description: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
+            };
+        let releases = vec![
+            ProjectRelease {
+                id: ProjectReleaseId(1),
+                project_id: ProjectId(1),
+                version: "v1.0".into(),
+                release_date: Some(today.add_days(-40)),
+                released: true,
+                notes: String::new(),
+            },
+            ProjectRelease {
+                id: ProjectReleaseId(2),
+                project_id: ProjectId(1),
+                version: "v1.1".into(),
+                release_date: Some(today.add_days(-12)),
+                released: true,
+                notes: String::new(),
+            },
+        ];
+        let active_task = make(1, -2, 5, TaskStatus::InProgress, None);
+        let old_task = make(2, -45, -40, TaskStatus::Done, Some(1));
+        let dec_early_task = make(3, -21, -12, TaskStatus::Done, Some(2));
+        let all_refs = vec![&active_task, &old_task, &dec_early_task];
+
+        // Strict [view_start, view_end] intersection: ended at today - 12 (< view_start = today - 11) -> excluded.
+        let clean_first_screen = partition_viewport_blocks(
+            build_visual_blocks(&all_refs, &[]),
+            &releases,
+            today,
+            today.add_days(-11),
+            today.add_days(4),
+            &HashSet::new(),
+            None,
+        );
+        assert_eq!(clean_first_screen.blocks.len(), 1);
+        assert!(matches!(clean_first_screen.blocks[0], VisualBlock::Solo(t) if t.id == TaskId(1)));
+
+        // Dragged left to old_task's month with dec_early_task still in retained_history_ids:
+        // dec_early_task is > 3d past view_end so it is immediately evicted and old_task's chapter is at top.
+        let stale_retained = HashSet::from([TaskId(3)]);
+        let switched_month = partition_viewport_blocks(
+            build_visual_blocks(&all_refs, &[]),
+            &releases,
+            today,
+            today.add_days(-50),
+            today.add_days(-35),
+            &stale_retained,
+            None,
+        );
+        assert!(switched_month.collapse_active_to_sticky_bar);
+        assert_eq!(switched_month.blocks.len(), 2);
+        assert!(matches!(
+            &switched_month.blocks[0],
+            VisualBlock::HistoryReleaseHeader {
+                release_id: Some(ProjectReleaseId(1)),
+                ..
+            }
+        ));
+        assert!(matches!(switched_month.blocks[1], VisualBlock::Solo(t) if t.id == TaskId(2)));
+        assert!(!switched_month.evict_keep_history_ids.contains(&TaskId(3)));
     }
 }

@@ -1,14 +1,13 @@
 use super::TaskRepository;
 use super::mapping::{serialize_links, serialize_string_list};
-use super::stages::upsert_milestone_planned;
 use crate::StorageError;
 use crate::project_repo::upsert_members_active;
 use flux_core::{
-    CivilDate, MilestoneKey, ProjectId, Task, TaskFieldSlice, TaskGroup, TaskGroupId, TaskId,
+    CivilDate, ProjectId, ProjectReleaseId, Task, TaskFieldSlice, TaskGroup, TaskGroupId, TaskId,
     WorkdayOverride,
 };
 use rusqlite::{OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// One task's group membership and display order captured for undo/redo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +20,10 @@ pub struct TaskOrderSlot {
 impl TaskRepository {
     /// Restores a task and its full pipeline (stages and milestones) by snapshot,
     /// preserving the original task/stage primary keys.
-    pub fn restore_task_snapshot(&self, task: &Task) -> Result<(), StorageError> {
+    ///
+    /// Returns `Ok(true)` if the snapshot referenced a deleted release and had to
+    /// gracefully fall back to `release_id = None`.
+    pub fn restore_task_snapshot(&self, task: &Task) -> Result<bool, StorageError> {
         self.db.with_transaction(|tx| write_task_snapshot(tx, task))
     }
 
@@ -30,9 +32,9 @@ impl TaskRepository {
         &self,
         project_id: ProjectId,
         slices: &[TaskFieldSlice],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         self.db
-            .with_transaction(|tx| write_batch_task_fields(tx, project_id, slices))
+            .with_transaction(|tx| write_batch_task_fields(tx, project_id, slices, false))
     }
 
     /// Restores batch-edited task fields and stage planned ends without triggering
@@ -41,9 +43,9 @@ impl TaskRepository {
         &self,
         project_id: ProjectId,
         slices: &[TaskFieldSlice],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         self.db
-            .with_transaction(|tx| write_batch_task_fields(tx, project_id, slices))
+            .with_transaction(|tx| write_batch_task_fields(tx, project_id, slices, true))
     }
 
     /// Restores soft-deleted tasks together with the group list, task slots,
@@ -55,7 +57,7 @@ impl TaskRepository {
         groups: &[TaskGroup],
         slots: &[TaskOrderSlot],
         overrides: &[WorkdayOverride],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         self.db.with_transaction(|tx| {
             for task in tasks {
                 if task.project_id != project_id {
@@ -76,14 +78,17 @@ impl TaskRepository {
                 }
                 upsert_group(tx, group)?;
             }
+            let mut release_fallback_used = false;
             for task in tasks {
-                write_task_snapshot(tx, task)?;
+                if write_task_snapshot(tx, task)? {
+                    release_fallback_used = true;
+                }
             }
             apply_slots(tx, project_id, slots)?;
             for item in overrides {
                 crate::calendar_repo::write_override_row(tx, item)?;
             }
-            Ok(())
+            Ok(release_fallback_used)
         })
     }
 
@@ -154,18 +159,37 @@ impl TaskRepository {
     }
 }
 
+fn resolve_restorable_release_id(
+    conn: &rusqlite::Connection,
+    project_id: ProjectId,
+    release_id: Option<ProjectReleaseId>,
+) -> Result<(Option<ProjectReleaseId>, bool), StorageError> {
+    let Some(rid) = release_id else {
+        return Ok((None, false));
+    };
+    let exists: Option<i64> = conn
+        .prepare_cached("SELECT project_id FROM project_releases WHERE id = ?1")?
+        .query_row(params![rid.as_i64()], |row| row.get(0))
+        .optional()?;
+    if exists == Some(project_id.as_i64()) {
+        Ok((Some(rid), false))
+    } else {
+        Ok((None, true))
+    }
+}
+
 fn write_batch_task_fields(
     tx: &rusqlite::Transaction<'_>,
     project_id: ProjectId,
     slices: &[TaskFieldSlice],
-) -> Result<(), StorageError> {
+    allow_deleted_release_fallback: bool,
+) -> Result<bool, StorageError> {
+    let mut release_fallback_used = false;
+    let mut release_cache: HashMap<ProjectReleaseId, Option<ProjectReleaseId>> = HashMap::new();
     for slice in slices {
         let owner: Option<i64> = tx
-            .query_row(
-                "SELECT project_id FROM gantt_tasks WHERE id = ?1",
-                params![slice.task_id.as_i64()],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT project_id FROM gantt_tasks WHERE id = ?1")?
+            .query_row(params![slice.task_id.as_i64()], |row| row.get(0))
             .optional()?;
         if owner != Some(project_id.as_i64()) {
             return Err(StorageError::InvalidData(format!(
@@ -182,41 +206,60 @@ fn write_batch_task_fields(
                 slice.start_date.format_iso()
             )));
         }
+        let effective_release_id = if let Some(rid) = slice.release_id {
+            if let Some(cached) = release_cache.get(&rid) {
+                if cached.is_none() {
+                    release_fallback_used = true;
+                }
+                *cached
+            } else {
+                let (resolved, fell_back) =
+                    resolve_restorable_release_id(tx, project_id, Some(rid))?;
+                if fell_back && !allow_deleted_release_fallback {
+                    return Err(StorageError::InvalidData(format!(
+                        "release {} does not belong to project {}",
+                        rid.as_i64(),
+                        project_id.as_i64()
+                    )));
+                }
+                if fell_back {
+                    release_fallback_used = true;
+                }
+                release_cache.insert(rid, resolved);
+                resolved
+            }
+        } else {
+            None
+        };
         let assignees_json = serialize_string_list(&slice.assignees, "assignees")?;
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE gantt_tasks
              SET priority = ?1,
                  assignees_json = ?2,
                  start_date = ?3,
                  end_date = ?4,
-                 expected_launch_date = ?5,
+                 release_id = ?5,
                  updated_at = unixepoch()
              WHERE id = ?6",
-            params![
-                slice.priority.as_str(),
-                assignees_json,
-                slice.start_date.format_iso(),
-                slice.end_date.format_iso(),
-                slice.expected_launch_date.map(CivilDate::format_iso),
-                slice.task_id.as_i64(),
-            ],
-        )?;
+        )?
+        .execute(params![
+            slice.priority.as_str(),
+            assignees_json,
+            slice.start_date.format_iso(),
+            slice.end_date.format_iso(),
+            effective_release_id.map(ProjectReleaseId::as_i64),
+            slice.task_id.as_i64(),
+        ])?;
         upsert_members_active(tx, project_id, &slice.assignees)?;
-        upsert_milestone_planned(
-            tx,
-            slice.task_id,
-            MilestoneKey::Release,
-            slice.expected_launch_date,
+        let mut stage_stmt = tx.prepare_cached(
+            "UPDATE task_stages SET planned_end = ?1 WHERE id = ?2 AND task_id = ?3",
         )?;
         for (stage_id, planned_end) in &slice.stage_planned_ends {
-            let affected = tx.execute(
-                "UPDATE task_stages SET planned_end = ?1 WHERE id = ?2 AND task_id = ?3",
-                params![
-                    planned_end.map(CivilDate::format_iso),
-                    stage_id.as_i64(),
-                    slice.task_id.as_i64(),
-                ],
-            )?;
+            let affected = stage_stmt.execute(params![
+                planned_end.map(CivilDate::format_iso),
+                stage_id.as_i64(),
+                slice.task_id.as_i64(),
+            ])?;
             if affected == 0 {
                 return Err(StorageError::NotFound(format!(
                     "stage {}",
@@ -225,7 +268,7 @@ fn write_batch_task_fields(
             }
         }
     }
-    Ok(())
+    Ok(release_fallback_used)
 }
 
 fn validate_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), StorageError> {
@@ -266,23 +309,26 @@ fn validate_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<()
     Ok(())
 }
 
-fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), StorageError> {
+fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<bool, StorageError> {
     validate_task_snapshot(conn, task)?;
+    let (effective_release_id, release_fallback_used) =
+        resolve_restorable_release_id(conn, task.project_id, task.release_id)?;
     let assignees_json = serialize_string_list(&task.assignees, "assignees")?;
     let links_json = serialize_links(&task.links, task.links_raw_corrupted.as_deref())?;
-    let expected_launch = task.expected_launch_date.map(CivilDate::format_iso);
+    let completed_at = task.completed_at.map(CivilDate::format_iso);
     conn.execute(
         "INSERT INTO gantt_tasks
             (id, project_id, title, priority, assignees_json,
-             expected_launch_date, start_date, end_date, status, sort_order, group_id,
+             release_id, completed_at, start_date, end_date, status, sort_order, group_id,
              description, links_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(id) DO UPDATE SET
              project_id = excluded.project_id,
              title = excluded.title,
              priority = excluded.priority,
              assignees_json = excluded.assignees_json,
-             expected_launch_date = excluded.expected_launch_date,
+             release_id = excluded.release_id,
+             completed_at = excluded.completed_at,
              start_date = excluded.start_date,
              end_date = excluded.end_date,
              status = excluded.status,
@@ -297,7 +343,8 @@ fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), S
             task.title,
             task.priority.as_str(),
             assignees_json,
-            expected_launch,
+            effective_release_id.map(ProjectReleaseId::as_i64),
+            completed_at,
             task.start_date.format_iso(),
             task.end_date.format_iso(),
             task.status.as_str(),
@@ -358,7 +405,7 @@ fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), S
             milestone.actual_at,
         ])?;
     }
-    Ok(())
+    Ok(release_fallback_used)
 }
 
 fn upsert_group(conn: &rusqlite::Connection, group: &TaskGroup) -> Result<(), StorageError> {

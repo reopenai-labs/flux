@@ -114,6 +114,9 @@ impl ProjectReleaseId {
     }
 }
 
+/// Maximum recommended character length of a release's optional notes.
+pub const MAX_RELEASE_NOTES_CHARS: usize = 500;
+
 /// A planned or released project version milestone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRelease {
@@ -122,6 +125,7 @@ pub struct ProjectRelease {
     pub version: String,
     pub release_date: Option<CivilDate>,
     pub released: bool,
+    pub notes: String,
 }
 
 /// Selects the nearest unreleased version for sidebar/toolbar display.

@@ -43,18 +43,7 @@ impl TaskRepository {
             )?;
             if stage_count == 0 {
                 seed_default_stages(tx, task_id)?;
-                let expected_launch_raw: Option<String> = tx.query_row(
-                    "SELECT expected_launch_date FROM gantt_tasks WHERE id = ?1",
-                    params![task_id.as_i64()],
-                    |row| row.get(0),
-                )?;
-                seed_default_milestones(
-                    tx,
-                    task_id,
-                    expected_launch_raw
-                        .as_deref()
-                        .and_then(CivilDate::parse_iso),
-                )?;
+                seed_default_milestones(tx, task_id, None)?;
             }
             fetch_task_with_pipeline(tx, task_id)
         })
@@ -124,13 +113,8 @@ impl TaskRepository {
             )?;
             if stage.stage_key == StageKey::Release {
                 tx.execute(
-                    "UPDATE gantt_tasks SET expected_launch_date = ?1, updated_at = ?2
-                     WHERE id = ?3",
-                    params![
-                        input.planned_end.map(CivilDate::format_iso),
-                        now,
-                        task_id.as_i64(),
-                    ],
+                    "UPDATE gantt_tasks SET updated_at = ?1 WHERE id = ?2",
+                    params![now, task_id.as_i64()],
                 )?;
                 upsert_milestone_planned(tx, task_id, MilestoneKey::Release, input.planned_end)?;
             }
@@ -821,10 +805,28 @@ pub(crate) fn backfill_stage_invariants(conn: &Connection) -> Result<(), Storage
         reconcile_wait_anchors(conn, task_id, &mut stages)?;
         sync_milestones(conn, task_id, &stages)?;
         let status = derive_status(&stages);
-        conn.execute(
-            "UPDATE gantt_tasks SET status = ?1 WHERE id = ?2 AND status <> ?1",
-            params![status.as_str(), task_id.as_i64()],
-        )?;
+        if status == TaskStatus::Done {
+            let completed_date = stages
+                .iter()
+                .filter(|stage| !stage.skipped)
+                .filter_map(|stage| stage.completed_at)
+                .max()
+                .map(|ts| flux_core::date_from_unix(ts).format_iso());
+            conn.execute(
+                "UPDATE gantt_tasks
+                 SET status = ?1,
+                     completed_at = COALESCE(?2, completed_at)
+                 WHERE id = ?3 AND (status <> ?1 OR (completed_at IS NULL AND ?2 IS NOT NULL))",
+                params![status.as_str(), completed_date, task_id.as_i64()],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE gantt_tasks
+                 SET status = ?1, completed_at = NULL
+                 WHERE id = ?2 AND (status <> ?1 OR completed_at IS NOT NULL)",
+                params![status.as_str(), task_id.as_i64()],
+            )?;
+        }
     }
     Ok(())
 }
@@ -947,10 +949,32 @@ pub(super) fn sync_task_status_with_stages(
     now: i64,
 ) -> Result<(), StorageError> {
     let status = derive_status(stages);
-    conn.execute(
-        "UPDATE gantt_tasks SET status = ?1, updated_at = ?2 WHERE id = ?3",
-        params![status.as_str(), now, task_id.as_i64()],
-    )?;
+    if status == TaskStatus::Done {
+        let completed_date = stages
+            .iter()
+            .filter(|stage| !stage.skipped)
+            .filter_map(|stage| stage.completed_at)
+            .max()
+            .map_or_else(|| flux_core::date_from_unix(now), flux_core::date_from_unix)
+            .format_iso();
+        conn.execute(
+            "UPDATE gantt_tasks
+             SET status = ?1,
+                 completed_at = ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![status.as_str(), completed_date, now, task_id.as_i64()],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE gantt_tasks
+             SET status = ?1,
+                 completed_at = NULL,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![status.as_str(), now, task_id.as_i64()],
+        )?;
+    }
     Ok(())
 }
 

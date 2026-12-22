@@ -154,7 +154,7 @@ impl WorkspaceView {
         );
     }
 
-    pub(super) fn open_confirm_dialog(
+    pub(crate) fn open_confirm_dialog(
         &mut self,
         dialog: ConfirmDialog,
         window: &mut Window,
@@ -203,6 +203,10 @@ impl WorkspaceView {
                     self.apply_stage_action_async(task_id, StageAction::Delete { stage_id }, cx);
                 }
             }
+            ConfirmAction::DeleteRelease {
+                project_id,
+                release_id,
+            } => self.delete_project_release(project_id, release_id, cx),
         }
     }
 

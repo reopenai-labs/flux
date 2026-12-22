@@ -719,6 +719,9 @@ impl WorkspaceView {
     pub(crate) fn has_dismissible_popover(&self) -> bool {
         self.active_date_picker().is_some()
             || self.assignee_picker.is_some()
+            || self.release_picker.is_some()
+            || self.timeline_release_editor.is_some()
+            || self.timeline_release_menu().is_some()
             || self.task_links_popover().is_some()
             || self.context_menu().is_some()
             || self.group_context_menu().is_some()
@@ -746,6 +749,8 @@ impl WorkspaceView {
         self.inspector_adding_release = false;
         self.inspector_adding_member = false;
         self.inspector_member_rename = None;
+        self.inspector_release_rename = None;
+        self.inspector_release_notes_edit = None;
     }
 
     pub(crate) fn clear_all_popovers(&mut self) {
@@ -759,6 +764,7 @@ impl WorkspaceView {
                     | ActiveOverlay::HeaderContextMenu(_)
                     | ActiveOverlay::FilterMenu(_)
                     | ActiveOverlay::DateCellMenu(_)
+                    | ActiveOverlay::TimelineReleaseMenu(_)
                     | ActiveOverlay::TaskLinksPopover(_)
             )
         ) {
@@ -766,9 +772,79 @@ impl WorkspaceView {
         }
         self.stage_popover_state.reset();
         self.assignee_picker = None;
+        self.release_picker = None;
+        self.timeline_release_editor = None;
+    }
+
+    /// Commits or safely clears inline inspector edits (member add/rename, release rename/notes)
+    /// when the user clicks away from the active input.
+    pub(crate) fn commit_or_cancel_inspector_inline_edits(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let mut changed = false;
+        if self.inspector_adding_member {
+            self.inspector_adding_member = false;
+            self.inspector_new_member_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            changed = true;
+        }
+        if self.inspector_release_rename.is_some() {
+            let empty_or_err = self
+                .inspector_release_rename
+                .as_ref()
+                .is_some_and(|s| s.input.read(cx).value().trim().is_empty())
+                || self.inspector_error.is_some();
+            if empty_or_err {
+                self.inspector_release_rename = None;
+                self.inspector_error = None;
+            } else {
+                self.commit_release_rename(cx);
+            }
+            changed = true;
+        }
+        if self.inspector_release_notes_edit.is_some() {
+            if self.inspector_error.is_some() {
+                self.inspector_release_notes_edit = None;
+                self.inspector_error = None;
+            } else {
+                self.commit_release_notes_edit(cx);
+            }
+            changed = true;
+        }
+        if self.inspector_member_rename.is_some() {
+            let empty_or_err = self
+                .inspector_member_rename
+                .as_ref()
+                .is_some_and(|s| s.input.read(cx).value().trim().is_empty())
+                || self.inspector_error.is_some();
+            if empty_or_err {
+                self.inspector_member_rename = None;
+                self.inspector_error = None;
+            } else {
+                self.commit_member_rename(cx);
+            }
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn dismiss_overlays(&mut self, cx: &mut Context<'_, Self>) {
+        // When a DatePicker is nested inside a release picker, timeline editor, or
+        // publish dialog, the first outside click closes only the calendar popover
+        // so the user does not lose their typed draft.
+        if let Some(picker) = self.active_date_picker()
+            && matches!(
+                picker.target,
+                super::DatePickerTarget::ReleasePickerDraft
+                    | super::DatePickerTarget::TimelineReleaseEditorDraft
+                    | super::DatePickerTarget::PublishDialogDraft
+            )
+        {
+            self.set_active_date_picker(None);
+            cx.notify();
+            return;
+        }
         let mut changed = false;
         if self.markdown_edit.is_some() {
             self.commit_markdown_edit(cx);
@@ -776,6 +852,9 @@ impl WorkspaceView {
         }
         if self.inspector_adding_release {
             self.commit_or_cancel_release_draft(cx);
+            changed = true;
+        }
+        if self.commit_or_cancel_inspector_inline_edits(cx) {
             changed = true;
         }
         if self.inspector_adding_link || self.inspector_link_edit_index.is_some() {
@@ -790,6 +869,12 @@ impl WorkspaceView {
         if self.assignee_picker.take().is_some() {
             changed = true;
         }
+        if self.release_picker.take().is_some() {
+            changed = true;
+        }
+        if self.timeline_release_editor.take().is_some() {
+            changed = true;
+        }
         if self.active_dropdown().is_some()
             || self.active_date_picker().is_some()
             || self.context_menu().is_some()
@@ -797,6 +882,7 @@ impl WorkspaceView {
             || self.header_context_menu().is_some()
             || self.filter_menu_open().is_some()
             || self.date_cell_menu().is_some()
+            || self.timeline_release_menu().is_some()
             || self.task_links_popover().is_some()
         {
             self.clear_all_popovers();

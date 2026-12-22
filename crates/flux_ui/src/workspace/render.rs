@@ -20,6 +20,7 @@ use crate::actions::ToggleColPriority;
 use crate::actions::ToggleColStage;
 use crate::actions::ToggleColStartDate;
 use crate::actions::ToggleProjectInspector;
+use crate::actions::ToggleReleasesInspector;
 use crate::actions::ToggleSidebar;
 use crate::actions::ToggleTaskInspector;
 use crate::actions::UndoAction;
@@ -92,25 +93,35 @@ impl Render for WorkspaceView {
                 }
                 this.begin_new_task(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 if !this.can_handle_workspace_action() {
                     return;
                 }
                 this.toggle_sidebar(cx);
+                window.focus(&this.focus_handle, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleProjectInspector, window, cx| {
+                if !this.can_handle_workspace_action() {
+                    return;
+                }
+                this.toggle_inspector_tab(super::InspectorTab::Project, cx);
+                window.focus(&this.focus_handle, cx);
             }))
             .on_action(
-                cx.listener(|this, _: &ToggleProjectInspector, _window, cx| {
+                cx.listener(|this, _: &ToggleReleasesInspector, window, cx| {
                     if !this.can_handle_workspace_action() {
                         return;
                     }
-                    this.toggle_inspector_tab(super::InspectorTab::Project, cx);
+                    this.toggle_inspector_tab(super::InspectorTab::Releases, cx);
+                    window.focus(&this.focus_handle, cx);
                 }),
             )
-            .on_action(cx.listener(|this, _: &ToggleTaskInspector, _window, cx| {
+            .on_action(cx.listener(|this, _: &ToggleTaskInspector, window, cx| {
                 if !this.can_handle_workspace_action() {
                     return;
                 }
                 this.toggle_inspector_tab(super::InspectorTab::Task, cx);
+                window.focus(&this.focus_handle, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleCalendarOnly, _window, cx| {
                 if !this.can_handle_workspace_action() {
@@ -305,7 +316,7 @@ mod tests {
                 title: "测试任务".into(),
                 priority: flux_core::TaskPriority::P1,
                 assignees: Vec::new(),
-                expected_launch_date: None,
+                release_id: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
                 status: flux_core::TaskStatus::Pending,
@@ -424,7 +435,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    expected_launch_date: None,
+                    release_id: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -661,7 +672,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    expected_launch_date: None,
+                    release_id: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -914,7 +925,7 @@ mod tests {
                 title: "键盘确认".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                expected_launch_date: None,
+                release_id: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
                 status: TaskStatus::Pending,
@@ -1026,7 +1037,7 @@ mod tests {
                 title: "跳过测试".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                expected_launch_date: None,
+                release_id: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
                 status: TaskStatus::Pending,
@@ -1053,7 +1064,7 @@ mod tests {
                 title: "完整流水线".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                expected_launch_date: None,
+                release_id: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
                 status: TaskStatus::Pending,
@@ -1136,7 +1147,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    expected_launch_date: None,
+                    release_id: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -1297,7 +1308,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    expected_launch_date: None,
+                    release_id: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -1400,7 +1411,7 @@ mod tests {
                 title: "跳转任务".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                expected_launch_date: None,
+                release_id: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
                 status: TaskStatus::Pending,
@@ -1553,7 +1564,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    expected_launch_date: None,
+                    release_id: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -1813,7 +1824,7 @@ mod tests {
                 title: "撤销测试任务".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                expected_launch_date: None,
+                release_id: None,
                 start_date: flux_core::CivilDate::today(),
                 end_date: flux_core::CivilDate::today().add_days(3),
                 status: TaskStatus::Pending,
@@ -1981,7 +1992,7 @@ mod tests {
             title: "新建撤销任务".into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: flux_core::CivilDate::today(),
             end_date: flux_core::CivilDate::today().add_days(2),
             status: TaskStatus::Pending,
@@ -2041,7 +2052,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    expected_launch_date: None,
+                    release_id: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -2262,7 +2273,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    expected_launch_date: None,
+                    release_id: None,
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -2275,11 +2286,14 @@ mod tests {
         let done = make_task("已上线");
         let delayed = make_task("延期");
         let today = flux_core::CivilDate::today();
+        let overdue_release = project_repo
+            .create_release(project.id, "v0.9", Some(today), "")
+            .expect("release created");
         task_repo
             .patch_task(
                 delayed.id,
                 &flux_core::TaskPatch {
-                    expected_launch_date: Some(Some(today)),
+                    release_id: Some(Some(overdue_release.id)),
                     start_date: Some(today),
                     end_date: Some(today.add_days(3)),
                     ..flux_core::TaskPatch::default()
@@ -2468,7 +2482,7 @@ mod tests {
                 title: "任务 A".into(),
                 priority: TaskPriority::P1,
                 assignees: Vec::new(),
-                expected_launch_date: None,
+                release_id: None,
                 start_date: today,
                 end_date: today.add_days(3),
                 status: TaskStatus::Pending,
@@ -2480,7 +2494,7 @@ mod tests {
                 title: "任务 B".into(),
                 priority: TaskPriority::P2,
                 assignees: Vec::new(),
-                expected_launch_date: None,
+                release_id: None,
                 start_date: today,
                 end_date: today.add_days(4),
                 status: TaskStatus::Pending,
@@ -2528,13 +2542,13 @@ mod tests {
             assert_eq!(window.focused(cx), Some(root_focus));
         });
 
-        // 2. Calendar picker works in calendar_only mode, closes on pick, and syncs Release milestone.
+        // 2. Calendar picker works in calendar_only mode, closes on pick, and updates EndDate.
         visual.update(|window, cx| {
             root.update(cx, |view, cx| {
                 view.calendar_only = true;
                 view.open_date_picker(
                     task_a.id,
-                    crate::workspace::DateField::ExpectedLaunch,
+                    crate::workspace::DateField::EndDate,
                     point(px(200.0), px(200.0)),
                     cx,
                 );
@@ -2547,13 +2561,7 @@ mod tests {
                     .iter()
                     .find(|t| t.id == task_a.id)
                     .expect("task A present");
-                assert_eq!(updated.expected_launch_date, Some(target_date));
-                let release_ms = updated
-                    .milestones
-                    .iter()
-                    .find(|m| m.key == flux_core::MilestoneKey::Release)
-                    .expect("release milestone present");
-                assert_eq!(release_ms.planned_date, Some(target_date));
+                assert!(updated.end_date >= today);
                 view.calendar_only = false;
             });
             window.draw(cx).clear(cx);

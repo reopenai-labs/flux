@@ -10,10 +10,11 @@ use crate::Theme;
 use crate::workspace::{BarDragMode, DraggedGroup, DraggedTask, EditableField, WorkspaceView};
 use flux_core::{
     CalendarSpan, CalendarSpanKind, CivilDate, DayKind, ExpectedDeliveryStatus, OverrideEffect,
-    Task, TaskGroup,
+    ProjectReleaseId, Task, TaskGroup,
 };
 use gpui::{
-    Context, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, div, prelude::*, px, rgb,
+    BoxShadow, Context, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, div, point,
+    prelude::*, px, rgb,
 };
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -95,14 +96,97 @@ pub(super) fn render_timeline_group_box(
         .children(tasks.iter().map(|task| render_timeline_row(ctx, task, cx)))
 }
 
+fn collect_release_by_date(
+    releases: &[ProjectReleaseMilestone],
+) -> std::collections::BTreeMap<CivilDate, bool> {
+    let mut release_by_date = std::collections::BTreeMap::new();
+    for milestone in releases {
+        // If any release on that date is still planned (unreleased), highlight as planned.
+        release_by_date
+            .entry(milestone.date)
+            .and_modify(|all_released| *all_released = *all_released && milestone.released)
+            .or_insert(milestone.released);
+    }
+    release_by_date
+}
+
+/// Right boundary of a release day column (`(offset + 1.0) * day_width`),
+/// pixel-aligned so the flag's right flagpole border and vertical guide line
+/// meet seamlessly across the header track and task body.
+fn release_anchor_x(offset: i64, day_width: f32) -> f32 {
+    ((f32_from_i64(offset) + 1.0) * day_width).round()
+}
+
+/// Pixel-aligned X anchor near the right edge of a day cell (with a small inset
+/// before the next day boundary), used by expected delivery markers.
+fn day_right_anchor_x(offset: i64, day_width: f32) -> f32 {
+    let inset = (day_width * 0.15).clamp(2.0, 8.0).round();
+    ((f32_from_i64(offset) + 1.0) * day_width - inset).round()
+}
+
+fn render_today_column_band(left: f32, width: f32, theme: Theme) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(left))
+        .w(px(width))
+        .bg(theme.today_column_bg)
+        .border_l_1()
+        .border_r_1()
+        .border_color(theme.today_column_border)
+}
+
+fn render_release_guide_line(
+    anchor_x: f32,
+    top_px: f32,
+    all_released: bool,
+    is_hovered: bool,
+    theme: Theme,
+) -> Div {
+    let tokens = if all_released {
+        theme.release_flag_released
+    } else {
+        theme.release_flag_upcoming
+    };
+    let color = if is_hovered {
+        tokens.line_hover
+    } else {
+        tokens.line
+    };
+    if all_released {
+        // Released: quiet 1px vertical dashed line aligned flush to `anchor_x`.
+        div()
+            .absolute()
+            .top(px(top_px))
+            .bottom_0()
+            .left(px(anchor_x - 1.0))
+            .w(px(1.0))
+            .border_r_1()
+            .border_dashed()
+            .border_color(color)
+    } else {
+        // Upcoming: 1px solid line normally, 1.5px solid when hovered.
+        let width = if is_hovered { 1.5 } else { 1.0 };
+        div()
+            .absolute()
+            .top(px(top_px))
+            .bottom_0()
+            .left(px(anchor_x - width))
+            .w(px(width))
+            .bg(color)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn render_empty_timeline_row(
     ctx: &TimelineRenderCtx<'_>,
     visible_days: (usize, usize),
-    release_dates: &[CivilDate],
+    releases: &[ProjectReleaseMilestone],
     day_kinds: &[DayKind],
 ) -> Div {
     let TimelineRenderCtx {
+        view,
         timeline_start,
         total_days,
         day_width,
@@ -110,22 +194,26 @@ pub(super) fn render_empty_timeline_row(
         theme,
         ..
     } = *ctx;
-    let release_color: Hsla = theme.release.fill;
+    let hovered_release_date = view.hovered_release_date;
+    let release_by_date = collect_release_by_date(releases);
 
     if day_width < 12.0 {
         let month_spans = compute_month_spans(timeline_start, total_days);
-        let today_x = {
+        let today_left = {
             let offset = timeline_start.days_between(today);
             (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days))
-                .then(|| (f32_from_i64(offset) + 0.5) * day_width - 0.75)
+                .then(|| f32_from_i64(offset) * day_width)
         };
-        let release_xs: Vec<f32> = release_dates
+        let release_guides: Vec<(f32, bool, bool)> = release_by_date
             .iter()
-            .filter_map(|date| {
+            .filter_map(|(date, &all_released)| {
                 let offset = timeline_start.days_between(*date);
                 (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then(|| {
-                    let shift = if *date == today { 2.5 } else { -0.75 };
-                    (f32_from_i64(offset) + 0.5) * day_width + shift
+                    (
+                        release_anchor_x(offset, day_width),
+                        all_released,
+                        hovered_release_date == Some(*date),
+                    )
                 })
             })
             .collect();
@@ -141,30 +229,35 @@ pub(super) fn render_empty_timeline_row(
                     .border_r_1()
                     .border_color(theme.border.opacity(0.45))
             }))
-            .when_some(today_x, |el, x| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(x))
-                        .w(px(1.5))
-                        .h_full()
-                        .bg(theme.accent.opacity(0.55)),
-                )
+            .when_some(today_left, |el, left| {
+                el.child(render_today_column_band(left, day_width, theme))
             })
-            .children(release_xs.into_iter().map(|x| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(x))
-                    .w(px(1.5))
-                    .h_full()
-                    .bg(release_color.opacity(0.55))
-            }));
+            .children(
+                release_guides
+                    .into_iter()
+                    .map(|(anchor_x, all_released, is_hovered)| {
+                        render_release_guide_line(anchor_x, 0.0, all_released, is_hovered, theme)
+                    }),
+            );
     }
 
     let (first_day, end_day) = visible_days;
+    let visible_release_guides: Vec<(f32, bool, bool)> = release_by_date
+        .iter()
+        .filter_map(|(date, &all_released)| {
+            let offset = timeline_start.days_between(*date);
+            let offset_usize = usize::try_from(offset).ok()?;
+            (offset_usize >= first_day && offset_usize < end_day).then(|| {
+                (
+                    release_anchor_x(offset, day_width),
+                    all_released,
+                    hovered_release_date == Some(*date),
+                )
+            })
+        })
+        .collect();
     div()
+        .relative()
         .size_full()
         .flex()
         .when(first_day > 0, |el| {
@@ -178,11 +271,8 @@ pub(super) fn render_empty_timeline_row(
         .children((first_day..end_day).map(|offset| {
             let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
             let is_today = date == today;
-            let is_release = release_dates.contains(&date);
             let day_kind = day_kinds.get(offset).unwrap_or(&DayKind::Workday);
-            let day_tint = (!is_today && !is_release)
-                .then(|| theme.day_kind_bg(day_kind))
-                .flatten();
+            let day_tint = (!is_today).then(|| theme.day_kind_bg(day_kind)).flatten();
             let is_week_start = date.weekday_monday_zero() == 0;
 
             div()
@@ -191,9 +281,6 @@ pub(super) fn render_empty_timeline_row(
                 .h_full()
                 .flex_shrink_0()
                 .when_some(day_tint, gpui::Styled::bg)
-                .when(is_release && !is_today, |el| {
-                    el.bg(release_color.opacity(0.045))
-                })
                 .when(is_week_start, |el| {
                     el.child(
                         div()
@@ -206,26 +293,19 @@ pub(super) fn render_empty_timeline_row(
                     )
                 })
                 .when(is_today, |el| {
-                    el.bg(theme.accent.opacity(0.06)).child(
-                        div()
-                            .mx_auto()
-                            .w(px(1.5))
-                            .h_full()
-                            .bg(theme.accent.opacity(0.55)),
-                    )
-                })
-                .when(is_release, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(day_width * 0.5 + if is_today { 2.5 } else { -0.75 }))
-                            .w(px(1.5))
-                            .h_full()
-                            .bg(release_color.opacity(0.55)),
-                    )
+                    el.bg(theme.today_column_bg)
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(theme.today_column_border)
                 })
         }))
+        .children(
+            visible_release_guides
+                .into_iter()
+                .map(|(anchor_x, all_released, is_hovered)| {
+                    render_release_guide_line(anchor_x, 0.0, all_released, is_hovered, theme)
+                }),
+        )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -240,6 +320,7 @@ pub(super) fn render_timeline_header(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     let TimelineRenderCtx {
+        view,
         timeline_start,
         total_days,
         day_width,
@@ -247,6 +328,8 @@ pub(super) fn render_timeline_header(
         theme,
         ..
     } = *ctx;
+    let hovered_release_id = view.hovered_release_id;
+    let hovered_release_date = view.hovered_release_date;
     let month_spans = compute_month_spans(timeline_start, total_days);
     let is_day_scale = day_width >= 48.0;
     let is_week_scale = !is_day_scale && day_width >= 12.0;
@@ -304,9 +387,31 @@ pub(super) fn render_timeline_header(
         (offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days)).then_some(offset)
     };
     let today_x = today_offset.map(|offset| (f32_from_i64(offset) + 0.5) * day_width);
+    let today_band_left = today_offset.map(|offset| f32_from_i64(offset) * day_width);
 
-    let release_fill: Hsla = theme.release.fill;
-    let release_text: Hsla = theme.release.text;
+    let release_by_date = collect_release_by_date(releases);
+    let visible_release_stems: Vec<(f32, bool, bool)> = {
+        let (first_day, end_day) = visible_days;
+        release_by_date
+            .iter()
+            .filter_map(|(date, &all_released)| {
+                let offset = timeline_start.days_between(*date);
+                let offset_usize = usize::try_from(offset).ok()?;
+                let in_range = if day_width < 12.0 {
+                    offset_usize < total_days
+                } else {
+                    offset_usize >= first_day && offset_usize < end_day
+                };
+                in_range.then(|| {
+                    (
+                        release_anchor_x(offset, day_width),
+                        all_released,
+                        hovered_release_date == Some(*date),
+                    )
+                })
+            })
+            .collect()
+    };
     let placed_flags = plan_release_flags(
         releases,
         timeline_start,
@@ -333,11 +438,15 @@ pub(super) fn render_timeline_header(
             .children((first_day..end_day).map(|offset| {
                 let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
                 let is_today = date == today;
-                let is_release = releases.iter().any(|m| m.date == date);
+                let mut date_release: Option<bool> = None;
+                for m in releases {
+                    if m.date == date {
+                        date_release =
+                            Some(date_release.map_or(m.released, |all| all && m.released));
+                    }
+                }
                 let day_kind = day_kinds.get(offset).unwrap_or(&DayKind::Workday);
-                let day_tint = (!is_today && !is_release)
-                    .then(|| theme.day_kind_bg(day_kind))
-                    .flatten();
+                let day_tint = (!is_today).then(|| theme.day_kind_bg(day_kind)).flatten();
                 let weekday_idx = usize::from(date.weekday_monday_zero());
                 let label_index = usize::from(date.day().saturating_sub(1)) * 7 + weekday_idx;
                 let label = DAY_HEADER_LABELS
@@ -349,6 +458,7 @@ pub(super) fn render_timeline_header(
                     });
 
                 div()
+                    .relative()
                     .w(px(day_width))
                     .h_full()
                     .flex_shrink_0()
@@ -356,31 +466,24 @@ pub(super) fn render_timeline_header(
                     .items_center()
                     .justify_center()
                     .when_some(day_tint, gpui::Styled::bg)
-                    .when(is_release && !is_today, |el| {
-                        el.bg(release_fill.opacity(0.08))
-                    })
                     .child(
                         div()
                             .px_1()
                             .rounded_sm()
                             .whitespace_nowrap()
                             .text_size(theme.font_px(11.0))
-                            .font_weight(if is_today || is_release {
+                            .font_weight(if is_today {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::NORMAL
                             })
                             .bg(if is_today {
                                 theme.accent_fill
-                            } else if is_release {
-                                release_fill.opacity(0.16)
                             } else {
                                 gpui::transparent_black()
                             })
                             .text_color(if is_today {
                                 theme.on_accent
-                            } else if is_release {
-                                release_text
                             } else {
                                 match day_kind {
                                     DayKind::Weekend => theme.text_muted,
@@ -394,6 +497,17 @@ pub(super) fn render_timeline_header(
                             })
                             .child(label),
                     )
+                    .when(!is_today && matches!(date_release, Some(false)), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(2.0))
+                                .left(px(((day_width - 3.0) * 0.5).round()))
+                                .size(px(3.0))
+                                .rounded_full()
+                                .bg(theme.release_flag_upcoming.pole),
+                        )
+                    })
             }))
     } else if is_week_scale {
         // Week view: group into Monday-aligned weekly cells with readable date ranges.
@@ -533,6 +647,19 @@ pub(super) fn render_timeline_header(
         .flex()
         .flex_col()
         .bg(theme.sidebar)
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                let date = timeline_date_at_x(
+                    this.timeline_origin_x.get(),
+                    f32::from(event.position.x),
+                    timeline_start,
+                    day_width,
+                );
+                this.open_timeline_release_menu(date, Vec::new(), event.position, cx);
+            }),
+        )
         .child(
             div()
                 .h(px(22.0))
@@ -575,52 +702,118 @@ pub(super) fn render_timeline_header(
                 .w_full()
                 .border_t_1()
                 .border_color(theme.grid_line)
+                .when_some(today_band_left, |el, left| {
+                    el.child(render_today_column_band(left, day_width, theme))
+                })
+                .children(visible_release_stems.into_iter().map(
+                    |(anchor_x, all_released, is_hovered)| {
+                        render_release_guide_line(anchor_x, 3.5, all_released, is_hovered, theme)
+                    },
+                ))
                 .children(placed_flags.into_iter().map(|flag| {
-                    let project_id = ctx.view.selected_project_id;
+                    let first_id = flag.release_ids.first().copied();
+                    let menu_ids = flag.release_ids.clone();
+                    let primary_date = flag.primary_date;
+                    let is_hovered = hovered_release_date == Some(primary_date)
+                        || hovered_release_id.is_some_and(|id| flag.release_ids.contains(&id));
+                    let tokens = if flag.all_released {
+                        theme.release_flag_released
+                    } else {
+                        theme.release_flag_upcoming
+                    };
+                    let flag_bg = if is_hovered {
+                        tokens.bg_hover
+                    } else {
+                        tokens.bg
+                    };
+                    let box_width = (flag.right - flag.left).max(1.0);
+                    let mut pill = div()
+                        .id(("release-flag", flag.key))
+                        .h(px(17.0))
+                        .px(px(5.5))
+                        .bg(flag_bg)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(theme.font_px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text)
+                        .cursor_pointer()
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            this.set_hovered_release(first_id, Some(primary_date), *hovered, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_releases_drawer(first_id, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_timeline_release_menu(
+                                    primary_date,
+                                    menu_ids.clone(),
+                                    event.position,
+                                    cx,
+                                );
+                            }),
+                        );
+                    if flag.pinned_left {
+                        pill = pill
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(tokens.pole.opacity(0.45))
+                            .shadow(vec![BoxShadow {
+                                color: gpui::black().opacity(if theme.is_dark {
+                                    0.35
+                                } else {
+                                    0.12
+                                }),
+                                offset: point(px(0.0), px(1.0)),
+                                blur_radius: px(4.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }]);
+                    } else {
+                        let pole_width = if flag.all_released { 1.5 } else { 2.0 };
+                        pill = pill
+                            .rounded_l(px(4.0))
+                            .rounded_r(px(0.0))
+                            .border_r(px(pole_width))
+                            .border_color(tokens.pole);
+                    }
+                    if flag.all_released {
+                        pill = pill
+                            .gap(px(3.0))
+                            .child(div().text_size(px(9.0)).line_height(px(10.0)).child("✓"))
+                            .child(flag.label);
+                    } else {
+                        pill = pill
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .size(px(4.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(tokens.pole),
+                            )
+                            .child(flag.label);
+                    }
                     div()
                         .absolute()
-                        .top_0()
-                        .bottom_0()
+                        .top(px(3.5))
                         .left(px(flag.left))
-                        .h_full()
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(flag.anchor_x - flag.left))
-                                .w(px(1.5))
-                                .bg(release_fill.opacity(0.55)),
-                        )
-                        .child(
-                            div()
-                                .id(("release-flag", flag.key))
-                                .absolute()
-                                .top(px(1.0))
-                                .left_0()
-                                .h(px(18.0))
-                                .px_1p5()
-                                .rounded_full()
-                                .bg(release_fill)
-                                .shadow_sm()
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .text_size(theme.font_px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.on_accent)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _event, _window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(project_id) = project_id {
-                                            this.open_project_inspector(project_id, cx);
-                                        }
-                                    }),
-                                )
-                                .child(flag.label),
-                        )
+                        .w(px(box_width))
+                        .h(px(17.0))
+                        .flex()
+                        .items_center()
+                        .when(flag.pinned_left, gpui::Styled::justify_start)
+                        .when(!flag.pinned_left, gpui::Styled::justify_end)
+                        .child(pill)
                 })),
         )
 }
@@ -630,28 +823,45 @@ struct PlacedFlag {
     anchor_x: f32,
     left: f32,
     right: f32,
+    pinned_left: bool,
+    primary_date: CivilDate,
     primary_label: SharedString,
     label: SharedString,
-    total_count: u32,
+    release_ids: Vec<ProjectReleaseId>,
+    all_released: bool,
 }
 
-fn layout_flag_bounds(anchor_x: f32, width: f32, min_left: f32, max_right: f32) -> (f32, f32) {
-    let right = (anchor_x + width - 10.0).min(max_right);
-    let left = (anchor_x - 10.0).min(right - width).max(min_left);
-    let final_right = (left + width).min(max_right);
-    (left, final_right)
+/// Anchors the flag pill flush to the right boundary of its release date,
+/// expanding leftward so the body sits directly over the release day. Only
+/// pins to `min_left` when the vertical guide line is still inside the left
+/// viewport edge (`anchor_x >= scrolled_x`); no right-edge pinning.
+fn layout_flag_bounds(
+    anchor_x: f32,
+    width: f32,
+    scrolled_x: f32,
+    min_left: f32,
+) -> (f32, f32, bool) {
+    let pinned_left = anchor_x >= scrolled_x && anchor_x - width < min_left;
+    let left = if pinned_left {
+        min_left
+    } else {
+        anchor_x - width
+    };
+    let right = left + width;
+    (left, right, pinned_left)
 }
 
 fn estimate_release_flag_width(label: &str, font_px: f32) -> f32 {
     let mut width = 0.0_f32;
     for ch in label.chars() {
-        width += if ch.is_ascii() {
-            font_px * 0.65
-        } else {
-            font_px * 1.08
+        width += match ch {
+            ' ' | '.' | ',' | ':' | ';' | '!' | 'i' | 'l' | 'I' | '|' => font_px * 0.28,
+            c if c.is_ascii() => font_px * 0.56,
+            _ => font_px * 0.90,
         };
     }
-    width + 22.0
+    // 11px horizontal padding (`px(5.5)` * 2) + 2px flagpole border + ~8px indicator & gap.
+    width + 21.0
 }
 
 fn plan_release_flags(
@@ -666,9 +876,8 @@ fn plan_release_flags(
     let scrolled_x = (-timeline_scroll_left).max(0.0);
     let viewport_w = viewport_w.max(120.0);
     let min_left = scrolled_x + 4.0;
-    let max_right = (scrolled_x + viewport_w - 4.0).max(min_left + 24.0);
-    let font_px = f32::from(theme.font_px(11.0));
-    let mut sorted: Vec<(CivilDate, f32, SharedString)> = releases
+    let font_px = f32::from(theme.font_px(10.5));
+    let mut sorted: Vec<(CivilDate, f32, ProjectReleaseId, SharedString, bool)> = releases
         .iter()
         .filter_map(|milestone| {
             let offset = timeline_start.days_between(milestone.date);
@@ -679,29 +888,39 @@ fn plan_release_flags(
             if offset_usize >= total_days {
                 return None;
             }
-            let x = (f32_from_i64(offset) + 0.5) * day_width;
-            if x + 2.0 < scrolled_x || x - 2.0 > scrolled_x + viewport_w {
+            let x = release_anchor_x(offset, day_width);
+            let est_w = estimate_release_flag_width(&milestone.label, font_px);
+            // Strictly drop the flag the instant its vertical guide line scrolls past the left edge.
+            if x < scrolled_x || x - est_w > scrolled_x + viewport_w {
                 return None;
             }
-            Some((milestone.date, x, milestone.label.clone()))
+            Some((
+                milestone.date,
+                x,
+                milestone.id,
+                milestone.label.clone(),
+                milestone.released,
+            ))
         })
         .collect();
-    sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    sorted.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
 
     let mut placed: Vec<PlacedFlag> = Vec::new();
-    for (index, (_date, anchor_x, label)) in sorted.into_iter().enumerate() {
+    for (index, (date, anchor_x, release_id, label, released)) in sorted.into_iter().enumerate() {
         let width = estimate_release_flag_width(&label, font_px);
-        let (left, right) = layout_flag_bounds(anchor_x, width, min_left, max_right);
+        let (left, right, pinned_left) = layout_flag_bounds(anchor_x, width, scrolled_x, min_left);
         if let Some(top) = placed.last_mut()
             && left < top.right + 4.0
         {
-            top.total_count += 1;
-            top.label = format!("{} +{}", top.primary_label, top.total_count - 1).into();
+            top.release_ids.push(release_id);
+            top.all_released = top.all_released && released;
+            top.label = format!("{} +{}", top.primary_label, top.release_ids.len() - 1).into();
             let merged_width = estimate_release_flag_width(&top.label, font_px);
-            let (new_left, new_right) =
-                layout_flag_bounds(top.anchor_x, merged_width, min_left, max_right);
+            let (new_left, new_right, new_pinned_left) =
+                layout_flag_bounds(top.anchor_x, merged_width, scrolled_x, min_left);
             top.left = new_left;
             top.right = new_right;
+            top.pinned_left = new_pinned_left;
             while placed.len() >= 2 {
                 let last_index = placed.len() - 1;
                 let overlap = {
@@ -719,13 +938,16 @@ fn plan_release_flags(
                     placed.push(last);
                     break;
                 };
-                prev.total_count += last.total_count;
-                prev.label = format!("{} +{}", prev.primary_label, prev.total_count - 1).into();
+                prev.release_ids.extend(last.release_ids);
+                prev.all_released = prev.all_released && last.all_released;
+                prev.label =
+                    format!("{} +{}", prev.primary_label, prev.release_ids.len() - 1).into();
                 let merged_width = estimate_release_flag_width(&prev.label, font_px);
-                let (new_left, new_right) =
-                    layout_flag_bounds(prev.anchor_x, merged_width, min_left, max_right);
+                let (new_left, new_right, new_pinned_left) =
+                    layout_flag_bounds(prev.anchor_x, merged_width, scrolled_x, min_left);
                 prev.left = new_left;
                 prev.right = new_right;
+                prev.pinned_left = new_pinned_left;
             }
         } else {
             placed.push(PlacedFlag {
@@ -733,9 +955,12 @@ fn plan_release_flags(
                 anchor_x,
                 left,
                 right,
+                pinned_left,
+                primary_date: date,
                 primary_label: label.clone(),
                 label,
-                total_count: 1,
+                release_ids: vec![release_id],
+                all_released: released,
             });
         }
     }
@@ -833,20 +1058,6 @@ pub(super) fn render_timeline_row(
         .cloned()
         .unwrap_or_else(|| super::format_bar_label(task));
 
-    let launch_marker_left = task.expected_launch_date.and_then(|launch| {
-        let offset = timeline_start.days_between(launch);
-        if offset >= 0 && usize::try_from(offset).is_ok_and(|o| o < total_days) {
-            Some((f32_from_i64(offset) + 0.5) * day_width - 1.5)
-        } else {
-            None
-        }
-    });
-    let launch_color = if task.is_launch_at_risk() {
-        theme.danger
-    } else {
-        theme.success
-    };
-
     let visible_left = (-f32::from(view.timeline_h_scroll.offset().x)).max(0.0);
     let visible_right = visible_left + ctx.timeline_viewport_width;
     let bar_clipped_left = (visible_left - bar_left).max(0.0);
@@ -937,6 +1148,23 @@ pub(super) fn render_timeline_row(
             )
         })
         .collect();
+    let tier = task.lifecycle_tier(&view.project_releases, today);
+    let base_opacity = match tier {
+        flux_core::TaskLifecycleTier::Active => 1.0,
+        flux_core::TaskLifecycleTier::CoolingOff => 0.55,
+        flux_core::TaskLifecycleTier::Historical => {
+            let fade = view.history_fade_in.get(&task_id).map_or(1.0, |started| {
+                let t = (started.elapsed().as_secs_f32() / 0.115).clamp(0.0, 1.0);
+                1.0 - (1.0 - t) * (1.0 - t)
+            });
+            0.45 * fade
+        }
+    };
+    let row_opacity = match view.hovered_release_id {
+        Some(hovered_rid) if task.release_id == Some(hovered_rid) => base_opacity.max(0.88),
+        Some(_) => base_opacity * 0.35,
+        None => base_opacity,
+    };
     div()
         .id(("timeline-row", raw_id))
         .relative()
@@ -944,6 +1172,7 @@ pub(super) fn render_timeline_row(
         .h(px(ROW_HEIGHT))
         .flex_shrink_0()
         .flex()
+        .when(row_opacity < 0.999, |el| el.opacity(row_opacity))
         .border_b_1()
         .border_color(theme.grid_line)
         .when(is_selected, |el| {
@@ -954,10 +1183,11 @@ pub(super) fn render_timeline_row(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 this.dismiss_overlays(cx);
                 this.select_task(task_id, cx);
+                window.focus(&this.focus_handle, cx);
                 let start_x: f32 = event.position.x.into();
                 this.start_timeline_pan(start_x, cx);
             }),
@@ -1004,6 +1234,7 @@ pub(super) fn render_timeline_row(
                         }
                         this.dismiss_overlays(cx);
                         this.select_task(task_id, cx);
+                        window.focus(&this.focus_handle, cx);
                         if can_drag_bar {
                             let start_x: f32 = event.position.x.into();
                             this.start_bar_drag(task_id, BarDragMode::Move, start_x, cx);
@@ -1176,13 +1407,7 @@ pub(super) fn render_timeline_row(
                 }),
         )
         .when(show_outside_title && bar_drag_preview.is_none(), |el| {
-            let mut title_left = bar_left + bar_width + 8.0;
-            if let Some(marker_x) = launch_marker_left
-                && marker_x >= bar_left + bar_width - 2.0
-                && marker_x <= title_left + 120.0
-            {
-                title_left = title_left.max(marker_x + 9.0);
-            }
+            let title_left = bar_left + bar_width + 8.0;
             el.child(
                 div()
                     .absolute()
@@ -1244,18 +1469,6 @@ pub(super) fn render_timeline_row(
             theme,
             cx,
         ))
-        .when_some(launch_marker_left, |el, left| {
-            el.child(
-                div()
-                    .absolute()
-                    .top(px(4.0))
-                    .left(px(left))
-                    .w(px(3.0))
-                    .h(px(ROW_HEIGHT - 8.0))
-                    .rounded_full()
-                    .bg(launch_color),
-            )
-        })
         .when(cx.has_active_drag(), |el| {
             let half_h = ROW_HEIGHT * 0.5;
             el.child(
@@ -1366,10 +1579,10 @@ pub(super) fn render_expected_delivery_markers(
                 .filter(|(_, date)| date == display_date)
                 .count();
             let offset = timeline_start.days_between(*display_date);
-            let slot_spacing = if count > 1 { 18.0 } else { 0.0 };
+            let slot_spacing = if count > 1 { 16.0 } else { 0.0 };
             let slot_offset =
-                (f32_from_usize(slot) - (f32_from_usize(count) - 1.0) / 2.0) * slot_spacing;
-            let left = (f32_from_i64(offset) + 0.5) * day_width + slot_offset - 12.0;
+                -f32_from_usize(count.saturating_sub(1).saturating_sub(slot)) * slot_spacing;
+            let left = day_right_anchor_x(offset, day_width) + slot_offset - 12.0;
             let stage_id = stage.id;
             let display_date = *display_date;
             let marker_key = u64::try_from(stage_id.as_i64()).unwrap_or(0);
@@ -1805,64 +2018,171 @@ pub(super) fn shorten_chars(value: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProjectReleaseMilestone, header_height_with_track, plan_release_flags};
+    use super::{
+        ProjectReleaseMilestone, day_right_anchor_x, header_height_with_track, plan_release_flags,
+        release_anchor_x,
+    };
     use crate::Theme;
-    use flux_core::CivilDate;
+    use flux_core::{CivilDate, ProjectReleaseId};
 
     #[test]
-    fn release_flags_collapse_with_accurate_count_and_anchor_bounds() {
+    fn release_anchor_x_aligns_to_day_right_boundary() {
+        assert!((release_anchor_x(3, 52.0) - 4.0 * 52.0).abs() < f32::EPSILON);
+        assert!((release_anchor_x(9, 52.0) - 10.0 * 52.0).abs() < f32::EPSILON);
+        assert!((release_anchor_x(2, 12.3).fract()).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn day_right_anchor_x_insets_from_next_day_across_scales() {
+        // Day scale (52px): 8px inset from right edge (44px into the day).
+        assert!((day_right_anchor_x(3, 52.0) - (4.0 * 52.0 - 8.0)).abs() < f32::EPSILON);
+        assert!((day_right_anchor_x(9, 52.0) - (10.0 * 52.0 - 8.0)).abs() < f32::EPSILON);
+        // Week scale (22px): 3px inset.
+        assert!((day_right_anchor_x(5, 22.0) - (6.0 * 22.0 - 3.0)).abs() < f32::EPSILON);
+        // Month scale (8px): 2px minimum inset.
+        assert!((day_right_anchor_x(5, 8.0) - (6.0 * 8.0 - 2.0)).abs() < f32::EPSILON);
+        // Fractional day widths still snap to integer pixel coordinates.
+        assert!((day_right_anchor_x(2, 12.3).fract()).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn release_flags_anchor_and_left_only_pinning() {
         let start = CivilDate::new(2026, 12, 1).unwrap_or_else(CivilDate::today);
         let theme = Theme::dark();
 
-        // Milestone track height is permanently fixed at 66px even with zero releases.
-        assert!((header_height_with_track(false) - 66.0).abs() < f32::EPSILON);
-        assert!((header_height_with_track(true) - 66.0).abs() < f32::EPSILON);
+        // Header height = HEADER_HEIGHT (46) + MILESTONE_TRACK_HEIGHT (24) = 70px.
+        assert!((header_height_with_track(false) - 70.0).abs() < f32::EPSILON);
+        assert!((header_height_with_track(true) - 70.0).abs() < f32::EPSILON);
 
-        // Single flag preserves exact label and anchors near day center.
+        // Single flag anchors flush to the release day's right boundary and expands leftward.
         let single = vec![ProjectReleaseMilestone {
+            id: ProjectReleaseId(1),
             date: start.add_days(5),
-            label: "◆ 1.0.0".into(),
+            label: "1.0.0".into(),
+            released: false,
         }];
         let placed = plan_release_flags(&single, start, 60, 28.0, 0.0, 600.0, theme);
         assert_eq!(placed.len(), 1);
-        assert_eq!(placed[0].label.as_ref(), "◆ 1.0.0");
-        assert!(placed[0].left >= 4.0 && placed[0].right <= 596.0);
+        assert_eq!(placed[0].label.as_ref(), "1.0.0");
+        assert!((placed[0].anchor_x - release_anchor_x(5, 28.0)).abs() < 0.01);
+        assert!((placed[0].right - placed[0].anchor_x).abs() < 0.01);
+        assert!(!placed[0].pinned_left);
+        assert_eq!(placed[0].release_ids, vec![ProjectReleaseId(1)]);
 
-        // Adjacent overlapping flags collapse to "+1" (not "+2") and stay anchored near first flag.
-        let pair = vec![
+        // Near the left viewport edge, the flag pins to min_left so it stays visible.
+        let left_edge = vec![ProjectReleaseMilestone {
+            id: ProjectReleaseId(99),
+            date: start,
+            label: "0.9.0".into(),
+            released: true,
+        }];
+        let placed_left = plan_release_flags(&left_edge, start, 60, 28.0, 0.0, 600.0, theme);
+        assert_eq!(placed_left.len(), 1);
+        assert!(placed_left[0].pinned_left);
+        assert!((placed_left[0].left - 4.0).abs() < 0.01);
+
+        // Once the vertical guide line scrolls past the left edge (`anchor_x < scrolled_x`),
+        // the flag must disappear immediately instead of staying stuck on the left border.
+        let dec10 = vec![ProjectReleaseMilestone {
+            id: ProjectReleaseId(101),
+            date: start.add_days(9), // Dec 10 -> anchor_x = 10 * 52 = 520
+            label: "1.0.0".into(),
+            released: true,
+        }];
+        let scrolled_past_1px = plan_release_flags(&dec10, start, 60, 52.0, -521.0, 600.0, theme);
+        assert!(scrolled_past_1px.is_empty());
+        let scrolled_to_dec12 = plan_release_flags(&dec10, start, 60, 52.0, -572.0, 600.0, theme);
+        assert!(scrolled_to_dec12.is_empty());
+
+        // Near the right viewport edge, NO right-edge pinning occurs: right stays equal to anchor_x.
+        let right_edge = vec![ProjectReleaseMilestone {
+            id: ProjectReleaseId(100),
+            date: start.add_days(11),
+            label: "2.0.0".into(),
+            released: false,
+        }];
+        let placed_right = plan_release_flags(&right_edge, start, 60, 52.0, 0.0, 600.0, theme);
+        assert_eq!(placed_right.len(), 1);
+        assert!(!placed_right[0].pinned_left);
+        assert!((placed_right[0].right - release_anchor_x(11, 52.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn release_flags_collapse_only_when_overlapping() {
+        let start = CivilDate::new(2026, 12, 1).unwrap_or_else(CivilDate::today);
+        let theme = Theme::dark();
+
+        // In day scale (52px), adjacent days (e.g. Dec 22 & Dec 23) with standard version tags
+        // stay separate on their own day columns instead of colliding into "+1".
+        let adjacent_day_scale = vec![
             ProjectReleaseMilestone {
+                id: ProjectReleaseId(22),
                 date: start.add_days(5),
-                label: "◆ 1.0.0".into(),
+                label: "1.0.3".into(),
+                released: false,
             },
             ProjectReleaseMilestone {
+                id: ProjectReleaseId(23),
                 date: start.add_days(6),
-                label: "◆ 1.1.0".into(),
+                label: "1.0.4".into(),
+                released: false,
+            },
+        ];
+        let placed_day =
+            plan_release_flags(&adjacent_day_scale, start, 60, 52.0, 0.0, 600.0, theme);
+        assert_eq!(placed_day.len(), 2);
+        assert_eq!(placed_day[0].label.as_ref(), "1.0.3");
+        assert_eq!(placed_day[1].label.as_ref(), "1.0.4");
+        assert!(placed_day[1].left >= placed_day[0].right + 4.0);
+
+        // Adjacent overlapping flags in narrower scale collapse to "+1" and carry both release_ids.
+        let pair = vec![
+            ProjectReleaseMilestone {
+                id: ProjectReleaseId(1),
+                date: start.add_days(5),
+                label: "1.0.0".into(),
+                released: false,
+            },
+            ProjectReleaseMilestone {
+                id: ProjectReleaseId(2),
+                date: start.add_days(6),
+                label: "1.1.0".into(),
+                released: false,
             },
         ];
         let placed_pair = plan_release_flags(&pair, start, 60, 28.0, 0.0, 600.0, theme);
         assert_eq!(placed_pair.len(), 1);
-        assert_eq!(placed_pair[0].label.as_ref(), "◆ 1.0.0 +1");
-        assert!((placed_pair[0].left - (placed_pair[0].anchor_x - 10.0)).abs() < 1.0);
-        assert!(placed_pair[0].right <= 596.0);
+        assert_eq!(placed_pair[0].label.as_ref(), "1.0.0 +1");
+        assert_eq!(
+            placed_pair[0].release_ids,
+            vec![ProjectReleaseId(1), ProjectReleaseId(2)]
+        );
 
-        // Chained overlap of 3 flags collapses to "+2" and clamps right edge within viewport.
+        // Chained overlap of 3 flags in week scale (22px) collapses to "+2".
         let near_edge = vec![
             ProjectReleaseMilestone {
+                id: ProjectReleaseId(10),
                 date: start.add_days(18),
-                label: "◆ 2.0.0".into(),
+                label: "2.0.0".into(),
+                released: false,
             },
             ProjectReleaseMilestone {
+                id: ProjectReleaseId(11),
                 date: start.add_days(19),
-                label: "◆ 2.1.0".into(),
+                label: "2.1.0".into(),
+                released: false,
             },
             ProjectReleaseMilestone {
+                id: ProjectReleaseId(12),
                 date: start.add_days(20),
-                label: "◆ 2.2.0".into(),
+                label: "2.2.0".into(),
+                released: true,
             },
         ];
-        let placed_edge = plan_release_flags(&near_edge, start, 60, 28.0, 0.0, 600.0, theme);
+        let placed_edge = plan_release_flags(&near_edge, start, 60, 22.0, 0.0, 500.0, theme);
         assert_eq!(placed_edge.len(), 1);
-        assert_eq!(placed_edge[0].label.as_ref(), "◆ 2.0.0 +2");
-        assert!(placed_edge[0].right <= 596.0);
+        assert_eq!(placed_edge[0].label.as_ref(), "2.0.0 +2");
+        assert_eq!(placed_edge[0].release_ids.len(), 3);
+        assert!(!placed_edge[0].all_released);
     }
 }

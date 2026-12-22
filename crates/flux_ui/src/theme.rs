@@ -30,6 +30,18 @@ fn sidebar_vibrant_for(sidebar: Hsla, transparency: u8) -> Hsla {
     }
 }
 
+/// Visual tokens for a release milestone flag & vertical guide line state
+/// (released vs. upcoming) on the Gantt timeline.
+#[derive(Debug, Clone, Copy)]
+pub struct ReleaseFlagTokens {
+    pub bg: Hsla,
+    pub bg_hover: Hsla,
+    pub pole: Hsla,
+    pub text: Hsla,
+    pub line: Hsla,
+    pub line_hover: Hsla,
+}
+
 /// Centralized macOS semantic design tokens stored as a GPUI `Global`.
 ///
 /// Colors follow Apple HIG contrast targets (>= 4.5:1 for body and button text)
@@ -90,6 +102,10 @@ pub struct Theme {
     pub priority_p2: ColorPair,
     pub warning: ColorPair,
     pub release: ColorPair,
+    pub today_column_bg: Hsla,
+    pub today_column_border: Hsla,
+    pub release_flag_released: ReleaseFlagTokens,
+    pub release_flag_upcoming: ReleaseFlagTokens,
     pub gantt_bar_colors: [Hsla; 6],
 }
 
@@ -146,6 +162,24 @@ impl Theme {
             priority_p2: pair(0x0064_748B, 0x0047_5569),
             warning: pair(0x00D9_7706, 0x0092_400E),
             release: pair(0x00BE_185D, 0x009D_174D),
+            today_column_bg: Hsla::from(rgb(0x0025_63EB)).opacity(0.06),
+            today_column_border: Hsla::from(rgb(0x0025_63EB)).opacity(0.14),
+            release_flag_released: ReleaseFlagTokens {
+                bg: Hsla::from(rgb(0x0010_B981)).opacity(0.10),
+                bg_hover: Hsla::from(rgb(0x0010_B981)).opacity(0.18),
+                pole: Hsla::from(rgb(0x0005_9669)).opacity(0.65),
+                text: rgb(0x0004_7857).into(),
+                line: Hsla::from(rgb(0x0005_9669)).opacity(0.24),
+                line_hover: Hsla::from(rgb(0x0005_9669)).opacity(0.72),
+            },
+            release_flag_upcoming: ReleaseFlagTokens {
+                bg: Hsla::from(rgb(0x00E1_1D48)).opacity(0.10),
+                bg_hover: Hsla::from(rgb(0x00E1_1D48)).opacity(0.18),
+                pole: rgb(0x00E1_1D48).into(),
+                text: rgb(0x00BE_123C).into(),
+                line: Hsla::from(rgb(0x00E1_1D48)).opacity(0.30),
+                line_hover: Hsla::from(rgb(0x00E1_1D48)).opacity(0.80),
+            },
             gantt_bar_colors: [
                 rgb(0x0002_84C7).into(), // Sky
                 rgb(0x007C_3AED).into(), // Violet
@@ -207,6 +241,24 @@ impl Theme {
             priority_p2: pair(0x0094_A3B8, 0x00CB_D5E1),
             warning: pair(0x00F5_9E0B, 0x00FC_D34D),
             release: pair(0x00BE_185D, 0x00F4_72B6),
+            today_column_bg: Hsla::from(rgb(0x003B_82F6)).opacity(0.085),
+            today_column_border: Hsla::from(rgb(0x0060_A5FA)).opacity(0.16),
+            release_flag_released: ReleaseFlagTokens {
+                bg: Hsla::from(rgb(0x0034_D399)).opacity(0.10),
+                bg_hover: Hsla::from(rgb(0x0034_D399)).opacity(0.18),
+                pole: Hsla::from(rgb(0x0034_D399)).opacity(0.62),
+                text: Hsla::from(rgb(0x006E_E7B7)).opacity(0.85),
+                line: Hsla::from(rgb(0x0034_D399)).opacity(0.22),
+                line_hover: Hsla::from(rgb(0x0034_D399)).opacity(0.72),
+            },
+            release_flag_upcoming: ReleaseFlagTokens {
+                bg: Hsla::from(rgb(0x00F4_3F5E)).opacity(0.14),
+                bg_hover: Hsla::from(rgb(0x00F4_3F5E)).opacity(0.24),
+                pole: rgb(0x00F4_3F5E).into(),
+                text: rgb(0x00FD_A4AF).into(),
+                line: Hsla::from(rgb(0x00F4_3F5E)).opacity(0.34),
+                line_hover: Hsla::from(rgb(0x00F4_3F5E)).opacity(0.85),
+            },
             gantt_bar_colors: [
                 rgb(0x0038_BDF8).into(), // Sky
                 rgb(0x00A7_8BFA).into(), // Violet

@@ -154,6 +154,8 @@ pub struct TextInput {
     embedded: bool,
     /// Automatically blurs the input after emitting `Submit` on Enter.
     blur_on_submit: bool,
+    /// Optional focus handle to restore focus to on Escape or `blur_on_submit`.
+    return_focus: Option<FocusHandle>,
     /// Optional custom font size (in pt, scaled by Theme) for title fields.
     custom_font_size: Option<f32>,
     /// Renders text in semibold weight (for Inspector title fields).
@@ -195,6 +197,7 @@ impl TextInput {
             borderless: false,
             embedded: false,
             blur_on_submit: false,
+            return_focus: None,
             custom_font_size: None,
             semibold: false,
             error_highlight: false,
@@ -231,6 +234,13 @@ impl TextInput {
     /// Configures the input to blur itself on Enter right after emitting `Submit`.
     pub const fn with_blur_on_submit(mut self) -> Self {
         self.blur_on_submit = true;
+        self
+    }
+
+    /// Configures a fallback `FocusHandle` (typically the workspace root) that
+    /// receives focus when the user presses Escape or submits with `blur_on_submit`.
+    pub fn with_return_focus(mut self, handle: FocusHandle) -> Self {
+        self.return_focus = Some(handle);
         self
     }
 
@@ -1020,7 +1030,11 @@ impl TextInput {
             "enter" => {
                 cx.emit(TextInputEvent::Submit);
                 if self.blur_on_submit {
-                    window.blur(cx);
+                    if let Some(handle) = &self.return_focus {
+                        window.focus(handle, cx);
+                    } else {
+                        window.blur(cx);
+                    }
                 }
                 cx.stop_propagation();
             }
@@ -1034,6 +1048,9 @@ impl TextInput {
             }
             "escape" => {
                 cx.emit(TextInputEvent::Cancel);
+                if let Some(handle) = &self.return_focus {
+                    window.focus(handle, cx);
+                }
                 cx.stop_propagation();
             }
             "backspace" => {

@@ -35,7 +35,6 @@ pub(super) fn render_date_picker_cell(
     } = props;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
     let id_prefix = match field {
-        DateField::ExpectedLaunch => "date-launch",
         DateField::StartDate => "date-start",
         DateField::EndDate => "date-end",
     };
@@ -106,14 +105,44 @@ pub(super) fn render_active_task_date_picker(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Option<gpui::AnyElement> {
     let picker = view.active_date_picker().copied()?;
-    let DatePickerTarget::TaskField { task_id, field } = picker.target else {
-        return None;
-    };
-    let task = view.tasks.iter().find(|task| task.id == task_id)?;
-    let (selected_date, min_date) = match field {
-        DateField::ExpectedLaunch => (task.expected_launch_date, None),
-        DateField::StartDate => (Some(task.start_date), None),
-        DateField::EndDate => (Some(task.end_date), Some(task.start_date)),
+    let (selected_date, min_date) = match picker.target {
+        DatePickerTarget::TaskField { task_id, field } => {
+            let task = view.tasks.iter().find(|task| task.id == task_id)?;
+            match field {
+                DateField::StartDate => (Some(task.start_date), None),
+                DateField::EndDate => (Some(task.end_date), Some(task.start_date)),
+            }
+        }
+        DatePickerTarget::ProjectRelease { release_id, .. } => {
+            let selected = view
+                .project_releases
+                .iter()
+                .find(|r| r.id == release_id)
+                .and_then(|r| r.release_date);
+            (selected, None)
+        }
+        DatePickerTarget::ProjectReleaseDraft { .. } => (view.inspector_new_release_date, None),
+        DatePickerTarget::ReleasePickerDraft => {
+            let selected = view
+                .release_picker
+                .as_ref()
+                .and_then(|p| p.new_release_date);
+            (selected, None)
+        }
+        DatePickerTarget::TimelineReleaseEditorDraft => {
+            let selected = view
+                .timeline_release_editor
+                .as_ref()
+                .and_then(|e| e.release_date);
+            (selected, None)
+        }
+        DatePickerTarget::PublishDialogDraft => {
+            let selected = view
+                .publish_release_dialog
+                .as_ref()
+                .and_then(|d| d.new_release_date);
+            (selected, None)
+        }
     };
     Some(
         render_calendar_popover(picker, selected_date, min_date, &[], theme, cx).into_any_element(),
@@ -224,19 +253,17 @@ pub(crate) fn render_calendar_popover(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
     let (allow_clear, target) = match picker.target {
-        DatePickerTarget::TaskField { field, .. } => (
-            matches!(field, DateField::ExpectedLaunch),
-            CalendarPickerTarget::TaskField,
-        ),
+        DatePickerTarget::TaskField { .. } => (false, CalendarPickerTarget::TaskField),
         DatePickerTarget::ProjectRelease { release_id, .. } => (
             true,
             CalendarPickerTarget::ProjectRelease {
                 release_id: release_id.as_i64(),
             },
         ),
-        DatePickerTarget::ProjectReleaseDraft { .. } => {
-            (false, CalendarPickerTarget::ProjectReleaseDraft)
-        }
+        DatePickerTarget::ProjectReleaseDraft { .. }
+        | DatePickerTarget::ReleasePickerDraft
+        | DatePickerTarget::TimelineReleaseEditorDraft
+        | DatePickerTarget::PublishDialogDraft => (true, CalendarPickerTarget::ProjectReleaseDraft),
     };
     deferred(
         anchored()
@@ -275,7 +302,7 @@ pub(crate) fn render_calendar_popover(
                     )),
             ),
     )
-    .with_priority(3)
+    .with_priority(5)
 }
 
 #[allow(clippy::too_many_lines)]

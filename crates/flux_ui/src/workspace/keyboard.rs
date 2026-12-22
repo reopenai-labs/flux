@@ -91,6 +91,14 @@ impl WorkspaceView {
                 return;
             }
         }
+        if self.publish_release_dialog.is_some()
+            && self.active_date_picker().is_none()
+            && event.keystroke.key == "enter"
+        {
+            self.confirm_publish_release_dialog(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key != "escape" {
             return;
         }
@@ -120,20 +128,36 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        if self.active_date_picker().is_some() {
+            self.set_active_date_picker(None);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.publish_release_dialog.is_some() {
+            self.close_publish_release_dialog(cx);
+            window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.active_dropdown().is_some()
-            || self.active_date_picker().is_some()
             || self.context_menu().is_some()
             || self.group_context_menu().is_some()
             || self.header_context_menu().is_some()
             || self.filter_menu_open().is_some()
             || self.date_cell_menu().is_some()
+            || self.timeline_release_menu().is_some()
             || self.task_links_popover().is_some()
             || self.assignee_picker.is_some()
+            || self.release_picker.is_some()
+            || self.timeline_release_editor.is_some()
             || self.inspector_color_picker_open
             || self.inspector_group_picker_open
         {
             self.clear_all_popovers();
             self.close_assignee_picker(cx);
+            self.close_release_picker(cx);
+            self.close_timeline_release_editor(cx);
             self.inspector_color_picker_open = false;
             self.inspector_group_picker_open = false;
             window.focus(&self.focus_handle, cx);
@@ -144,6 +168,34 @@ impl WorkspaceView {
         if self.markdown_edit.is_some() {
             self.cancel_markdown_edit(cx);
             window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.inspector_release_rename.is_some()
+            || self.inspector_release_notes_edit.is_some()
+            || self.inspector_member_rename.is_some()
+            || self.inspector_adding_release
+            || self.inspector_adding_member
+            || self.inspector_adding_link
+            || self.inspector_link_edit_index.is_some()
+        {
+            self.inspector_release_rename = None;
+            self.inspector_release_notes_edit = None;
+            self.inspector_member_rename = None;
+            if self.inspector_adding_release {
+                self.cancel_new_release_draft(cx);
+            }
+            if self.inspector_adding_member {
+                self.inspector_adding_member = false;
+                self.inspector_new_member_input
+                    .update(cx, |input, cx| input.set_value("", cx));
+            }
+            if self.inspector_adding_link || self.inspector_link_edit_index.is_some() {
+                self.reset_task_link_draft(cx);
+            }
+            self.inspector_error = None;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
             cx.stop_propagation();
             return;
         }

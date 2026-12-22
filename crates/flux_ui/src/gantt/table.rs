@@ -17,6 +17,131 @@ use gpui::{
 };
 use std::sync::Arc;
 
+#[allow(clippy::too_many_lines)]
+fn render_release_cell(
+    view: &WorkspaceView,
+    task: &Task,
+    width: f32,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Stateful<Div> {
+    let task_id = task.id;
+    let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
+    let today = flux_core::CivilDate::today();
+    let release = task
+        .release_id
+        .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid));
+
+    let badge: gpui::AnyElement = if let Some(rel) = release {
+        if rel.released {
+            div()
+                .max_w_full()
+                .h(px(21.0))
+                .px_1p5()
+                .rounded(px(4.0))
+                .bg(theme.success.opacity(0.12))
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .text_size(theme.font_px(11.0))
+                .text_color(theme.stage_release.text)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{} ✓", rel.version)),
+                )
+                .into_any_element()
+        } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
+            div()
+                .max_w_full()
+                .h(px(21.0))
+                .px_1p5()
+                .rounded(px(4.0))
+                .bg(theme.danger.opacity(0.12))
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .text_size(theme.font_px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.priority_p0.text)
+                .child(div().min_w_0().truncate().child(rel.version.clone()))
+                .child(div().flex_shrink_0().child(format!("(+{overdue}d)")))
+                .into_any_element()
+        } else if task.status != flux_core::TaskStatus::Done
+            && rel.release_date.is_some_and(|d| {
+                let days = today.days_between(d);
+                (0..=super::layout::EXPECTED_NEAR_DAYS).contains(&days)
+            })
+        {
+            div()
+                .max_w_full()
+                .h(px(21.0))
+                .px_1p5()
+                .rounded(px(4.0))
+                .bg(theme.warning.fill.opacity(0.16))
+                .flex()
+                .items_center()
+                .text_size(theme.font_px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.warning.text)
+                .child(div().min_w_0().truncate().child(rel.version.clone()))
+                .into_any_element()
+        } else {
+            div()
+                .max_w_full()
+                .h(px(21.0))
+                .px_1p5()
+                .rounded(px(4.0))
+                .bg(theme.accent.opacity(0.10))
+                .flex()
+                .items_center()
+                .text_size(theme.font_px(11.0))
+                .text_color(theme.accent_text)
+                .child(div().min_w_0().truncate().child(rel.version.clone()))
+                .into_any_element()
+        }
+    } else {
+        div()
+            .text_size(theme.font_px(12.0))
+            .text_color(theme.text_muted.opacity(0.65))
+            .child("—")
+            .into_any_element()
+    };
+
+    div()
+        .id(("release-cell", raw_id))
+        .w(px(width))
+        .h_full()
+        .flex_shrink_0()
+        .px_2()
+        .border_r_1()
+        .border_color(theme.grid_line)
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover.opacity(0.6)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if event.modifiers.platform || event.modifiers.shift {
+                    this.click_task_row(
+                        task_id,
+                        event.modifiers.platform,
+                        event.modifiers.shift,
+                        cx,
+                    );
+                    return;
+                }
+                let pos = point(event.position.x - px(24.0), event.position.y + px(14.0));
+                this.open_release_picker(task_id, pos, window, cx);
+            }),
+        )
+        .child(badge)
+}
+
 pub(super) fn render_table_horizontal_scrollbar(
     view: &WorkspaceView,
     pane_width: f32,
@@ -245,6 +370,25 @@ pub(super) fn render_table_group_box(
         })
         .child("⋮⋮");
 
+    let group_header_opacity = {
+        let today = flux_core::CivilDate::today();
+        let tier = flux_core::group_lifecycle_tier(tasks, &view.project_releases, today);
+        let base = match tier {
+            flux_core::TaskLifecycleTier::Active => 1.0_f32,
+            flux_core::TaskLifecycleTier::CoolingOff => 0.78_f32,
+            flux_core::TaskLifecycleTier::Historical => 0.72_f32,
+        };
+        let fade = tasks
+            .iter()
+            .filter_map(|t| view.history_fade_in.get(&t.id))
+            .min()
+            .map_or(1.0_f32, |started| {
+                let t = (started.elapsed().as_secs_f32() / 0.115).clamp(0.0, 1.0);
+                1.0 - (1.0 - t) * (1.0 - t)
+            });
+        base * fade
+    };
+
     let header_bar = div()
         .id(("group-header-bar", raw_gid))
         .relative()
@@ -258,11 +402,15 @@ pub(super) fn render_table_group_box(
         .bg(group_color.opacity(0.055))
         .border_b_1()
         .border_color(group_color.opacity(0.14))
+        .when(group_header_opacity < 0.999, |el| {
+            el.opacity(group_header_opacity)
+        })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _event, _window, cx| {
+            cx.listener(move |this, _event, window, cx| {
                 cx.stop_propagation();
                 this.select_group(group_id, cx);
+                window.focus(&this.focus_handle, cx);
             }),
         )
         .on_mouse_down(
@@ -457,7 +605,6 @@ pub(super) fn render_task_table_row(
     let task_id = task.id;
     let task_start_date = task.start_date;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
-    let at_risk = task.is_launch_at_risk();
 
     let title_text: SharedString = task.title.clone().into();
     let is_selected = view.is_task_selected(task_id);
@@ -476,6 +623,23 @@ pub(super) fn render_task_table_row(
     };
 
     let is_dragging = cx.has_active_drag();
+    let tier = task.lifecycle_tier(&view.project_releases, flux_core::CivilDate::today());
+    let base_opacity = match tier {
+        flux_core::TaskLifecycleTier::Active => 1.0,
+        flux_core::TaskLifecycleTier::CoolingOff => 0.78,
+        flux_core::TaskLifecycleTier::Historical => {
+            let fade = view.history_fade_in.get(&task_id).map_or(1.0, |started| {
+                let t = (started.elapsed().as_secs_f32() / 0.115).clamp(0.0, 1.0);
+                1.0 - (1.0 - t) * (1.0 - t)
+            });
+            0.72 * fade
+        }
+    };
+    let row_opacity = match view.hovered_release_id {
+        Some(hovered_rid) if task.release_id == Some(hovered_rid) => base_opacity.max(0.95),
+        Some(_) => base_opacity * 0.42,
+        None => base_opacity,
+    };
 
     div()
         .id(("task-row-container", raw_id))
@@ -484,6 +648,7 @@ pub(super) fn render_task_table_row(
         .flex_shrink_0()
         .flex()
         .items_center()
+        .when(row_opacity < 0.999, |el| el.opacity(row_opacity))
         .when(!hide_bottom_border, |el| {
             el.border_b_1().border_color(if is_selected {
                 theme.accent.opacity(0.4)
@@ -517,8 +682,9 @@ pub(super) fn render_task_table_row(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 this.click_task_row(task_id, event.modifiers.platform, event.modifiers.shift, cx);
+                window.focus(&this.focus_handle, cx);
                 cx.stop_propagation();
             }),
         )
@@ -557,19 +723,7 @@ pub(super) fn render_task_table_row(
                     2 => render_assignees_cell(view, task, widths[2], theme, cx).into_any_element(),
                     3 => render_stage_dropdown_cell(view, task, widths[3], theme, cx)
                         .into_any_element(),
-                    4 => render_date_picker_cell(
-                        view,
-                        DatePickerCellProps {
-                            task_id,
-                            field: DateField::ExpectedLaunch,
-                            selected_date: task.expected_launch_date,
-                            is_danger: at_risk,
-                            width: widths[4],
-                            theme,
-                        },
-                        cx,
-                    )
-                    .into_any_element(),
+                    4 => render_release_cell(view, task, widths[4], theme, cx).into_any_element(),
                     5 => render_date_picker_cell(
                         view,
                         DatePickerCellProps {

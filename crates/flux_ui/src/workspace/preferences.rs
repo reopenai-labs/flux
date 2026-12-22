@@ -203,6 +203,11 @@ impl WorkspaceView {
     }
 
     pub(super) fn can_handle_workspace_action(&self) -> bool {
-        !self.settings_open && self.confirm_dialog().is_none() && self.assignee_picker.is_none()
+        !self.settings_open
+            && self.confirm_dialog().is_none()
+            && self.assignee_picker.is_none()
+            && self.release_picker.is_none()
+            && self.timeline_release_editor.is_none()
+            && self.publish_release_dialog.is_none()
     }
 }

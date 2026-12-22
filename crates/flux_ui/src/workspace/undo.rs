@@ -182,7 +182,7 @@ pub(super) enum UndoDataUpdate {
         tasks: Vec<Task>,
         groups: Vec<TaskGroup>,
     },
-    SingleTask(Task),
+    SingleTask(Box<Task>),
     GroupMeta {
         group_id: TaskGroupId,
         name: String,
@@ -194,6 +194,7 @@ pub(super) struct UndoExecutionResult {
     pub(super) update: Option<UndoDataUpdate>,
     pub(super) reload_calendar: bool,
     pub(super) focus_task: Option<TaskId>,
+    pub(super) release_fallback_used: bool,
 }
 
 pub(super) struct DeleteUndoSnapshot {
@@ -328,6 +329,12 @@ impl WorkspaceView {
             && self.stage_popover_state.confirm.is_none()
             && self.stage_popover_state.inline_reason.is_none()
             && self.assignee_picker.is_none()
+            && self.release_picker.is_none()
+            && self.timeline_release_editor.is_none()
+            && self.publish_release_dialog.is_none()
+            && self.inspector_release_rename.is_none()
+            && self.inspector_release_notes_edit.is_none()
+            && self.inspector_member_rename.is_none()
             && self.active_drag.is_none()
             && !has_pending_stage_for_project
             && !has_queued_write_for_project
@@ -410,6 +417,7 @@ impl WorkspaceView {
                         self.retain_valid_selection();
                     }
                     Some(UndoDataUpdate::SingleTask(task)) => {
+                        let task = *task;
                         if self.tasks.iter().any(|existing| existing.id == task.id) {
                             self.apply_task_update_and_adapt_timeline(task);
                         } else {
@@ -445,7 +453,11 @@ impl WorkspaceView {
                 if outcome.reload_calendar {
                     self.reload_calendar(cx);
                 }
-                self.status_message = None;
+                self.status_message = if outcome.release_fallback_used {
+                    Some("原版本已删除，已恢复为未分配".into())
+                } else {
+                    None
+                };
                 self.show_undo_notice(format!("已{}：{label}", direction.past_tense()), cx);
             }
             Err(err) => {
@@ -538,12 +550,14 @@ fn task_result(
     task_repo: &TaskRepository,
     project_id: ProjectId,
     focus_task: Option<TaskId>,
+    release_fallback_used: bool,
 ) -> Result<UndoExecutionResult, StorageError> {
     let (tasks, groups) = load_project_tasks(task_repo, project_id)?;
     Ok(UndoExecutionResult {
         update: Some(UndoDataUpdate::Full { tasks, groups }),
         reload_calendar: false,
         focus_task,
+        release_fallback_used,
     })
 }
 
@@ -552,7 +566,33 @@ fn calendar_result() -> UndoExecutionResult {
         update: None,
         reload_calendar: true,
         focus_task: None,
+        release_fallback_used: false,
     }
+}
+
+fn execute_delete_tasks_undo(
+    task_repo: &TaskRepository,
+    project_id: ProjectId,
+    deleted: &[Task],
+    groups: &[TaskGroup],
+    slots: &[TaskOrderSlot],
+    overrides: &[WorkdayOverride],
+    is_undo: bool,
+) -> Result<UndoExecutionResult, StorageError> {
+    let fell_back = if is_undo {
+        task_repo.restore_deleted_tasks(project_id, deleted, groups, slots, overrides)?
+    } else {
+        let ids: Vec<TaskId> = deleted.iter().map(|task| task.id).collect();
+        task_repo.delete_many(&ids)?;
+        false
+    };
+    let (tasks, groups) = load_project_tasks(task_repo, project_id)?;
+    Ok(UndoExecutionResult {
+        update: Some(UndoDataUpdate::Full { tasks, groups }),
+        reload_calendar: true,
+        focus_task: deleted.first().map(|task| task.id),
+        release_fallback_used: fell_back,
+    })
 }
 
 fn execute_undo_op(
@@ -566,40 +606,35 @@ fn execute_undo_op(
     match op {
         UndoOp::TaskSnapshot { before, after } => {
             let snapshot = if is_undo { before } else { after };
-            task_repo.restore_task_snapshot(snapshot)?;
+            let fell_back = task_repo.restore_task_snapshot(snapshot)?;
+            let mut restored = (**snapshot).clone();
+            if fell_back {
+                restored.release_id = None;
+            }
             Ok(UndoExecutionResult {
-                update: Some(UndoDataUpdate::SingleTask((**snapshot).clone())),
+                update: Some(UndoDataUpdate::SingleTask(Box::new(restored))),
                 reload_calendar: false,
                 focus_task: Some(snapshot.id),
+                release_fallback_used: fell_back,
             })
         }
         UndoOp::CreateTask { snapshot } => {
-            if is_undo {
+            let fell_back = if is_undo {
                 task_repo.delete_many(&[snapshot.id])?;
+                false
             } else {
-                task_repo.restore_task_snapshot(snapshot)?;
-            }
-            task_result(task_repo, project_id, Some(snapshot.id))
+                task_repo.restore_task_snapshot(snapshot)?
+            };
+            task_result(task_repo, project_id, Some(snapshot.id), fell_back)
         }
         UndoOp::DeleteTasks {
             tasks: deleted,
             groups,
             slots,
             overrides,
-        } => {
-            if is_undo {
-                task_repo.restore_deleted_tasks(project_id, deleted, groups, slots, overrides)?;
-            } else {
-                let ids: Vec<TaskId> = deleted.iter().map(|task| task.id).collect();
-                task_repo.delete_many(&ids)?;
-            }
-            let (tasks, groups) = load_project_tasks(task_repo, project_id)?;
-            Ok(UndoExecutionResult {
-                update: Some(UndoDataUpdate::Full { tasks, groups }),
-                reload_calendar: true,
-                focus_task: deleted.first().map(|task| task.id),
-            })
-        }
+        } => execute_delete_tasks_undo(
+            task_repo, project_id, deleted, groups, slots, overrides, is_undo,
+        ),
         UndoOp::Organization { before, after } => {
             let snapshot = if is_undo { before } else { after };
             task_repo.restore_project_organization(
@@ -607,7 +642,7 @@ fn execute_undo_op(
                 &snapshot.groups,
                 &snapshot.slots,
             )?;
-            task_result(task_repo, project_id, None)
+            task_result(task_repo, project_id, None, false)
         }
         UndoOp::GroupMeta {
             group_id,
@@ -630,6 +665,7 @@ fn execute_undo_op(
                 }),
                 reload_calendar: false,
                 focus_task: None,
+                release_fallback_used: false,
             })
         }
         UndoOp::AddWorkdayOverride { item } => {
@@ -650,8 +686,8 @@ fn execute_undo_op(
         }
         UndoOp::BatchTaskFields { before, after } => {
             let slices = if is_undo { before } else { after };
-            task_repo.restore_batch_task_fields(project_id, slices)?;
-            task_result(task_repo, project_id, None)
+            let fell_back = task_repo.restore_batch_task_fields(project_id, slices)?;
+            task_result(task_repo, project_id, None, fell_back)
         }
     }
 }
@@ -669,7 +705,8 @@ mod tests {
             title: format!("任务 {id}"),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
+            completed_at: None,
             start_date: flux_core::CivilDate::from_epoch_days(20_000),
             end_date: flux_core::CivilDate::from_epoch_days(20_003),
             status: TaskStatus::Pending,

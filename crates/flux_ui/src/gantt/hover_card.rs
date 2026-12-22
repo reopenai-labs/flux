@@ -127,6 +127,7 @@ pub(super) fn expected_status_text(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_timeline_hover_card(
     task: &Task,
+    release: Option<&flux_core::ProjectRelease>,
     markdown_cache: &crate::markdown::MarkdownCache,
     calendar: &WorkCalendar,
     hovered_date: CivilDate,
@@ -463,11 +464,46 @@ pub(super) fn render_timeline_hover_card(
             &task.description,
         )
     };
-    let at_risk = task.is_launch_at_risk();
-    let launch_text: SharedString = match task.expected_launch_date {
-        Some(date) if at_risk => format!("⚠ {}", date.format_iso()).into(),
-        Some(date) => date.format_iso().into(),
-        None => "未设置".into(),
+    let (release_text, release_color): (SharedString, Hsla) = if let Some(rel) = release {
+        if rel.released {
+            let text = match rel.release_date {
+                Some(d) => format!("{} · 已于 {} 发布", rel.version, d.format_iso()),
+                None => format!("{} · 已发布", rel.version),
+            };
+            (text.into(), theme.success)
+        } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
+            let date_part = rel
+                .release_date
+                .map_or_else(String::new, |d| format!(" · 预计 {}", d.format_iso()));
+            (
+                format!("{}{date_part}（排期晚于发版 {overdue} 天）", rel.version).into(),
+                theme.danger,
+            )
+        } else if task.status != flux_core::TaskStatus::Done
+            && rel.release_date.is_some_and(|d| {
+                let days = today.days_between(d);
+                (0..=EXPECTED_NEAR_DAYS).contains(&days)
+            })
+        {
+            let date_part = rel
+                .release_date
+                .map_or_else(String::new, |d| format!(" · 预计 {}", d.format_iso()));
+            (
+                format!("{}{date_part}（临近发版）", rel.version).into(),
+                theme.warning.text,
+            )
+        } else {
+            let date_part = rel.release_date.map_or_else(
+                || " · 日期待定".to_string(),
+                |d| format!(" · 预计 {}", d.format_iso()),
+            );
+            (
+                format!("{}{date_part}", rel.version).into(),
+                theme.text_primary,
+            )
+        }
+    } else {
+        ("未分配".into(), theme.text_muted)
     };
     let note = task
         .stages
@@ -708,13 +744,9 @@ pub(super) fn render_timeline_hover_card(
                             )),
                         )
                         .child(div().flex_1().min_w_0().child(render_detail_field(
-                            "预计上线",
-                            launch_text,
-                            if at_risk {
-                                theme.danger
-                            } else {
-                                theme.text_primary
-                            },
+                            "所属版本",
+                            release_text,
+                            release_color,
                             theme,
                         ))),
                 ),
@@ -1373,6 +1405,7 @@ enum HoverCardKey {
 struct HoverCardVisibleKey {
     task_id: TaskId,
     tasks_version: u64,
+    project_meta_version: u64,
     hovered_stage: Option<(TaskId, StageId)>,
     hovered_wait_stage: Option<(TaskId, StageId)>,
     hovered_expected_stage: Option<(TaskId, StageId)>,
@@ -1397,6 +1430,10 @@ impl HoverCardKey {
             || view.active_drag.is_some()
             || view.confirm_dialog().is_some()
             || view.group_name_edit().is_some()
+            || view.assignee_picker.is_some()
+            || view.release_picker.is_some()
+            || view.timeline_release_editor.is_some()
+            || view.publish_release_dialog.is_some()
         {
             return Self::Hidden;
         }
@@ -1411,6 +1448,7 @@ impl HoverCardKey {
         Self::Visible(Box::new(HoverCardVisibleKey {
             task_id: hovered_id,
             tasks_version: view.tasks_version,
+            project_meta_version: view.project_meta_version,
             hovered_stage: view.hovered_stage,
             hovered_wait_stage: view.hovered_wait_stage,
             hovered_expected_stage: view.hovered_expected_stage,
@@ -1487,8 +1525,12 @@ impl Render for HoverCardView {
                 timeline_start,
                 view.day_width(),
             );
+            let release = task
+                .release_id
+                .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid));
             render_timeline_hover_card(
                 task,
+                release,
                 &view.markdown_cache,
                 &view.calendar,
                 hovered_date,

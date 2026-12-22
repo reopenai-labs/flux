@@ -592,6 +592,31 @@ impl Task {
             .any(|candidate| candidate.order_key() < key && candidate.state() == StageState::Done)
     }
 
+    /// Returns `true` when all pre-release stages are finished/skipped and the task
+    /// is sitting at the final `Release` stage waiting for its version to ship.
+    pub fn is_ready_for_release(&self) -> bool {
+        if self.status == crate::TaskStatus::Done || self.stages.is_empty() {
+            return false;
+        }
+        self.current_stage()
+            .is_some_and(|stage| stage.stage_key == StageKey::Release)
+    }
+
+    /// Returns `true` when the task is not yet `Done` and still has incomplete
+    /// pre-release stages (or has no stage rows yet), matching the SQL
+    /// `UNFINISHED_PRE_RELEASE_FILTER` in `flux_storage::project_repo`.
+    pub fn has_unfinished_pre_release_stages(&self) -> bool {
+        if self.status == crate::TaskStatus::Done {
+            return false;
+        }
+        if self.stages.is_empty() {
+            return true;
+        }
+        self.stages.iter().any(|stage| {
+            stage.stage_key != StageKey::Release && !stage.skipped && stage.completed_at.is_none()
+        })
+    }
+
     /// Compact label describing the current stage/state for table cells.
     pub fn stage_display_label(&self) -> String {
         if self.stages.is_empty() {
@@ -607,6 +632,11 @@ impl Task {
                 "已完成".to_string()
             };
         };
+        if stage.stage_key == StageKey::Release
+            && matches!(stage.state(), StageState::Waiting | StageState::NotStarted)
+        {
+            return "待上线".to_string();
+        }
         match stage.state() {
             StageState::Waiting => format!("等待{}", stage.stage_key.label()),
             StageState::InProgress => format!("{}中", stage.stage_key.label()),
@@ -656,7 +686,8 @@ mod tests {
             title: "Task".into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
+            completed_at: None,
             start_date: CivilDate::from_epoch_days(0),
             end_date: CivilDate::from_epoch_days(5),
             status: TaskStatus::Pending,

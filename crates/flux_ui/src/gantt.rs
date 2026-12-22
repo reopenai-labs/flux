@@ -15,11 +15,11 @@ use std::sync::Arc;
 mod date_picker;
 mod dialogs;
 mod hover_card;
-pub(crate) use date_picker::render_calendar_popover;
 pub(crate) use hover_card::HoverCardView;
 mod layout;
 mod menus;
 mod pipeline;
+mod release_menu;
 mod stage_popover;
 mod table;
 mod timeline;
@@ -29,14 +29,20 @@ use dialogs::{
     render_status_banner,
 };
 use layout::{
-    CALENDAR_TRACK_HEIGHT, GanttBodyProps, H_SCROLLBAR_HEIGHT, ProjectReleaseMilestone, ROW_HEIGHT,
-    TimelineRenderCtx, VisualBlock, blocks_total_height, build_project_release_summary,
-    build_visual_blocks, compute_visible_block_range, compute_visible_day_range, f32_from_usize,
-    header_height_with_track,
+    CALENDAR_TRACK_HEIGHT, GanttBodyProps, H_SCROLLBAR_HEIGHT, HISTORY_ANCHOR_BAR_HEIGHT,
+    HISTORY_DIVIDER_HEIGHT, HISTORY_RELEASE_HEADER_HEIGHT, PartitionCacheKey,
+    ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx, VisualBlock, blocks_total_height,
+    build_project_release_summary, build_visual_blocks, compute_visible_block_range,
+    compute_visible_day_range, f32_from_usize, find_top_anchor_task, hash_releases_for_cache,
+    header_height_with_track, partition_viewport_blocks,
 };
 pub(crate) use layout::{
-    INSPECTOR_DRAWER_WIDTH, INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH, clamp_inspector_width,
-    compute_effective_pane_width,
+    CachedViewportPartition, INSPECTOR_DRAWER_WIDTH, INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH,
+    clamp_inspector_width, compute_effective_pane_width,
+};
+pub(crate) use layout::{
+    blocks_total_height_for_workspace, build_visual_blocks as build_visual_blocks_for_workspace,
+    find_task_y_offset, partition_viewport_blocks as partition_blocks_for_workspace,
 };
 use menus::{
     render_date_cell_menu, render_filter_popover, render_group_context_menu,
@@ -198,6 +204,15 @@ pub(crate) fn render_gantt(
         .assignee_picker
         .as_ref()
         .map(|_| crate::assignee_picker::render_assignee_picker(view, theme, cx));
+    let release_picker_element = view
+        .release_picker
+        .as_ref()
+        .map(|_| crate::release_picker::render_release_picker(view, theme, cx));
+    let timeline_release_menu_element = release_menu::render_timeline_release_menu(view, theme, cx);
+    let timeline_release_editor_element =
+        release_menu::render_timeline_release_editor(view, theme, cx);
+    let publish_release_dialog_element =
+        release_menu::render_publish_release_dialog(view, theme, cx);
 
     let project_desc: SharedString = view
         .markdown_cache
@@ -359,6 +374,10 @@ pub(crate) fn render_gantt(
             gpui::ParentElement::child,
         )
         .when_some(assignee_picker_element, gpui::ParentElement::child)
+        .when_some(release_picker_element, gpui::ParentElement::child)
+        .when_some(timeline_release_menu_element, gpui::ParentElement::child)
+        .when_some(timeline_release_editor_element, gpui::ParentElement::child)
+        .when_some(publish_release_dialog_element, gpui::ParentElement::child)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -506,14 +525,24 @@ fn render_gantt_toolbar(
                                     row.when_some(release_summary, |r, summary| {
                                         r.child(
                                             div()
+                                                .id("toolbar-release-summary")
                                                 .px_2()
                                                 .py_0p5()
                                                 .rounded(px(5.0))
                                                 .flex_shrink_0()
                                                 .bg(theme.surface_selected)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(theme.accent.opacity(0.18)))
                                                 .text_size(theme.font_px(11.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.accent_text)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_releases_drawer(None, cx);
+                                                    }),
+                                                )
                                                 .child(summary),
                                         )
                                     })
@@ -586,7 +615,14 @@ fn render_gantt_toolbar(
                                 }
                             }),
                         )
-                        .child("筛选 ▾"),
+                        .child({
+                            let active_count = view.active_filter_menu_count();
+                            if active_count > 0 {
+                                format!("筛选 · {active_count} ▾")
+                            } else {
+                                "筛选 ▾".to_string()
+                            }
+                        }),
                 )
                 .when(show_legend, |el| {
                     el.child(
@@ -659,7 +695,86 @@ fn render_gantt_body(
         gantt_width,
     } = *props;
     let total_timeline_width = f32_from_usize(total_days) * day_width;
-    let visual_blocks = build_visual_blocks(visible_tasks, &view.task_groups);
+    let widths = view.col_widths;
+    let visible = view.col_visible;
+    let total_cols_width = view.total_table_columns_width();
+    let pane_width = view.table_pane_width.min(total_cols_width);
+    let max_timeline_scroll = f32::from(view.timeline_h_scroll.max_offset().x).max(0.0);
+    let timeline_scroll_left =
+        f32::from(view.timeline_h_scroll.offset().x).clamp(-max_timeline_scroll, 0.0);
+    let timeline_viewport_width =
+        (gantt_width - if view.calendar_only { 0.0 } else { pane_width }).max(day_width);
+    #[allow(clippy::cast_possible_truncation)]
+    let view_start_offset = ((-timeline_scroll_left).max(0.0) / day_width).floor() as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let view_span_days = (timeline_viewport_width / day_width).ceil().max(1.0) as i64;
+    let view_start = ctx.timeline_start.add_days(view_start_offset);
+    let view_end = view_start.add_days(view_span_days);
+    let dragged_task_id = match view.active_drag {
+        Some(crate::workspace::ActiveDrag::TaskBar(bar)) => Some(bar.task_id),
+        Some(crate::workspace::ActiveDrag::StageSegment(stage)) => Some(stage.task_id),
+        Some(crate::workspace::ActiveDrag::ExpectedMarker(marker)) => Some(marker.task_id),
+        _ => None,
+    };
+    let filters_active = view.filters_active();
+    let (visual_blocks, collapse_active_to_sticky_bar, active_task_count) = if filters_active {
+        // When the user explicitly searches or filters (e.g. by a released version),
+        // display all matching tasks directly without hiding historical rows off-viewport.
+        let raw_blocks = build_visual_blocks(visible_tasks, &view.task_groups);
+        let count = visible_tasks.len();
+        (raw_blocks, false, count)
+    } else {
+        let cache_key = PartitionCacheKey {
+            view_start,
+            view_end,
+            today: ctx.today,
+            tasks_version: view.tasks_version,
+            filter_version: view.filter_version,
+            releases_hash: hash_releases_for_cache(&view.project_releases),
+            filters_active,
+            dragged_task_id,
+            retained_revision: view.retained_history_revision,
+        };
+        let cache_hit = view
+            .history_partition_cache
+            .borrow()
+            .as_ref()
+            .filter(|cached| cached.key == cache_key)
+            .map(|cached| {
+                (
+                    cached.materialize(visible_tasks, &view.task_groups),
+                    cached.collapse_active_to_sticky_bar,
+                    cached.active_task_count,
+                )
+            });
+        if let Some(hit) = cache_hit {
+            hit
+        } else {
+            let raw_blocks = build_visual_blocks(visible_tasks, &view.task_groups);
+            let partition = partition_viewport_blocks(
+                raw_blocks,
+                &view.project_releases,
+                ctx.today,
+                view_start,
+                view_end,
+                &view.retained_history_tasks,
+                dragged_task_id,
+            );
+            let cached = CachedViewportPartition::from_partition(
+                cache_key,
+                &partition,
+                visible_tasks,
+                &view.task_groups,
+            );
+            *view.history_partition_cache.borrow_mut() = Some(cached);
+            (
+                partition.blocks,
+                partition.collapse_active_to_sticky_bar,
+                partition.active_task_count,
+            )
+        }
+    };
+    view.history_mode_active.set(collapse_active_to_sticky_bar);
     let selected_ids: HashSet<TaskId> = view.selected_task_ids.iter().copied().collect();
     let multi_drag_payload = if view.selected_task_ids.len() > 1 {
         let task_ids: Vec<TaskId> = view
@@ -680,19 +795,18 @@ fn render_gantt_body(
     } else {
         None
     };
-    let filters_active = view.filters_active();
     let release_milestones: Vec<ProjectReleaseMilestone> = view
         .project_releases
         .iter()
-        .filter(|release| !release.released)
         .filter_map(|release| {
             release.release_date.map(|date| ProjectReleaseMilestone {
+                id: release.id,
                 date,
-                label: format!("◆ {}", release.version).into(),
+                label: release.version.clone().into(),
+                released: release.released,
             })
         })
         .collect();
-    let release_dates: Vec<CivilDate> = release_milestones.iter().map(|m| m.date).collect();
     let has_release_track = !release_milestones.is_empty();
     let header_h = header_height_with_track(has_release_track);
     let content_height = blocks_total_height(&visual_blocks, 0);
@@ -701,28 +815,28 @@ fn render_gantt_body(
     } else {
         0.0
     };
+    let sticky_bar_h = if collapse_active_to_sticky_bar {
+        HISTORY_ANCHOR_BAR_HEIGHT
+    } else {
+        0.0
+    };
     let bottom_chrome_h = H_SCROLLBAR_HEIGHT + CALENDAR_TRACK_HEIGHT;
     let available_body_h =
-        (window_height - 52.0 - status_banner_h - header_h - bottom_chrome_h).max(0.0);
-    let (blank_rows, rows_height) =
-        vertical_scroll_metrics(content_height, available_body_h, filters_active);
+        (window_height - 52.0 - status_banner_h - header_h - sticky_bar_h - bottom_chrome_h)
+            .max(0.0);
+    let (blank_rows, rows_height) = vertical_scroll_metrics(
+        content_height,
+        available_body_h,
+        filters_active || collapse_active_to_sticky_bar,
+    );
     view.last_rendered_blank_rows.set(blank_rows);
 
-    let widths = view.col_widths;
-    let visible = view.col_visible;
-    let total_cols_width = view.total_table_columns_width();
-    let pane_width = view.table_pane_width.min(total_cols_width);
     let summary_available_width = (pane_width - BOTTOM_SUMMARY_HORIZONTAL_INSET).max(0.0);
     let max_table_h_scroll = (total_cols_width - pane_width).max(0.0);
     let has_table_h_overflow = max_table_h_scroll > 1.0;
     let table_header_scroll_left =
         f32::from(view.table_h_scroll.offset().x).clamp(-max_table_h_scroll, 0.0);
 
-    let max_timeline_scroll = f32::from(view.timeline_h_scroll.max_offset().x).max(0.0);
-    let timeline_scroll_left =
-        f32::from(view.timeline_h_scroll.offset().x).clamp(-max_timeline_scroll, 0.0);
-    let timeline_viewport_width =
-        (gantt_width - if view.calendar_only { 0.0 } else { pane_width }).max(day_width);
     let visible_days = compute_visible_day_range(
         total_days,
         day_width,
@@ -731,6 +845,8 @@ fn render_gantt_body(
     );
     let timeline_left_offset = if view.calendar_only { 0.0 } else { pane_width };
     let scroll_y = (-f32::from(view.task_v_scroll.offset().y)).max(0.0);
+    view.history_anchor_row
+        .set(find_top_anchor_task(&visual_blocks, scroll_y));
     let visible_blocks = compute_visible_block_range(
         &visual_blocks,
         content_height,
@@ -820,6 +936,8 @@ fn render_gantt_body(
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .flex()
+                .flex_col()
                 .overflow_hidden()
                 .child(
                     // Full-height static column backdrop (weekends, week dividers, today & release guides)
@@ -857,17 +975,80 @@ fn render_gantt_body(
                                         .child(render_empty_timeline_row(
                                             ctx,
                                             visible_days,
-                                            &release_dates,
+                                            &release_milestones,
                                             day_kinds,
                                         )),
                                 ),
                         ),
                 )
+                .when(collapse_active_to_sticky_bar, |el| {
+                    el.child(
+                        div()
+                            .id("history-sticky-active-bar")
+                            .h(px(HISTORY_ANCHOR_BAR_HEIGHT))
+                            .w_full()
+                            .flex_shrink_0()
+                            .px_3()
+                            .bg(theme.surface_elevated)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(7.0))
+                                            .rounded_full()
+                                            .bg(theme.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.font_px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .child(format!(
+                                                "进行中 · {active_task_count} 项（均在右侧）"
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("history-back-to-today")
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(theme.accent.opacity(0.12))
+                                    .border_1()
+                                    .border_color(theme.accent.opacity(0.28))
+                                    .cursor_pointer()
+                                    .text_size(theme.font_px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent_text)
+                                    .hover(move |s| s.bg(theme.accent.opacity(0.22)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.jump_timeline_to_today(cx);
+                                        }),
+                                    )
+                                    .child("回到今天 →"),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("gantt-body-v-scroll")
                         .relative()
-                        .size_full()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
                         .overflow_y_scroll()
                         .restrict_scroll_to_axis()
                         .track_scroll(&view.task_v_scroll)
@@ -934,6 +1115,149 @@ fn render_gantt_body(
                                                                     cx,
                                                                 )
                                                                 .into_any_element()
+                                                            }
+                                                            VisualBlock::HistoryDivider { count } => {
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(px(HISTORY_DIVIDER_HEIGHT))
+                                                                    .px_3()
+                                                                    .flex_shrink_0()
+                                                                    .bg(theme.sidebar.opacity(0.75))
+                                                                    .border_y_1()
+                                                                    .border_color(theme.grid_line)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .text_size(theme.font_px(11.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme.text_muted)
+                                                                    .child(format!(
+                                                                        "当前时段已上线 · {count} 项"
+                                                                    ))
+                                                                    .into_any_element()
+                                                            }
+                                                            VisualBlock::HistoryReleaseHeader {
+                                                                release_id,
+                                                                version,
+                                                                release_date,
+                                                                count,
+                                                            } => {
+                                                                let rid = *release_id;
+                                                                let rdate = *release_date;
+                                                                let is_hovered = rid.is_some()
+                                                                    && view.hovered_release_id
+                                                                        == rid;
+                                                                let header_key = rid.map_or(0_u64, |id| {
+                                                                    u64::try_from(id.as_i64())
+                                                                        .unwrap_or(0)
+                                                                });
+                                                                let rel_tokens =
+                                                                    theme.release_flag_released;
+                                                                div()
+                                                                    .id((
+                                                                        "history-release-header",
+                                                                        header_key,
+                                                                    ))
+                                                                    .w_full()
+                                                                    .h(px(HISTORY_RELEASE_HEADER_HEIGHT))
+                                                                    .px_3()
+                                                                    .flex_shrink_0()
+                                                                    .bg(if is_hovered {
+                                                                        theme.surface_hover
+                                                                            .opacity(0.75)
+                                                                    } else {
+                                                                        theme.sidebar.opacity(0.45)
+                                                                    })
+                                                                    .border_y_1()
+                                                                    .border_color(theme.grid_line)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .when(rid.is_some(), |el| {
+                                                                        el.cursor_pointer()
+                                                                            .on_hover(cx.listener(
+                                                                                move |this,
+                                                                                      hovered: &bool,
+                                                                                      _window,
+                                                                                      cx| {
+                                                                                    this.set_hovered_release(
+                                                                                        rid,
+                                                                                        rdate,
+                                                                                        *hovered,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    move |this,
+                                                                                          _ev,
+                                                                                          _window,
+                                                                                          cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        this.open_releases_drawer(
+                                                                                            rid,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                ),
+                                                                            )
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .h(px(17.0))
+                                                                            .px_1p5()
+                                                                            .rounded(px(4.0))
+                                                                            .bg(if rid.is_some() {
+                                                                                rel_tokens.bg
+                                                                            } else {
+                                                                                theme.surface_hover
+                                                                                    .opacity(0.6)
+                                                                            })
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap_1()
+                                                                            .text_size(theme.font_px(10.5))
+                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                            .text_color(if rid.is_some() {
+                                                                                rel_tokens.text
+                                                                            } else {
+                                                                                theme.text_secondary
+                                                                            })
+                                                                            .when(rid.is_some(), |el| {
+                                                                                el.child(
+                                                                                    div()
+                                                                                        .text_size(px(9.0))
+                                                                                        .child("✓"),
+                                                                                )
+                                                                            })
+                                                                            .child(version.clone()),
+                                                                    )
+                                                                    .when_some(rdate, |el, d| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .text_size(
+                                                                                    theme.font_px(10.5),
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme.text_muted,
+                                                                                )
+                                                                                .child(d.format_iso()),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(
+                                                                                theme.font_px(10.5),
+                                                                            )
+                                                                            .text_color(
+                                                                                theme.text_muted,
+                                                                            )
+                                                                            .child(format!(
+                                                                                "· {count} 项"
+                                                                            )),
+                                                                    )
+                                                                    .into_any_element()
                                                             }
                                                         }
                                                     }))
@@ -1025,6 +1349,34 @@ fn render_gantt_body(
                                                                 ctx, group, tasks, cx,
                                                             )
                                                             .into_any_element()
+                                                        }
+                                                        VisualBlock::HistoryDivider { .. } => div()
+                                                            .w(px(total_timeline_width))
+                                                            .h(px(HISTORY_DIVIDER_HEIGHT))
+                                                            .flex_shrink_0()
+                                                            .bg(theme.sidebar.opacity(0.35))
+                                                            .border_y_1()
+                                                            .border_color(theme.grid_line)
+                                                            .into_any_element(),
+                                                        VisualBlock::HistoryReleaseHeader {
+                                                            release_id,
+                                                            ..
+                                                        } => {
+                                                            let is_hovered = release_id.is_some()
+                                                                && view.hovered_release_id
+                                                                    == *release_id;
+                                                            div()
+                                                                .w(px(total_timeline_width))
+                                                                .h(px(HISTORY_RELEASE_HEADER_HEIGHT))
+                                                                .flex_shrink_0()
+                                                                .bg(if is_hovered {
+                                                                    theme.release_flag_released.bg
+                                                                } else {
+                                                                    theme.sidebar.opacity(0.22)
+                                                                })
+                                                                .border_b_1()
+                                                                .border_color(theme.grid_line)
+                                                                .into_any_element()
                                                         }
                                                     }
                                                 }))
@@ -1221,7 +1573,7 @@ fn render_gantt_body(
                 div()
                     .id("gantt-split-divider")
                     .absolute()
-                    .top(px(header_h))
+                    .top(px(header_h + sticky_bar_h))
                     .bottom_0()
                     .left(px(pane_width - 3.0))
                     .w(px(6.0))
@@ -1446,14 +1798,25 @@ fn task_progress_bucket(task: &Task) -> ProgressBucket {
     }
 }
 
-/// Whether a task is delayed: its schedule already runs past the expected launch
-/// date, its end date is in the past while unfinished, or one of its stages has
-/// an overdue expected delivery date.
-pub(crate) fn task_is_delayed(task: &Task, today: CivilDate, calendar: &WorkCalendar) -> bool {
+/// Whether a task is delayed: its schedule runs past its assigned release date,
+/// its end date is in the past while unfinished, or one of its stages has an
+/// overdue expected delivery date.
+pub(crate) fn task_is_delayed(
+    task: &Task,
+    releases: &[flux_core::ProjectRelease],
+    today: CivilDate,
+    calendar: &WorkCalendar,
+) -> bool {
     if matches!(task.status, TaskStatus::Done) {
         return false;
     }
-    if task.is_launch_at_risk() || task.end_date < today {
+    let release_date = task.release_id.and_then(|rid| {
+        releases
+            .iter()
+            .find(|r| r.id == rid)
+            .and_then(|r| r.release_date)
+    });
+    if task.is_release_overdue(release_date) || task.end_date < today {
         return true;
     }
     task.stages.iter().any(|stage| {
@@ -1469,7 +1832,12 @@ pub(crate) struct StatusBarStats {
 }
 
 impl StatusBarStats {
-    pub(crate) fn compute(tasks: &[Task], today: CivilDate, calendar: &WorkCalendar) -> Self {
+    pub(crate) fn compute(
+        tasks: &[Task],
+        releases: &[flux_core::ProjectRelease],
+        today: CivilDate,
+        calendar: &WorkCalendar,
+    ) -> Self {
         let mut bucket_counts = [0_usize; PROGRESS_BUCKET_COUNT];
         let mut waiting = 0_usize;
         let mut delayed = 0_usize;
@@ -1478,7 +1846,7 @@ impl StatusBarStats {
             if task.current_stage().map(flux_core::TaskStage::state) == Some(StageState::Waiting) {
                 waiting += 1;
             }
-            if task_is_delayed(task, today, calendar) {
+            if task_is_delayed(task, releases, today, calendar) {
                 delayed += 1;
             }
         }
@@ -1871,7 +2239,14 @@ fn render_bottom_track_summary(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     let stats = view.derived_gantt_cache.as_ref().map_or_else(
-        || StatusBarStats::compute(&view.tasks, CivilDate::today(), &view.calendar),
+        || {
+            StatusBarStats::compute(
+                &view.tasks,
+                &view.project_releases,
+                CivilDate::today(),
+                &view.calendar,
+            )
+        },
         |cache| cache.status_bar_stats,
     );
     let selected_count = view.selected_task_ids.len();
@@ -1951,7 +2326,8 @@ mod tests {
             title: "Task".into(),
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
+            completed_at: None,
             start_date: day(0),
             end_date: day(10),
             status: TaskStatus::InProgress,
@@ -2150,9 +2526,21 @@ mod tests {
         delayed.status = TaskStatus::InProgress;
         delayed.start_date = day(0);
         delayed.end_date = day(10);
-        delayed.expected_launch_date = Some(day(5));
-        let stats =
-            StatusBarStats::compute(&[delayed], day(0), &flux_core::WorkCalendar::weekday_only());
+        delayed.release_id = Some(flux_core::ProjectReleaseId(1));
+        let releases = vec![flux_core::ProjectRelease {
+            id: flux_core::ProjectReleaseId(1),
+            project_id: ProjectId(1),
+            version: "v1.0".into(),
+            release_date: Some(day(5)),
+            released: false,
+            notes: String::new(),
+        }];
+        let stats = StatusBarStats::compute(
+            &[delayed],
+            &releases,
+            day(0),
+            &flux_core::WorkCalendar::weekday_only(),
+        );
         assert_eq!(stats.bucket_counts.len(), PROGRESS_BUCKET_COUNT);
         assert_eq!(stats.bucket_counts[ProgressBucket::Delayed.index()], 1);
         assert_eq!(stats.bucket_counts[ProgressBucket::Dev.index()], 1);
@@ -2169,20 +2557,20 @@ mod tests {
         past_end.status = TaskStatus::InProgress;
         past_end.start_date = day(0);
         past_end.end_date = day(4);
-        assert!(task_is_delayed(&past_end, today, &calendar));
+        assert!(task_is_delayed(&past_end, &[], today, &calendar));
 
         let mut overdue_stage = stage(1, StageKey::Design, 0, None, None);
         overdue_stage.planned_end = Some(day(1));
         let mut stage_task = task(vec![overdue_stage]);
         stage_task.start_date = day(0);
         stage_task.end_date = day(20);
-        assert!(task_is_delayed(&stage_task, today, &calendar));
+        assert!(task_is_delayed(&stage_task, &[], today, &calendar));
 
         let mut healthy = task(Vec::new());
         healthy.status = TaskStatus::InProgress;
         healthy.start_date = day(0);
         healthy.end_date = day(20);
-        assert!(!task_is_delayed(&healthy, today, &calendar));
+        assert!(!task_is_delayed(&healthy, &[], today, &calendar));
     }
 
     #[test]
@@ -2197,8 +2585,12 @@ mod tests {
         let mut task = task(vec![design, dev]);
         task.status = TaskStatus::InProgress;
         task.end_date = day(20);
-        let stats =
-            StatusBarStats::compute(&[task], day(2), &flux_core::WorkCalendar::weekday_only());
+        let stats = StatusBarStats::compute(
+            &[task],
+            &[],
+            day(2),
+            &flux_core::WorkCalendar::weekday_only(),
+        );
         assert_eq!(stats.bucket_counts.len(), PROGRESS_BUCKET_COUNT);
         assert_eq!(stats.bucket_counts[ProgressBucket::Dev.index()], 1);
         assert_eq!(stats.bucket_counts[ProgressBucket::Waiting.index()], 1);

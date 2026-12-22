@@ -38,6 +38,7 @@ pub struct AppState {
     pub timeline_scale: Option<String>,
     pub calendar_only: Option<bool>,
     pub inspector_tab: Option<String>,
+    pub inspector_tab_order: Option<Vec<String>>,
     pub inspector_width: Option<f32>,
     pub inspector_desc_height: Option<f32>,
 }

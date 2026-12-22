@@ -1,26 +1,28 @@
 mod project_panel;
+mod releases_panel;
 mod task_panel;
 
 use std::time::Duration;
 
 use flux_core::{
-    CivilDate, MemberStatus, MilestoneKey, ProjectId, ProjectMember, ProjectReleaseId,
-    TaskFieldSlice, TaskId, TaskPatch, TaskPriority, UpdateProject, WorkScope, normalize_assignees,
+    CivilDate, MemberStatus, ProjectId, ProjectMember, ProjectReleaseId, TaskFieldSlice, TaskId,
+    TaskPatch, TaskPriority, UpdateProject, WorkScope, normalize_assignees,
 };
 use gpui::{
-    Context, Div, Entity, Focusable, FontWeight, MouseButton, Pixels, Point, Window, div, point,
-    prelude::*, px, svg,
+    Context, Div, Entity, Focusable, FontWeight, MouseButton, Window, div, point, prelude::*, px,
+    svg,
 };
 
 use crate::Theme;
 use crate::multiline_input::{MultilineInput, MultilineInputEvent};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
-    DatePickerTarget, InspectorTab, MarkdownEditState, MarkdownTarget, MemberRenameState,
-    WorkspaceView,
+    ConfirmAction, ConfirmDialog, DatePickerTarget, InspectorTab, MarkdownEditState,
+    MarkdownTarget, MemberRenameState, ReleaseNotesEditState, ReleaseRenameState, WorkspaceView,
 };
 
 pub(crate) use project_panel::render_project_panel;
+pub(crate) use releases_panel::render_releases_panel;
 pub(crate) use task_panel::render_task_panel;
 
 /// How the right-hand inspector drawer is attached relative to the Gantt content.
@@ -30,18 +32,67 @@ pub(crate) enum InspectorMode {
     Overlay,
 }
 
+#[derive(Clone)]
+struct DraggedInspectorTab {
+    tab: InspectorTab,
+    icon: &'static str,
+    label: &'static str,
+}
+
+struct DragInspectorTabPreview {
+    icon: &'static str,
+    label: &'static str,
+}
+
+impl gpui::Render for DragInspectorTabPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        div()
+            .px_2p5()
+            .py_1()
+            .rounded(px(8.0))
+            .bg(theme.surface_elevated.opacity(0.92))
+            .border_1()
+            .border_color(theme.accent.opacity(0.55))
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                svg()
+                    .path(self.icon)
+                    .size(px(15.0))
+                    .text_color(theme.accent_text),
+            )
+            .child(
+                div()
+                    .text_size(theme.font_px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child(self.label),
+            )
+    }
+}
+
+fn inspector_tab_meta(tab: InspectorTab) -> (&'static str, &'static str, &'static str) {
+    match tab {
+        InspectorTab::Task => ("rail-task", "inspector-task.svg", "任务详情"),
+        InspectorTab::Releases => ("rail-releases", "inspector-releases.svg", "版本管理"),
+        InspectorTab::Project => ("rail-project", "inspector-project.svg", "项目设置"),
+    }
+}
+
 pub(crate) fn render_tool_rail(
     view: &WorkspaceView,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> gpui::AnyElement {
     let active_tab = view.inspector_tab;
-    let rail_button = |id: &'static str,
-                       icon: &'static str,
-                       _label: &'static str,
-                       tab: InspectorTab,
-                       cx: &mut Context<'_, WorkspaceView>| {
+    let tab_order = view.inspector_tab_order;
+    let rail_button = |tab: InspectorTab, cx: &mut Context<'_, WorkspaceView>| {
+        let (id, icon, label) = inspector_tab_meta(tab);
         let active = active_tab == Some(tab);
+        let drag_payload = DraggedInspectorTab { tab, icon, label };
         div()
             .id(id)
             .group(id)
@@ -61,13 +112,24 @@ pub(crate) fn render_tool_rail(
                 el.text_color(theme.text_muted)
                     .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.toggle_inspector_tab(tab, cx);
+            .on_drag(drag_payload, |payload, _offset, _window, cx| {
+                cx.new(|_| DragInspectorTabPreview {
+                    icon: payload.icon,
+                    label: payload.label,
+                })
+            })
+            .drag_over::<DraggedInspectorTab>(move |style, _, _, _| {
+                style.border_t_2().border_color(theme.accent)
+            })
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedInspectorTab, _window, cx| {
+                    this.reorder_inspector_tabs(dragged.tab, tab, cx);
                 }),
             )
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.toggle_inspector_tab(tab, cx);
+                window.focus(&this.focus_handle, cx);
+            }))
             .child(
                 svg()
                     .path(icon)
@@ -95,7 +157,7 @@ pub(crate) fn render_tool_rail(
             })
     };
 
-    div()
+    let mut rail = div()
         .id("inspector-tool-rail")
         .w(px(crate::gantt::INSPECTOR_RAIL_WIDTH))
         .h_full()
@@ -113,22 +175,11 @@ pub(crate) fn render_tool_rail(
             cx.listener(|_this, _event, _window, cx| {
                 cx.stop_propagation();
             }),
-        )
-        .child(rail_button(
-            "rail-project",
-            "inspector-project.svg",
-            "项目详情",
-            InspectorTab::Project,
-            cx,
-        ))
-        .child(rail_button(
-            "rail-task",
-            "inspector-task.svg",
-            "任务详情",
-            InspectorTab::Task,
-            cx,
-        ))
-        .into_any_element()
+        );
+    for tab in tab_order {
+        rail = rail.child(rail_button(tab, cx));
+    }
+    rail.into_any_element()
 }
 
 pub(crate) fn render_inspector_resize_handle(
@@ -212,8 +263,9 @@ pub(crate) fn render_inspector(
     let body_viewport_h =
         (window_h - 52.0 - status_banner_h - INSPECTOR_FOOTER_H - 24.0).max(180.0);
     let (body, footer, needs_scroll) = match tab {
-        InspectorTab::Project => render_project_panel(view, window, body_viewport_h, theme, cx),
         InspectorTab::Task => render_task_panel(view, window, body_viewport_h, theme, cx),
+        InspectorTab::Releases => render_releases_panel(view, theme, cx),
+        InspectorTab::Project => render_project_panel(view, window, body_viewport_h, theme, cx),
     };
     let drawer_bg = if theme.is_dark {
         theme.sidebar.blend(gpui::white().opacity(0.025))
@@ -229,7 +281,12 @@ pub(crate) fn render_inspector(
         .flex()
         .flex_col();
     body_container = if needs_scroll {
-        body_container.overflow_y_scroll()
+        let scroll_box = body_container.overflow_y_scroll();
+        if tab == InspectorTab::Releases {
+            scroll_box.track_scroll(&view.inspector_releases_scroll)
+        } else {
+            scroll_box
+        }
     } else {
         body_container.overflow_hidden()
     };
@@ -249,9 +306,11 @@ pub(crate) fn render_inspector(
                 if this.markdown_edit.is_some() {
                     this.commit_markdown_edit(cx);
                 }
+                this.commit_or_cancel_inspector_inline_edits(cx);
                 this.commit_or_cancel_release_draft(cx);
                 this.commit_or_cancel_link_draft(cx);
                 window.focus(&this.focus_handle, cx);
+                cx.notify();
             }),
         )
         .child(body_container.child(body))
@@ -521,6 +580,8 @@ impl WorkspaceView {
         self.inspector_adding_release = false;
         self.inspector_adding_member = false;
         self.inspector_member_rename = None;
+        self.inspector_release_rename = None;
+        self.inspector_release_notes_edit = None;
         self.inspector_save_feedback_visible = false;
         self.inspector_member_search_input
             .update(cx, |input, cx| input.set_value("", cx));
@@ -561,8 +622,54 @@ impl WorkspaceView {
             } else if self.selected_task_id.is_some() && self.selected_task_ids.len() <= 1 {
                 self.submit_task_title_from_inspector(cx);
             }
+        } else if self.inspector_tab == Some(InspectorTab::Releases) {
+            if self.inspector_release_rename.is_some() {
+                self.commit_release_rename(cx);
+                if self.inspector_error.is_some() {
+                    return false;
+                }
+            }
+            if self.inspector_release_notes_edit.is_some() {
+                self.commit_release_notes_edit(cx);
+                if self.inspector_error.is_some() {
+                    return false;
+                }
+            }
+            if self.inspector_adding_release {
+                self.commit_or_cancel_release_draft(cx);
+                if self.inspector_error.is_some() {
+                    return false;
+                }
+            }
         }
         true
+    }
+
+    pub(crate) fn reorder_inspector_tabs(
+        &mut self,
+        dragged: InspectorTab,
+        target: InspectorTab,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if dragged == target {
+            return;
+        }
+        let mut order: Vec<InspectorTab> = self
+            .inspector_tab_order
+            .iter()
+            .copied()
+            .filter(|&tab| tab != dragged)
+            .collect();
+        if let Some(target_idx) = order.iter().position(|&tab| tab == target) {
+            order.insert(target_idx, dragged);
+        } else {
+            order.push(dragged);
+        }
+        if order.len() == 3 {
+            self.inspector_tab_order = [order[0], order[1], order[2]];
+            self.persist_ui_state(cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn toggle_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<'_, Self>) {
@@ -575,7 +682,7 @@ impl WorkspaceView {
             self.inspector_tab = None;
         } else {
             self.inspector_tab = Some(tab);
-            if tab == InspectorTab::Project {
+            if tab == InspectorTab::Releases {
                 self.scroll_releases_to_current_version(cx);
             }
         }
@@ -629,7 +736,7 @@ impl WorkspaceView {
                 .timer(Duration::from_millis(24))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.inspector_tab != Some(InspectorTab::Project) {
+                if this.inspector_tab != Some(InspectorTab::Releases) {
                     return;
                 }
                 let latest_idx = release_list_anchor_index(
@@ -1371,12 +1478,7 @@ impl WorkspaceView {
             .trim()
             .to_string();
         if version.is_empty() {
-            self.inspector_new_release_version_input
-                .update(cx, |input, cx| input.set_value("", cx));
-            self.inspector_new_release_date = None;
-            self.inspector_adding_release = false;
-            self.inspector_error = None;
-            cx.notify();
+            self.cancel_new_release_draft(cx);
         } else {
             self.submit_new_release(cx);
         }
@@ -1417,6 +1519,226 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn open_releases_drawer(
+        &mut self,
+        highlight_release_id: Option<ProjectReleaseId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
+        self.dismiss_inspector_transient_state(cx);
+        self.reset_project_inspector_transient_state(cx);
+        self.inspector_tab = Some(InspectorTab::Releases);
+        self.inspector_highlighted_release_id = highlight_release_id;
+        if let Some(target_id) = highlight_release_id {
+            let mut shipped: Vec<&flux_core::ProjectRelease> = self
+                .project_releases
+                .iter()
+                .filter(|r| r.released)
+                .collect();
+            shipped.sort_by(|a, b| {
+                a.release_date
+                    .is_none()
+                    .cmp(&b.release_date.is_none())
+                    .then_with(|| b.release_date.cmp(&a.release_date))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            if shipped
+                .iter()
+                .position(|r| r.id == target_id)
+                .is_some_and(|idx| idx >= 5)
+            {
+                self.inspector_released_expanded = true;
+            }
+        }
+        self.persist_ui_state(cx);
+        self.schedule_timeline_scroll_clamp(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_new_release_draft(&mut self, cx: &mut Context<'_, Self>) {
+        self.inspector_new_release_version_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.inspector_new_release_notes_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.inspector_new_release_date = None;
+        self.inspector_adding_release = false;
+        self.inspector_error = None;
+        if self.active_date_picker().is_some_and(|picker| {
+            matches!(picker.target, DatePickerTarget::ProjectReleaseDraft { .. })
+        }) {
+            self.set_active_date_picker(None);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_release_rename(
+        &mut self,
+        release_id: ProjectReleaseId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(release) = self
+            .project_releases
+            .iter()
+            .find(|item| item.id == release_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.inspector_release_notes_edit = None;
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("版本号", cx);
+            input.set_value(&release.version, cx);
+            input.select_all_text(cx);
+            input
+        });
+        let sub = cx.subscribe(&input, move |this, _, event, cx| match event {
+            TextInputEvent::Submit | TextInputEvent::Blur => this.commit_release_rename(cx),
+            TextInputEvent::Cancel => {
+                this.inspector_release_rename = None;
+                this.inspector_error = None;
+                cx.notify();
+            }
+            _ => {}
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.inspector_release_rename = Some(ReleaseRenameState {
+            release_id,
+            input,
+            _subscription: sub,
+        });
+        self.inspector_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn commit_release_rename(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some((release_id, new_version)) = self.inspector_release_rename.as_ref().map(|state| {
+            (
+                state.release_id,
+                state.input.read(cx).value().trim().to_string(),
+            )
+        }) else {
+            return;
+        };
+        let Some(release) = self
+            .project_releases
+            .iter()
+            .find(|item| item.id == release_id)
+            .cloned()
+        else {
+            self.inspector_release_rename = None;
+            cx.notify();
+            return;
+        };
+        if new_version.is_empty() {
+            self.inspector_error = Some("版本号不能为空".into());
+            cx.notify();
+            return;
+        }
+        if new_version == release.version {
+            self.inspector_release_rename = None;
+            self.inspector_error = None;
+            cx.notify();
+            return;
+        }
+        self.persist_release_update(
+            project_id,
+            release_id,
+            &new_version,
+            release.release_date,
+            release.released,
+            &release.notes,
+            cx,
+        );
+    }
+
+    pub(crate) fn start_release_notes_edit(
+        &mut self,
+        release_id: ProjectReleaseId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(release) = self
+            .project_releases
+            .iter()
+            .find(|item| item.id == release_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.inspector_release_rename = None;
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("版本说明（可选）", cx);
+            input.set_value(&release.notes, cx);
+            input
+        });
+        let sub = cx.subscribe(&input, move |this, _, event, cx| match event {
+            TextInputEvent::Submit | TextInputEvent::Blur => this.commit_release_notes_edit(cx),
+            TextInputEvent::Cancel => {
+                this.inspector_release_notes_edit = None;
+                this.inspector_error = None;
+                cx.notify();
+            }
+            _ => {}
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.inspector_release_notes_edit = Some(ReleaseNotesEditState {
+            release_id,
+            input,
+            _subscription: sub,
+        });
+        self.inspector_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn commit_release_notes_edit(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some((release_id, new_notes)) =
+            self.inspector_release_notes_edit.as_ref().map(|state| {
+                (
+                    state.release_id,
+                    state.input.read(cx).value().trim().to_string(),
+                )
+            })
+        else {
+            return;
+        };
+        let Some(release) = self
+            .project_releases
+            .iter()
+            .find(|item| item.id == release_id)
+            .cloned()
+        else {
+            self.inspector_release_notes_edit = None;
+            cx.notify();
+            return;
+        };
+        if new_notes == release.notes {
+            self.inspector_release_notes_edit = None;
+            self.inspector_error = None;
+            cx.notify();
+            return;
+        }
+        self.persist_release_update(
+            project_id,
+            release_id,
+            &release.version,
+            release.release_date,
+            release.released,
+            &new_notes,
+            cx,
+        );
+    }
+
     pub(crate) fn submit_new_release(&mut self, cx: &mut Context<'_, Self>) {
         let Some(project_id) = self.selected_project_id else {
             return;
@@ -1432,23 +1754,37 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        let notes = self
+            .inspector_new_release_notes_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
+            return;
+        };
         let release_date = self.inspector_new_release_date;
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    project_repo.create_release(project_id, &version, release_date)?;
-                    Ok::<_, flux_storage::StorageError>(())
+                    project_repo.create_release(project_id, &version, release_date, &notes)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => {
+                    Ok(created) => {
                         let input = this.inspector_new_release_version_input.clone();
                         input.update(cx, |input, cx| input.set_value("", cx));
+                        let notes_input = this.inspector_new_release_notes_input.clone();
+                        notes_input.update(cx, |input, cx| input.set_value("", cx));
                         this.inspector_new_release_date = None;
                         this.inspector_adding_release = false;
+                        this.inspector_highlighted_release_id = Some(created.id);
                         this.inspector_error = None;
                         this.refresh_project_releases_for(project_id, cx);
                         this.trigger_inspector_save_feedback(cx);
@@ -1463,33 +1799,6 @@ impl WorkspaceView {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn toggle_project_release(
-        &mut self,
-        release_id: ProjectReleaseId,
-        released: bool,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(project_id) = self.selected_project_id else {
-            return;
-        };
-        let Some(release) = self
-            .project_releases
-            .iter()
-            .find(|item| item.id == release_id)
-            .cloned()
-        else {
-            return;
-        };
-        self.persist_release_update(
-            project_id,
-            release_id,
-            &release.version,
-            release.release_date,
-            released,
-            cx,
-        );
     }
 
     pub(crate) fn update_project_release_date(
@@ -1516,22 +1825,37 @@ impl WorkspaceView {
             &release.version,
             release_date,
             release.released,
+            &release.notes,
             cx,
         );
     }
 
-    fn persist_release_update(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn persist_release_update(
         &mut self,
         project_id: ProjectId,
         release_id: ProjectReleaseId,
         version: &str,
         release_date: Option<CivilDate>,
         released: bool,
+        notes: &str,
         cx: &mut Context<'_, Self>,
     ) {
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
+            return;
+        };
+        let previous_date = self
+            .project_releases
+            .iter()
+            .find(|item| item.id == release_id)
+            .and_then(|item| item.release_date);
         let project_repo = self.project_repo.clone();
         let version = version.to_string();
+        let notes = notes.to_string();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1541,15 +1865,41 @@ impl WorkspaceView {
                         &version,
                         release_date,
                         released,
+                        &notes,
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(_) => {
+                    Ok(updated) => {
+                        if this
+                            .inspector_release_rename
+                            .as_ref()
+                            .is_some_and(|state| state.release_id == release_id)
+                        {
+                            this.inspector_release_rename = None;
+                        }
+                        if this
+                            .inspector_release_notes_edit
+                            .as_ref()
+                            .is_some_and(|state| state.release_id == release_id)
+                        {
+                            this.inspector_release_notes_edit = None;
+                        }
                         this.inspector_error = None;
                         this.refresh_project_releases_for(project_id, cx);
                         this.trigger_inspector_save_feedback(cx);
+                        if previous_date != updated.release_date
+                            && let Some(date) = updated.release_date
+                            && !this.is_date_visible_in_timeline(date)
+                        {
+                            this.status_message = Some(format!(
+                                "已将 {} 调整至 {}月{}日",
+                                updated.version,
+                                date.month(),
+                                date.day()
+                            ));
+                        }
                     }
                     Err(err) => {
                         if this.selected_project_id == Some(project_id) {
@@ -1563,16 +1913,66 @@ impl WorkspaceView {
         .detach();
     }
 
-    pub(crate) fn delete_project_release(
+    pub(crate) fn request_delete_project_release(
         &mut self,
         release_id: ProjectReleaseId,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        let Some(release) = self
+            .project_releases
+            .iter()
+            .find(|item| item.id == release_id)
+            .cloned()
+        else {
+            return;
+        };
+        let bound_count = self
+            .tasks
+            .iter()
+            .filter(|task| task.release_id == Some(release_id))
+            .count();
+        let message = if bound_count == 0 {
+            format!("确定删除版本「{}」？", release.version)
+        } else {
+            format!(
+                "该版本当前关联了 {bound_count} 个任务。删除版本不会删除这些任务，它们将转为「未分配版本」状态。"
+            )
+        };
+        self.clear_all_popovers();
+        self.open_confirm_dialog(
+            ConfirmDialog {
+                title: format!("删除版本 {}", release.version),
+                message,
+                confirm_label: "删除版本".into(),
+                destructive: true,
+                action: ConfirmAction::DeleteRelease {
+                    project_id,
+                    release_id,
+                },
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn delete_project_release(
+        &mut self,
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
+            return;
+        };
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move { project_repo.delete_release(project_id, release_id) })
@@ -1588,6 +1988,42 @@ impl WorkspaceView {
                                 }
                         }) {
                             this.set_active_date_picker(None);
+                        }
+                        if this
+                            .inspector_release_rename
+                            .as_ref()
+                            .is_some_and(|s| s.release_id == release_id)
+                        {
+                            this.inspector_release_rename = None;
+                        }
+                        if this
+                            .inspector_release_notes_edit
+                            .as_ref()
+                            .is_some_and(|s| s.release_id == release_id)
+                        {
+                            this.inspector_release_notes_edit = None;
+                        }
+                        if this
+                            .timeline_release_editor
+                            .as_ref()
+                            .is_some_and(|e| e.editing_release_id == Some(release_id))
+                        {
+                            this.timeline_release_editor = None;
+                        }
+                        if this.inspector_highlighted_release_id == Some(release_id) {
+                            this.inspector_highlighted_release_id = None;
+                        }
+                        if this.selected_project_id == Some(project_id) {
+                            let mut changed = false;
+                            for task in &mut this.tasks {
+                                if task.release_id == Some(release_id) {
+                                    task.release_id = None;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                this.bump_tasks_version();
+                            }
                         }
                         this.inspector_error = None;
                         this.refresh_project_releases_for(project_id, cx);
@@ -2045,9 +2481,6 @@ impl WorkspaceView {
                     .max(new_start);
                 next.start_date = new_start;
                 next.end_date = new_end;
-                next.expected_launch_date = task
-                    .expected_launch_date
-                    .map(|date| self.calendar.shift_workdays(date, delta, scope));
                 next.stage_planned_ends = task
                     .stages
                     .iter()
@@ -2069,7 +2502,6 @@ impl WorkspaceView {
             } else {
                 next.start_date = task.start_date.add_days(delta);
                 next.end_date = task.end_date.add_days(delta).max(next.start_date);
-                next.expected_launch_date = task.expected_launch_date.map(|d| d.add_days(delta));
                 next.stage_planned_ends = task
                     .stages
                     .iter()
@@ -2129,7 +2561,7 @@ impl WorkspaceView {
                     return;
                 }
                 match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         this.push_undo(
                             label,
                             crate::workspace::UndoOp::BatchTaskFields { before, after },
@@ -2162,19 +2594,12 @@ impl WorkspaceView {
                 task.assignees.clone_from(&slice.assignees);
                 task.start_date = slice.start_date;
                 task.end_date = slice.end_date;
-                task.expected_launch_date = slice.expected_launch_date;
+                task.release_id = slice.release_id;
                 for (stage_id, planned_end) in &slice.stage_planned_ends {
                     if let Some(stage) = task.stages.iter_mut().find(|stage| stage.id == *stage_id)
                     {
                         stage.planned_end = *planned_end;
                     }
-                }
-                if let Some(milestone) = task
-                    .milestones
-                    .iter_mut()
-                    .find(|milestone| milestone.key == MilestoneKey::Release)
-                {
-                    milestone.planned_date = slice.expected_launch_date;
                 }
             }
         }
@@ -2185,15 +2610,6 @@ impl WorkspaceView {
                 .insert(project_id, crate::workspace::summarize_tasks(&self.tasks));
         }
         self.bump_sidebar_version();
-    }
-
-    pub(crate) fn open_release_date_picker(
-        &mut self,
-        release_id: ProjectReleaseId,
-        position: Point<Pixels>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.open_project_release_date_picker(release_id, position, cx);
     }
 }
 
@@ -2277,6 +2693,7 @@ mod tests {
             version: ver.into(),
             release_date: date.and_then(|(y, m, d)| flux_core::CivilDate::new(y, m, d)),
             released: false,
+            notes: String::new(),
         };
         let releases = vec![
             make(1, "1.0.0", Some((2026, 10, 1))),

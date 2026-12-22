@@ -104,9 +104,10 @@ pub(crate) fn render_confirm_dialog(
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
+                cx.listener(|this, _event, window, cx| {
                     cx.stop_propagation();
                     this.cancel_confirm_dialog(cx);
+                    window.focus(&this.focus_handle, cx);
                 }),
             )
             .child(
@@ -728,9 +729,10 @@ pub(super) fn render_stage_wait_editor(
                         .active(move |s| s.bg(theme.surface_active))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
+                            cx.listener(|this, _event, window, cx| {
                                 cx.stop_propagation();
                                 this.close_stage_wait_editor(cx);
+                                window.focus(&this.focus_handle, cx);
                             }),
                         )
                         .child("取消"),
@@ -752,9 +754,10 @@ pub(super) fn render_stage_wait_editor(
                         .active(move |s| s.bg(theme.accent_fill_active))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
+                            cx.listener(|this, _event, window, cx| {
                                 cx.stop_propagation();
                                 this.submit_stage_wait_editor(cx);
+                                window.focus(&this.focus_handle, cx);
                             }),
                         )
                         .child("保存"),
@@ -771,9 +774,10 @@ pub(super) fn render_stage_wait_editor(
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
+                cx.listener(|this, _event, window, cx| {
                     cx.stop_propagation();
                     this.submit_stage_wait_editor(cx);
+                    window.focus(&this.focus_handle, cx);
                 }),
             )
             .child(

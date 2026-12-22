@@ -169,6 +169,26 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn set_hovered_release(
+        &mut self,
+        release_id: Option<flux_core::ProjectReleaseId>,
+        date: Option<CivilDate>,
+        hovered: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if hovered {
+            if self.hovered_release_id != release_id || self.hovered_release_date != date {
+                self.hovered_release_id = release_id;
+                self.hovered_release_date = date;
+                cx.notify();
+            }
+        } else if self.hovered_release_id == release_id && self.hovered_release_date == date {
+            self.hovered_release_id = None;
+            self.hovered_release_date = None;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_hovered_timeline_task(
         &mut self,
         task_id: TaskId,
@@ -252,13 +272,171 @@ impl WorkspaceView {
     }
 
     pub(crate) fn jump_timeline_to_today(&mut self, cx: &mut Context<'_, Self>) {
+        self.retained_history_tasks.clear();
+        self.retained_history_revision = self.retained_history_revision.wrapping_add(1);
+        self.cached_history_view_range = None;
+        self.history_partition_cache.borrow_mut().take();
+        self.history_fade_in.clear();
+        self.history_fade_task = None;
+        self.history_prune_task = None;
+        self.history_anchor_row.set(None);
+        self.history_mode_active.set(false);
+        if self.timeline_release_menu().is_some() {
+            self.active_overlay = None;
+        }
+        if self.timeline_release_editor.is_some() {
+            self.close_timeline_release_editor(cx);
+        }
         self.scroll_timeline_to_default();
+        self.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
+        let scroll_x = f32::from(self.timeline_h_scroll.offset().x);
+        self.last_history_scroll_x.set(scroll_x);
         cx.notify();
     }
 
     pub(super) fn set_timeline_horizontal_scroll(&self, next_scroll: f32) {
         self.timeline_h_scroll
             .set_offset(point(px(-next_scroll), px(0.0)));
+    }
+
+    pub(crate) fn apply_timeline_horizontal_scroll(
+        &mut self,
+        next_scroll: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let clamped_x = -next_scroll.max(0.0);
+        self.timeline_h_scroll
+            .set_offset(point(px(clamped_x), px(0.0)));
+        if (self.last_history_scroll_x.get() - clamped_x).abs() > 0.5 {
+            self.last_history_scroll_x.set(clamped_x);
+            if self.timeline_release_menu().is_some() {
+                self.active_overlay = None;
+            }
+            if self.timeline_release_editor.is_some() {
+                self.close_timeline_release_editor(cx);
+            }
+            self.on_timeline_viewport_moved(clamped_x, cx);
+        }
+    }
+
+    fn active_dragged_task_id(&self) -> Option<TaskId> {
+        self.bar_drag()
+            .map(|drag| drag.task_id)
+            .or_else(|| self.stage_drag().map(|drag| drag.task_id))
+            .or_else(|| self.expected_marker_drag().map(|drag| drag.task_id))
+    }
+
+    fn timeline_viewport_date_range(
+        &self,
+        today: CivilDate,
+        scroll_left: f32,
+    ) -> (CivilDate, CivilDate) {
+        let (timeline_start, _) = self.compute_timeline_window_at(today);
+        let day_width = self.day_width();
+        let viewport_w = f32::from(self.timeline_h_scroll.bounds().size.width).max(day_width);
+        #[allow(clippy::cast_possible_truncation)]
+        let view_start_offset = ((-scroll_left).max(0.0) / day_width).floor() as i64;
+        #[allow(clippy::cast_possible_truncation)]
+        let view_span_days = (viewport_w / day_width).ceil().max(1.0) as i64;
+        let view_start = timeline_start.add_days(view_start_offset);
+        let view_end = view_start.add_days(view_span_days);
+        (view_start, view_end)
+    }
+
+    fn visible_tasks_cached_or_computed(&self) -> Vec<&flux_core::Task> {
+        if let Some(cache) = self.derived_gantt_cache.as_ref()
+            && cache.tasks_version == self.tasks_version
+            && cache.filter_version == self.filter_version
+        {
+            return cache
+                .visible_task_indices
+                .iter()
+                .filter_map(|&idx| self.tasks.get(idx))
+                .collect();
+        }
+        self.visible_tasks()
+    }
+
+    fn apply_scroll_anchor_after_partition(
+        &self,
+        anchor_before: Option<(TaskId, f32)>,
+        force_reset_top: bool,
+        today: CivilDate,
+        view_start: CivilDate,
+        view_end: CivilDate,
+        dragged_task_id: Option<TaskId>,
+    ) {
+        if force_reset_top {
+            self.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
+            return;
+        }
+        let visible_tasks = self.visible_tasks_cached_or_computed();
+        let after_raw =
+            crate::gantt::build_visual_blocks_for_workspace(&visible_tasks, &self.task_groups);
+        let after_partition = crate::gantt::partition_blocks_for_workspace(
+            after_raw,
+            &self.project_releases,
+            today,
+            view_start,
+            view_end,
+            &self.retained_history_tasks,
+            dragged_task_id,
+        );
+        let cur_y = -f32::from(self.task_v_scroll.offset().y);
+        let new_content_h =
+            crate::gantt::blocks_total_height_for_workspace(&after_partition.blocks);
+        if cur_y >= new_content_h && cur_y > 0.5 {
+            self.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
+            return;
+        }
+        let Some((anchor_id, y_before)) = anchor_before else {
+            return;
+        };
+        if let Some(y_after) = crate::gantt::find_task_y_offset(&after_partition.blocks, anchor_id)
+        {
+            let delta = y_after - y_before;
+            if delta.abs() > 0.5 {
+                let max_y = f32::from(self.task_v_scroll.max_offset().y).max(0.0);
+                let next_y = (cur_y + delta).clamp(0.0, max_y);
+                self.task_v_scroll.set_offset(point(px(0.0), px(-next_y)));
+            }
+        } else if cur_y > 0.5 {
+            // The anchored task left the viewport (crossed into another period):
+            // snap to top so the current month's history fills the top of the screen.
+            self.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+    }
+
+    fn ensure_history_fade_ticker(&mut self, cx: &mut Context<'_, Self>) {
+        if self.history_fade_task.is_some() || self.history_fade_in.is_empty() {
+            return;
+        }
+        self.history_fade_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let cutoff = std::time::Instant::now();
+                        this.history_fade_in.retain(|_, started| {
+                            cutoff.saturating_duration_since(*started)
+                                < std::time::Duration::from_millis(120)
+                        });
+                        cx.notify();
+                        if this.history_fade_in.is_empty() {
+                            this.history_fade_task = None;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Handles horizontal scrolling in the left task table so the sticky header
@@ -277,7 +455,8 @@ impl WorkspaceView {
     }
 
     /// Handles horizontal scrolling in the timeline pane so the sticky header
-    /// and custom horizontal scrollbar stay in sync.
+    /// and custom horizontal scrollbar stay in sync, closing transient release
+    /// menus and driving viewport history hysteresis + 200ms scroll-anchored prune.
     pub(crate) fn on_timeline_scroll(&mut self, cx: &mut Context<'_, Self>) {
         let max_h = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
         let offset = self.timeline_h_scroll.offset();
@@ -286,6 +465,137 @@ impl WorkspaceView {
             self.timeline_h_scroll
                 .set_offset(point(px(clamped_x), px(0.0)));
         }
+        if (self.last_history_scroll_x.get() - clamped_x).abs() > 0.5 {
+            self.last_history_scroll_x.set(clamped_x);
+            if self.timeline_release_menu().is_some() {
+                self.active_overlay = None;
+            }
+            if self.timeline_release_editor.is_some() {
+                self.close_timeline_release_editor(cx);
+            }
+            self.on_timeline_viewport_moved(clamped_x, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_timeline_viewport_moved(&mut self, scroll_left: f32, cx: &mut Context<'_, Self>) {
+        let today = CivilDate::today();
+        let (view_start, view_end) = self.timeline_viewport_date_range(today, scroll_left);
+        // Day-boundary caching: skip all historical filtering/sorting when scrolling within the same day window.
+        if self.cached_history_view_range == Some((view_start, view_end)) {
+            return;
+        }
+        self.cached_history_view_range = Some((view_start, view_end));
+
+        let dragged_task_id = self.active_dragged_task_id();
+        let anchor_before = self.history_anchor_row.get();
+        let prev_collapsed = self.history_mode_active.get();
+
+        let (in_buffer_ids, evict_keep_ids, next_collapsed) = {
+            let visible_tasks = self.visible_tasks_cached_or_computed();
+            let raw_blocks =
+                crate::gantt::build_visual_blocks_for_workspace(&visible_tasks, &self.task_groups);
+            let partition = crate::gantt::partition_blocks_for_workspace(
+                raw_blocks,
+                &self.project_releases,
+                today,
+                view_start,
+                view_end,
+                &self.retained_history_tasks,
+                dragged_task_id,
+            );
+            (
+                partition.in_buffer_history_ids,
+                partition.evict_keep_history_ids,
+                partition.collapse_active_to_sticky_bar,
+            )
+        };
+        let prev_len = self.retained_history_tasks.len();
+        self.retained_history_tasks
+            .retain(|id| evict_keep_ids.contains(id));
+        let evicted_any = self.retained_history_tasks.len() != prev_len;
+        if evicted_any {
+            self.history_fade_in
+                .retain(|id, _| self.retained_history_tasks.contains(id));
+        }
+
+        let now = std::time::Instant::now();
+        let mut entered_any = false;
+        for id in in_buffer_ids {
+            if self.retained_history_tasks.insert(id) {
+                self.history_fade_in.insert(id, now);
+                entered_any = true;
+            }
+        }
+        let collapse_changed = prev_collapsed != next_collapsed;
+        if entered_any || evicted_any {
+            self.retained_history_revision = self.retained_history_revision.wrapping_add(1);
+        }
+        if entered_any || evicted_any || collapse_changed {
+            self.apply_scroll_anchor_after_partition(
+                anchor_before,
+                collapse_changed,
+                today,
+                view_start,
+                view_end,
+                dragged_task_id,
+            );
+            if entered_any {
+                self.ensure_history_fade_ticker(cx);
+            }
+        }
+        self.history_prune_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.prune_offscreen_history_tasks(cx);
+            });
+        }));
+    }
+
+    fn prune_offscreen_history_tasks(&mut self, cx: &mut Context<'_, Self>) {
+        if self.retained_history_tasks.is_empty() {
+            return;
+        }
+        let anchor_before = self.history_anchor_row.get();
+        let today = CivilDate::today();
+        let scroll_left = f32::from(self.timeline_h_scroll.offset().x);
+        let (view_start, view_end) = self.timeline_viewport_date_range(today, scroll_left);
+        let dragged_task_id = self.active_dragged_task_id();
+
+        let next_retained = {
+            let visible_tasks = self.visible_tasks_cached_or_computed();
+            let raw_blocks =
+                crate::gantt::build_visual_blocks_for_workspace(&visible_tasks, &self.task_groups);
+            let current = crate::gantt::partition_blocks_for_workspace(
+                raw_blocks,
+                &self.project_releases,
+                today,
+                view_start,
+                view_end,
+                &self.retained_history_tasks,
+                dragged_task_id,
+            );
+            current.in_buffer_history_ids
+        };
+        if self.retained_history_tasks == next_retained {
+            return;
+        }
+        self.retained_history_tasks = next_retained;
+        self.retained_history_revision = self.retained_history_revision.wrapping_add(1);
+        self.history_fade_in
+            .retain(|id, _| self.retained_history_tasks.contains(id));
+
+        // Scroll Anchoring (or reset to top if anchored row left viewport).
+        self.apply_scroll_anchor_after_partition(
+            anchor_before,
+            false,
+            today,
+            view_start,
+            view_end,
+            dragged_task_id,
+        );
         cx.notify();
     }
 
@@ -575,7 +885,7 @@ impl WorkspaceView {
         if let Some((start_x, start_scroll)) = self.panning_timeline() {
             let max_scroll = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
             let next_scroll = (start_scroll - (current_x - start_x)).clamp(0.0, max_scroll);
-            self.set_timeline_horizontal_scroll(next_scroll);
+            self.apply_timeline_horizontal_scroll(next_scroll, cx);
             cx.notify();
             return;
         }
@@ -591,7 +901,7 @@ impl WorkspaceView {
                 let movable = (track_w - thumb_w).max(1.0);
                 let delta_scroll = ((current_x - start_x) / movable) * max_scroll;
                 let next_scroll = (start_scroll + delta_scroll).clamp(0.0, max_scroll);
-                self.set_timeline_horizontal_scroll(next_scroll);
+                self.apply_timeline_horizontal_scroll(next_scroll, cx);
                 cx.notify();
             }
             return;

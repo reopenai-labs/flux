@@ -102,7 +102,9 @@ impl WorkspaceView {
         let calendar_name_input = cx.new(|cx| TextInput::new("日历名称", cx));
         let calendar_url_input =
             cx.new(|cx| TextInput::new("https://.../holidays.ics 或本地 .ics 文件", cx));
-        let search_input = cx.new(|cx| TextInput::new("搜索任务…", cx));
+        let workspace_focus = cx.focus_handle();
+        let search_input =
+            cx.new(|cx| TextInput::new("搜索任务…", cx).with_return_focus(workspace_focus.clone()));
         let mut search_subscriptions = Vec::new();
         search_subscriptions.push(cx.observe(&search_input, |this, input, cx| {
             let query = input.read(cx).value().to_string();
@@ -127,26 +129,57 @@ impl WorkspaceView {
         let sidebar_view = cx.new(|cx| SidebarView::new(&workspace_entity, cx));
         let settings_view = cx.new(|cx| SettingsView::new(&workspace_entity, cx));
         let hover_card_view = cx.new(|cx| HoverCardView::new(&workspace_entity, cx));
-        let inspector_project_name_input =
-            cx.new(|cx| TextInput::new_title("项目名称", cx).with_blur_on_submit());
-        let inspector_project_version_input =
-            cx.new(|cx| TextInput::new_borderless("如 1.0.0", cx).with_blur_on_submit());
-        let inspector_project_task_space_input =
-            cx.new(|cx| TextInput::new_borderless("https://.../browse", cx).with_blur_on_submit());
-        let inspector_task_title_input =
-            cx.new(|cx| TextInput::new_title("任务名称", cx).with_blur_on_submit());
-        let inspector_new_member_input = cx.new(|cx| TextInput::new("输入成员姓名，回车添加", cx));
-        let inspector_member_search_input = cx.new(|cx| TextInput::new_embedded("搜索...", cx));
-        let inspector_new_release_version_input =
-            cx.new(|cx| TextInput::new("版本号，如 1.15.0", cx));
-        let inspector_group_name_input =
-            cx.new(|cx| TextInput::new_title("分组名称", cx).with_blur_on_submit());
-        let inspector_link_title_input =
-            cx.new(|cx| TextInput::new_embedded("输入单号或粘贴链接，回车添加", cx));
-        let inspector_link_url_input = cx.new(|cx| TextInput::new_embedded("https://…", cx));
-        let inspector_batch_assignee_input = cx.new(|cx| TextInput::new("成员姓名", cx));
-        let inspector_batch_shift_input = cx.new(|cx| TextInput::new("天数", cx));
+        let inspector_project_name_input = cx.new(|cx| {
+            TextInput::new_title("项目名称", cx)
+                .with_blur_on_submit()
+                .with_return_focus(workspace_focus.clone())
+        });
+        let inspector_project_version_input = cx.new(|cx| {
+            TextInput::new_borderless("如 1.0.0", cx)
+                .with_blur_on_submit()
+                .with_return_focus(workspace_focus.clone())
+        });
+        let inspector_project_task_space_input = cx.new(|cx| {
+            TextInput::new_borderless("https://.../browse", cx)
+                .with_blur_on_submit()
+                .with_return_focus(workspace_focus.clone())
+        });
+        let inspector_task_title_input = cx.new(|cx| {
+            TextInput::new_title("任务名称", cx)
+                .with_blur_on_submit()
+                .with_return_focus(workspace_focus.clone())
+        });
+        let inspector_new_member_input = cx.new(|cx| {
+            TextInput::new("输入成员姓名，回车添加", cx).with_return_focus(workspace_focus.clone())
+        });
+        let inspector_member_search_input = cx.new(|cx| {
+            TextInput::new_embedded("搜索...", cx).with_return_focus(workspace_focus.clone())
+        });
+        let inspector_new_release_version_input = cx.new(|cx| {
+            TextInput::new("如 v2.5 或 v2.4.1", cx).with_return_focus(workspace_focus.clone())
+        });
+        let inspector_new_release_notes_input = cx.new(|cx| {
+            TextInput::new("版本说明（可选）", cx).with_return_focus(workspace_focus.clone())
+        });
+        let inspector_group_name_input = cx.new(|cx| {
+            TextInput::new_title("分组名称", cx)
+                .with_blur_on_submit()
+                .with_return_focus(workspace_focus.clone())
+        });
+        let inspector_link_title_input = cx.new(|cx| {
+            TextInput::new_embedded("输入单号或粘贴链接，回车添加", cx)
+                .with_return_focus(workspace_focus.clone())
+        });
+        let inspector_link_url_input = cx.new(|cx| {
+            TextInput::new_embedded("https://…", cx).with_return_focus(workspace_focus.clone())
+        });
+        let inspector_batch_assignee_input =
+            cx.new(|cx| TextInput::new("成员姓名", cx).with_return_focus(workspace_focus.clone()));
+        let inspector_batch_shift_input =
+            cx.new(|cx| TextInput::new("天数", cx).with_return_focus(workspace_focus.clone()));
         let inspector_tab = state.inspector_tab.as_deref().and_then(InspectorTab::parse);
+        let inspector_tab_order =
+            InspectorTab::sanitize_order(state.inspector_tab_order.as_deref());
         let inspector_desc_resized = state.inspector_desc_height.is_some();
         let inspector_desc_height = state.inspector_desc_height.unwrap_or(136.0).clamp(
             crate::inspector::NOTES_HARD_MIN_H,
@@ -238,14 +271,15 @@ impl WorkspaceView {
             &inspector_new_release_version_input,
             |this, _, event, cx| match event {
                 TextInputEvent::Submit => this.submit_new_release(cx),
-                TextInputEvent::Cancel => {
-                    this.inspector_new_release_version_input
-                        .update(cx, |input, cx| input.set_value("", cx));
-                    this.inspector_adding_release = false;
-                    this.inspector_new_release_date = None;
-                    this.inspector_error = None;
-                    cx.notify();
-                }
+                TextInputEvent::Cancel => this.cancel_new_release_draft(cx),
+                _ => {}
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_new_release_notes_input,
+            |this, _, event, cx| match event {
+                TextInputEvent::Submit => this.submit_new_release(cx),
+                TextInputEvent::Cancel => this.cancel_new_release_draft(cx),
                 _ => {}
             },
         ));
@@ -309,6 +343,7 @@ impl WorkspaceView {
             selected_task_ids: Vec::new(),
             selected_group_id: None,
             inspector_tab,
+            inspector_tab_order,
             inspector_width,
             inspector_desc_height,
             inspector_desc_resized,
@@ -334,6 +369,8 @@ impl WorkspaceView {
             hovered_stage: None,
             hovered_wait_stage: None,
             hovered_expected_stage: None,
+            hovered_release_id: None,
+            hovered_release_date: None,
             col_widths,
             col_visible,
             col_order,
@@ -347,6 +384,7 @@ impl WorkspaceView {
             filter_priority: None,
             filter_stage: None,
             filter_assignee: None,
+            filter_release: None,
             filter_risky_only: false,
             filter_progress: None,
             calendar_repo,
@@ -368,7 +406,7 @@ impl WorkspaceView {
             hover_anchor: Point::default(),
             hover_pending_task: None,
             hover_task_timer: None,
-            focus_handle: cx.focus_handle(),
+            focus_handle: workspace_focus,
             _search_subscriptions: search_subscriptions,
             appearance_subscription: None,
             window_bounds_subscription: None,
@@ -408,6 +446,19 @@ impl WorkspaceView {
             markdown_cache: crate::markdown::MarkdownCache::default(),
             markdown_edit: None,
             assignee_picker: None,
+            release_picker: None,
+            timeline_release_editor: None,
+            publish_release_dialog: None,
+            retained_history_tasks: std::collections::HashSet::new(),
+            retained_history_revision: 0,
+            cached_history_view_range: None,
+            history_partition_cache: std::cell::RefCell::new(None),
+            history_fade_in: std::collections::HashMap::new(),
+            history_fade_task: None,
+            last_history_scroll_x: std::cell::Cell::new(0.0),
+            history_prune_task: None,
+            history_anchor_row: std::cell::Cell::new(None),
+            history_mode_active: std::cell::Cell::new(false),
             inspector_project_name_input,
             inspector_project_version_input,
             inspector_project_task_space_input,
@@ -415,7 +466,12 @@ impl WorkspaceView {
             inspector_new_member_input,
             inspector_member_search_input,
             inspector_new_release_version_input,
+            inspector_new_release_notes_input,
             inspector_new_release_date: None,
+            inspector_release_rename: None,
+            inspector_release_notes_edit: None,
+            inspector_released_expanded: false,
+            inspector_highlighted_release_id: None,
             inspector_group_name_input,
             inspector_link_title_input,
             inspector_link_url_input,
@@ -500,7 +556,18 @@ impl WorkspaceView {
         } else if widths_changed {
             self.persist_ui_state(cx);
         }
-        if widths_changed {
+        let mut dismissed_release_popover = false;
+        if geometry_changed || widths_changed {
+            if self.timeline_release_menu().is_some() {
+                self.active_overlay = None;
+                dismissed_release_popover = true;
+            }
+            if self.timeline_release_editor.is_some() {
+                self.close_timeline_release_editor(cx);
+                dismissed_release_popover = true;
+            }
+        }
+        if widths_changed || dismissed_release_popover {
             cx.notify();
         }
     }
@@ -563,8 +630,18 @@ impl WorkspaceView {
             || self.filter_priority.is_some()
             || self.filter_stage.is_some()
             || self.filter_assignee.is_some()
+            || self.filter_release.is_some()
             || self.filter_risky_only
             || self.filter_progress.is_some()
+    }
+
+    pub(crate) fn active_filter_menu_count(&self) -> usize {
+        usize::from(self.filter_priority.is_some())
+            + usize::from(self.filter_stage.is_some())
+            + usize::from(self.filter_assignee.is_some())
+            + usize::from(self.filter_release.is_some())
+            + usize::from(self.filter_risky_only)
+            + usize::from(self.filter_progress.is_some())
     }
 
     pub(super) fn task_matches_filters(
@@ -585,14 +662,28 @@ impl WorkspaceView {
                 .group_id
                 .and_then(|gid| group_names.and_then(|names| names.get(&gid).copied()))
                 .unwrap_or("");
+            let release_version = task
+                .release_id
+                .and_then(|rid| self.project_releases.iter().find(|r| r.id == rid))
+                .map_or("", |r| r.version.as_str());
             let haystack = format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 task.title.to_lowercase(),
                 format_assignees(&task.assignees).to_lowercase(),
                 stage_assignees.to_lowercase(),
                 group_name.to_lowercase(),
+                release_version.to_lowercase(),
             );
             if !haystack.contains(query) {
+                return false;
+            }
+        }
+        if let Some(release_filter) = self.filter_release {
+            let matches = match release_filter {
+                super::ReleaseFilter::Unassigned => task.release_id.is_none(),
+                super::ReleaseFilter::Release(rid) => task.release_id == Some(rid),
+            };
+            if !matches {
                 return false;
             }
         }
@@ -629,7 +720,12 @@ impl WorkspaceView {
             return false;
         }
         !self.filter_risky_only
-            || crate::gantt::task_is_delayed(task, CivilDate::today(), &self.calendar)
+            || crate::gantt::task_is_delayed(
+                task,
+                &self.project_releases,
+                CivilDate::today(),
+                &self.calendar,
+            )
     }
 
     /// Persists the current workspace layout state to `state.json`.
@@ -643,6 +739,12 @@ impl WorkspaceView {
         self.state.timeline_scale = Some(self.timeline_scale.as_str().to_string());
         self.state.calendar_only = Some(self.calendar_only);
         self.state.inspector_tab = self.inspector_tab.map(|tab| tab.as_str().to_string());
+        self.state.inspector_tab_order = Some(
+            self.inspector_tab_order
+                .iter()
+                .map(|tab| tab.as_str().to_string())
+                .collect(),
+        );
         self.state.inspector_width = Some(self.inspector_width);
         self.state.inspector_desc_height = Some(self.inspector_desc_height);
         self.state_dirty = true;
@@ -754,7 +856,7 @@ impl WorkspaceView {
                             this.calendar_sync_version = this.calendar_sync_version.wrapping_add(1);
                         }
                         this.set_single_selected_task(None);
-                        this.scroll_timeline_to_default();
+                        this.scroll_timeline_for_loaded_project(cx);
                         this.scroll_releases_to_current_version(cx);
                         this.sync_calendars(false, cx);
                     }
@@ -793,38 +895,10 @@ impl WorkspaceView {
         self.tasks.clear();
         self.bump_tasks_version();
         self.task_groups.clear();
-        self.selected_task_id = None;
-        self.selected_task_ids.clear();
-        self.selected_group_id = None;
         self.project_members.clear();
         self.project_releases.clear();
-        self.markdown_edit = None;
         self.markdown_cache.clear();
-        self.assignee_picker = None;
-        self.inspector_member_rename = None;
-        self.inspector_new_release_date = None;
-        self.inspector_link_error = None;
-        self.inspector_error = None;
-        self.hovered_timeline_task = None;
-        self.bar_hovered_task = None;
-        self.hovered_stage = None;
-        self.hovered_wait_stage = None;
-        self.hovered_expected_stage = None;
-        self.active_overlay = None;
-        self.active_drag = None;
-        self.stage_popover_state.reset();
-        self.confirm_dialog = None;
-        self.confirm_focus = super::ConfirmButton::Confirm;
-        self.project_form = None;
-        self.active_cell_edit = None;
-        self.group_name_edit = None;
-        self.status_message = None;
-        self.hover_pending_task = None;
-        self.hover_task_timer = None;
-        self.undo_stack.reset_for_project(self.selected_project_id);
-        self.undo_notice = None;
-        self.undo_notice_token = self.undo_notice_token.wrapping_add(1);
-        self.undo_notice_timer = None;
+        self.clear_project_ephemeral_state();
     }
 
     pub(super) fn clear_project_ephemeral_state(&mut self) {
@@ -833,7 +907,23 @@ impl WorkspaceView {
         self.selected_group_id = None;
         self.markdown_edit = None;
         self.assignee_picker = None;
+        self.release_picker = None;
+        self.timeline_release_editor = None;
+        self.publish_release_dialog = None;
+        self.retained_history_tasks.clear();
+        self.retained_history_revision = self.retained_history_revision.wrapping_add(1);
+        self.cached_history_view_range = None;
+        self.history_partition_cache.borrow_mut().take();
+        self.history_fade_in.clear();
+        self.history_fade_task = None;
+        self.history_prune_task = None;
+        self.history_anchor_row.set(None);
+        self.history_mode_active.set(false);
         self.inspector_member_rename = None;
+        self.inspector_release_rename = None;
+        self.inspector_release_notes_edit = None;
+        self.inspector_released_expanded = false;
+        self.inspector_highlighted_release_id = None;
         self.inspector_new_release_date = None;
         self.inspector_link_error = None;
         self.inspector_error = None;
@@ -842,7 +932,9 @@ impl WorkspaceView {
         self.inspector_adding_release = false;
         self.inspector_adding_member = false;
         self.inspector_adding_link = false;
+        self.inspector_link_edit_index = None;
         self.inspector_link_custom_mode = false;
+        self.filter_release = None;
         self.inspector_color_picker_open = false;
         self.inspector_group_picker_open = false;
         self.hovered_timeline_task = None;
@@ -850,6 +942,8 @@ impl WorkspaceView {
         self.hovered_stage = None;
         self.hovered_wait_stage = None;
         self.hovered_expected_stage = None;
+        self.hovered_release_id = None;
+        self.hovered_release_date = None;
         self.active_overlay = None;
         self.active_drag = None;
         self.stage_popover_state.reset();
@@ -924,7 +1018,7 @@ impl WorkspaceView {
                         this.project_meta_version = this.project_meta_version.wrapping_add(1);
                         this.bump_sidebar_version();
                         this.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
-                        this.scroll_timeline_to_default();
+                        this.scroll_timeline_for_loaded_project(cx);
                         this.scroll_releases_to_current_version(cx);
                         this.sync_inspector_inputs(cx);
                     }
@@ -1136,6 +1230,13 @@ impl WorkspaceView {
                     this.releases_by_project = all;
                     this.projects = projects;
                     if this.selected_project_id == Some(project_id) {
+                        if let Some(super::ReleaseFilter::Release(filtered_rid)) =
+                            this.filter_release
+                            && !releases.iter().any(|r| r.id == filtered_rid)
+                        {
+                            this.filter_release = None;
+                            this.bump_filter_version();
+                        }
                         this.apply_project_releases_and_preserve_scroll(releases);
                         this.sync_inspector_inputs(cx);
                     }
@@ -1159,6 +1260,9 @@ impl WorkspaceView {
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<'_, Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        if !self.sidebar_visible {
+            self.project_form = None;
+        }
         self.persist_ui_state(cx);
         cx.notify();
     }
@@ -1179,8 +1283,7 @@ impl WorkspaceView {
         let total_w = (total_days as f32) * new_width;
         let max_scroll = (total_w - 240.0).max(0.0);
         let next_scroll = ((viewed_days as f32) * new_width).clamp(0.0, max_scroll);
-        self.timeline_h_scroll
-            .set_offset(point(px(-next_scroll), px(0.0)));
+        self.apply_timeline_horizontal_scroll(next_scroll, cx);
         self.persist_ui_state(cx);
         cx.notify();
     }
@@ -1252,8 +1355,12 @@ impl WorkspaceView {
                     .push(index);
             }
         }
-        let status_bar_stats =
-            crate::gantt::StatusBarStats::compute(&self.tasks, today, &self.calendar);
+        let status_bar_stats = crate::gantt::StatusBarStats::compute(
+            &self.tasks,
+            &self.project_releases,
+            today,
+            &self.calendar,
+        );
         let mut bar_labels: HashMap<TaskId, SharedString> = HashMap::new();
         for &index in &visible_task_indices {
             if let Some(task) = self.tasks.get(index) {
@@ -1305,7 +1412,6 @@ impl WorkspaceView {
         let release_dates: Vec<CivilDate> = self
             .project_releases
             .iter()
-            .filter(|release| !release.released)
             .filter_map(|release| release.release_date)
             .collect();
         let earliest_start = self
@@ -1339,10 +1445,7 @@ impl WorkspaceView {
         let latest_tail = self
             .tasks
             .iter()
-            .map(|t| {
-                t.expected_launch_date
-                    .map_or(t.end_date, |launch| t.end_date.max(launch))
-            })
+            .map(|t| t.end_date)
             .chain(stage_dates.flatten())
             .chain(milestone_dates)
             .chain(release_dates)
@@ -1364,10 +1467,66 @@ impl WorkspaceView {
         (min_date, total_days)
     }
 
+    /// Returns `true` when `date` falls within the currently visible timeline viewport.
+    pub(crate) fn is_date_visible_in_timeline(&self, date: CivilDate) -> bool {
+        let (timeline_start, total_days) = self.compute_timeline_window();
+        let day_width = self.timeline_scale.day_width();
+        let offset = timeline_start.days_between(date);
+        if offset < 0 || usize::try_from(offset).ok().is_none_or(|o| o >= total_days) {
+            return false;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let target_x = (offset as f32) * day_width;
+        let scroll_left = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
+        let viewport_w = f32::from(self.timeline_h_scroll.bounds().size.width).max(320.0);
+        target_x >= scroll_left && target_x <= scroll_left + viewport_w
+    }
+
+    /// Lands the timeline on the latest release when a project has 0 active/cooling
+    /// tasks (E12), or otherwise on the default today-anchored left edge.
+    pub(crate) fn scroll_timeline_for_loaded_project(&mut self, cx: &mut Context<'_, Self>) {
+        let today = CivilDate::today();
+        let has_active_or_cooling = self.tasks.iter().any(|task| {
+            task.lifecycle_tier(&self.project_releases, today)
+                != flux_core::TaskLifecycleTier::Historical
+        });
+        if !self.tasks.is_empty() && !has_active_or_cooling {
+            let latest_date = self
+                .project_releases
+                .iter()
+                .filter(|r| r.released)
+                .filter_map(|r| r.release_date)
+                .max()
+                .or_else(|| self.tasks.iter().map(|t| t.end_date).max());
+            if let Some(date) = latest_date {
+                self.scroll_timeline_to_date(date, cx);
+                return;
+            }
+        }
+        self.scroll_timeline_to_default();
+    }
+
+    /// Scrolls the timeline horizontally so `date` is comfortably centered in view.
+    pub(crate) fn scroll_timeline_to_date(&mut self, date: CivilDate, cx: &mut Context<'_, Self>) {
+        let (timeline_start, total_days) = self.compute_timeline_window();
+        let day_width = self.timeline_scale.day_width();
+        let offset = timeline_start.days_between(date).max(0);
+        #[allow(clippy::cast_precision_loss)]
+        let max_offset = (total_days as f32 * day_width
+            - f32::from(self.timeline_h_scroll.bounds().size.width))
+        .max(0.0);
+        let viewport_w = f32::from(self.timeline_h_scroll.bounds().size.width).max(day_width);
+        #[allow(clippy::cast_precision_loss)]
+        let desired =
+            ((offset as f32 + 0.5) * day_width - viewport_w * 0.45).clamp(0.0, max_offset);
+        self.apply_timeline_horizontal_scroll(desired, cx);
+        cx.notify();
+    }
+
     /// Replaces `self.tasks`, refreshes the active project's sidebar summary,
     /// and adapts the horizontal scroll offset cleanly.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    pub(super) fn apply_tasks_and_adapt_timeline(&mut self, new_tasks: Vec<Task>) {
+    pub(crate) fn apply_tasks_and_adapt_timeline(&mut self, new_tasks: Vec<Task>) {
         let viewed_date = self.capture_timeline_anchor();
         self.tasks = new_tasks;
         self.finish_tasks_change_and_adapt_timeline(viewed_date);
@@ -1426,9 +1585,12 @@ impl WorkspaceView {
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     fn finish_tasks_change_and_adapt_timeline(&mut self, viewed_date: CivilDate) {
         self.bump_tasks_version();
+        self.cached_history_view_range = None;
         self.hovered_stage = None;
         self.hovered_wait_stage = None;
         self.hovered_expected_stage = None;
+        self.hovered_release_id = None;
+        self.hovered_release_date = None;
         if let Some(project_id) = self.selected_project_id {
             self.project_summaries
                 .insert(project_id, summarize_tasks(&self.tasks));

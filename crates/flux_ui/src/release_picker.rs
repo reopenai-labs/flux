@@ -1,0 +1,660 @@
+use flux_core::{CivilDate, ProjectRelease, ProjectReleaseId, TaskId, TaskPatch};
+use gpui::{
+    Context, Focusable, FontWeight, MouseButton, Pixels, Point, SharedString, Window, anchored,
+    deferred, div, prelude::*, px,
+};
+
+use crate::Theme;
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::workspace::{DatePickerTarget, ReleasePickerState, WorkspaceView};
+
+impl WorkspaceView {
+    /// Opens the floating release picker for `task_id` anchored at `anchor`.
+    pub(crate) fn open_release_picker(
+        &mut self,
+        task_id: TaskId,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.is_undo_in_flight() || !self.tasks.iter().any(|task| task.id == task_id) {
+            return;
+        }
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
+        let default_date = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .map_or_else(CivilDate::today, |task| task.end_date);
+        self.clear_all_popovers();
+        self.dismiss_inspector_transient_state(cx);
+        self.set_single_selected_task(Some(task_id));
+        self.sync_inspector_inputs(cx);
+
+        let filter_input = cx.new(|cx| {
+            let mut input = TextInput::new("搜索版本…", cx);
+            input.set_list_navigation(true);
+            input
+        });
+        let new_version_input = cx.new(|cx| TextInput::new("如 v2.4.1", cx));
+
+        let filter_sub = cx.subscribe_in(
+            &filter_input,
+            window,
+            move |this, _, event, window, cx| match event {
+                TextInputEvent::Submit => this.submit_release_picker_filter(task_id, window, cx),
+                TextInputEvent::Cancel => {
+                    this.close_release_picker(cx);
+                    window.focus(&this.focus_handle, cx);
+                }
+                TextInputEvent::MoveUp => this.move_release_picker_selection(-1, cx),
+                TextInputEvent::MoveDown => this.move_release_picker_selection(1, cx),
+                _ => {}
+            },
+        );
+        let filter_obs = cx.observe(&filter_input, |this, input, cx| {
+            let current_query = input.read(cx).value().trim().to_lowercase();
+            if let Some(picker) = this.release_picker.as_mut()
+                && picker.last_query != current_query
+            {
+                picker.last_query = current_query;
+                picker.active_index = 0;
+                picker.error = None;
+                cx.notify();
+            }
+        });
+        let create_sub = cx.subscribe_in(
+            &new_version_input,
+            window,
+            move |this, _, event, window, cx| match event {
+                TextInputEvent::Submit => this.submit_release_picker_create(task_id, window, cx),
+                TextInputEvent::Cancel => {
+                    if this.active_date_picker().is_some() {
+                        this.set_active_date_picker(None);
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(picker) = this.release_picker.as_mut() {
+                        picker.creating = false;
+                        picker.error = None;
+                        let handle = picker.filter_input.read(cx).focus_handle(cx);
+                        window.focus(&handle, cx);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        let focus_handle = filter_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+
+        self.release_picker = Some(ReleasePickerState {
+            task_id,
+            anchor,
+            filter_input,
+            active_index: 0,
+            last_query: String::new(),
+            creating: false,
+            new_version_input,
+            new_release_date: Some(default_date),
+            error: None,
+            submitting: false,
+            _subscriptions: vec![filter_sub, filter_obs, create_sub],
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_release_picker(&mut self, cx: &mut Context<'_, Self>) {
+        if self.release_picker.take().is_some() {
+            if self
+                .active_date_picker()
+                .is_some_and(|p| p.target == DatePickerTarget::ReleasePickerDraft)
+            {
+                self.set_active_date_picker(None);
+            }
+            cx.notify();
+        }
+    }
+
+    fn release_picker_filtered(
+        &self,
+        cx: &gpui::App,
+    ) -> (Vec<ProjectRelease>, Vec<ProjectRelease>) {
+        let query = self
+            .release_picker
+            .as_ref()
+            .map_or_else(String::new, |picker| {
+                picker.filter_input.read(cx).value().trim().to_lowercase()
+            });
+        let mut upcoming: Vec<ProjectRelease> = self
+            .project_releases
+            .iter()
+            .filter(|r| !r.released)
+            .filter(|r| query.is_empty() || r.version.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        upcoming.sort_by_key(|r| (r.release_date.is_none(), r.release_date, r.id));
+
+        let mut released: Vec<ProjectRelease> = self
+            .project_releases
+            .iter()
+            .filter(|r| r.released)
+            .filter(|r| query.is_empty() || r.version.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        released.sort_by(|a, b| {
+            a.release_date
+                .is_none()
+                .cmp(&b.release_date.is_none())
+                .then_with(|| b.release_date.cmp(&a.release_date))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        released.truncate(6);
+        (upcoming, released)
+    }
+
+    fn move_release_picker_selection(&mut self, delta: i32, cx: &mut Context<'_, Self>) {
+        let (upcoming, released) = self.release_picker_filtered(cx);
+        let total = upcoming.len() + released.len();
+        if total == 0 {
+            return;
+        }
+        if let Some(picker) = self.release_picker.as_mut() {
+            let total_i64 = i64::try_from(total).unwrap_or(i64::MAX);
+            let current = i64::try_from(picker.active_index.min(total - 1)).unwrap_or(0);
+            let next = (current + i64::from(delta)).rem_euclid(total_i64);
+            picker.active_index = usize::try_from(next).unwrap_or(0);
+            cx.notify();
+        }
+    }
+
+    fn submit_release_picker_filter(
+        &mut self,
+        task_id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (upcoming, released) = self.release_picker_filtered(cx);
+        let all: Vec<ProjectRelease> = upcoming.into_iter().chain(released).collect();
+        let active_index = self
+            .release_picker
+            .as_ref()
+            .map_or(0, |picker| picker.active_index);
+        if let Some(release) = all.get(active_index) {
+            self.assign_task_release(task_id, Some(release.id), window, cx);
+            return;
+        }
+        // No match: open inline create row prefilled with the typed query.
+        let query = self
+            .release_picker
+            .as_ref()
+            .map_or_else(String::new, |picker| {
+                picker.filter_input.read(cx).value().trim().to_string()
+            });
+        self.begin_release_picker_create(&query, window, cx);
+    }
+
+    pub(crate) fn begin_release_picker_create(
+        &mut self,
+        prefill_version: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(picker) = self.release_picker.as_mut() else {
+            return;
+        };
+        picker.creating = true;
+        picker.error = None;
+        let input = picker.new_version_input.clone();
+        let prefill = prefill_version.trim().to_string();
+        if !prefill.is_empty() {
+            input.update(cx, |ti, cx| ti.set_value(prefill, cx));
+        }
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn assign_task_release(
+        &mut self,
+        task_id: TaskId,
+        release_id: Option<ProjectReleaseId>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let label = if release_id.is_some() {
+            "修改所属版本"
+        } else {
+            "取消版本绑定"
+        };
+        self.queue_task_patch(
+            task_id,
+            TaskPatch {
+                release_id: Some(release_id),
+                ..TaskPatch::default()
+            },
+            label,
+            cx,
+        );
+        self.close_release_picker(cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
+    pub(crate) fn submit_release_picker_create(
+        &mut self,
+        task_id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some((version, release_date, submitting)) =
+            self.release_picker.as_ref().map(|picker| {
+                (
+                    picker.new_version_input.read(cx).value().trim().to_string(),
+                    picker.new_release_date,
+                    picker.submitting,
+                )
+            })
+        else {
+            return;
+        };
+        if submitting {
+            return;
+        }
+        if version.is_empty() {
+            if let Some(picker) = self.release_picker.as_mut() {
+                picker.error = Some("版本号不能为空".into());
+            }
+            cx.notify();
+            return;
+        }
+        if self.task_write_in_flight_project.is_some() || !self.task_write_queue.is_empty() {
+            if let Some(picker) = self.release_picker.as_mut() {
+                picker.error = Some("正在保存其他任务修改，请稍后重试".into());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            if let Some(picker) = self.release_picker.as_mut() {
+                picker.error = Some("正在执行其他操作，请稍后重试".into());
+            }
+            cx.notify();
+            return;
+        };
+        if let Some(picker) = self.release_picker.as_mut() {
+            picker.submitting = true;
+            picker.error = None;
+        }
+        let before_task = self.tasks.iter().find(|t| t.id == task_id).cloned();
+        let project_repo = self.project_repo.clone();
+        let focus = self.focus_handle.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let _guard = write_guard;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    project_repo.create_release_and_bind_task(
+                        project_id,
+                        task_id,
+                        &version,
+                        release_date,
+                        "",
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(created) => {
+                        if this.selected_project_id == Some(project_id) {
+                            if let Some(task) = this.tasks.iter_mut().find(|t| t.id == task_id) {
+                                task.release_id = Some(created.id);
+                                let after_task = task.clone();
+                                if let Some(before) = before_task {
+                                    this.push_undo(
+                                        "新建并绑定版本",
+                                        crate::workspace::UndoOp::TaskSnapshot {
+                                            before: Box::new(before),
+                                            after: Box::new(after_task),
+                                        },
+                                    );
+                                }
+                            }
+                            this.bump_tasks_version();
+                        }
+                        this.close_release_picker(cx);
+                        this.refresh_project_releases_for(project_id, cx);
+                        window.focus(&focus, cx);
+                    }
+                    Err(err) => {
+                        if let Some(picker) = this.release_picker.as_mut() {
+                            picker.submitting = false;
+                            picker.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_release_picker(
+    view: &WorkspaceView,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> gpui::AnyElement {
+    let Some(picker) = view.release_picker.as_ref() else {
+        return div().into_any_element();
+    };
+    let task_id = picker.task_id;
+    let anchor = picker.anchor;
+    let creating = picker.creating;
+    let filter_input = picker.filter_input.clone();
+    let new_version_input = picker.new_version_input.clone();
+    let new_release_date = picker.new_release_date;
+    let error = picker.error.clone();
+    let current_release_id = view
+        .tasks
+        .iter()
+        .find(|t| t.id == task_id)
+        .and_then(|t| t.release_id);
+    let query = filter_input.read(cx).value().trim().to_string();
+    let (upcoming, released) = view.release_picker_filtered(cx);
+    let total_options = upcoming.len() + released.len();
+    let active_index = if total_options == 0 {
+        0
+    } else {
+        picker.active_index.min(total_options - 1)
+    };
+
+    let render_option_row =
+        |idx: usize, release: &ProjectRelease, cx: &mut Context<'_, WorkspaceView>| {
+            let release_id = release.id;
+            let is_selected = current_release_id == Some(release_id);
+            let is_active = !creating && idx == active_index;
+            let short_date: SharedString = release
+                .release_date
+                .map_or_else(|| "待定".into(), |d| d.format_short().into());
+            div()
+                .id(("release-picker-opt", idx))
+                .h(px(27.0))
+                .px_2()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .when(is_active, |el| el.bg(theme.surface_selected))
+                .hover(move |s| s.bg(theme.surface_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.assign_task_release(task_id, Some(release_id), window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(theme.font_px(12.0))
+                                .text_color(if release.released {
+                                    theme.text_secondary
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(release.version.clone()),
+                        )
+                        .when(release.released, |el| {
+                            el.child(
+                                div()
+                                    .text_size(theme.font_px(10.0))
+                                    .text_color(theme.success)
+                                    .child("✓"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(theme.font_px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(short_date),
+                        )
+                        .when(is_selected, |el| {
+                            el.child(
+                                div()
+                                    .text_size(theme.font_px(11.0))
+                                    .text_color(theme.accent_text)
+                                    .child("✓"),
+                            )
+                        }),
+                )
+        };
+
+    let mut list = div()
+        .id("release-picker-list")
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .max_h(px(210.0))
+        .overflow_y_scroll();
+
+    if upcoming.is_empty() && released.is_empty() {
+        list = list.child(
+            div()
+                .px_2()
+                .py_2()
+                .text_size(theme.font_px(11.5))
+                .text_color(theme.text_muted)
+                .child("无匹配版本，按回车或点击下方新建"),
+        );
+    } else {
+        for (idx, release) in upcoming.iter().enumerate() {
+            list = list.child(render_option_row(idx, release, cx));
+        }
+        if !released.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .pt_1p5()
+                    .pb_0p5()
+                    .text_size(theme.font_px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_muted)
+                    .child("已发布"),
+            );
+            let offset = upcoming.len();
+            for (i, release) in released.iter().enumerate() {
+                list = list.child(render_option_row(offset + i, release, cx));
+            }
+        }
+    }
+
+    let draft_date_label: SharedString =
+        new_release_date.map_or_else(|| "待定".into(), |d| d.format_short().into());
+
+    let create_area = if creating {
+        div()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(theme.grid_line)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(new_version_input))
+                    .child(
+                        div()
+                            .id("release-picker-draft-date")
+                            .h(px(26.0))
+                            .px_1p5()
+                            .rounded(px(5.0))
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.grid_line)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(theme.font_px(11.0))
+                            .text_color(theme.text_secondary)
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    let pos = gpui::point(
+                                        event.position.x - px(160.0),
+                                        event.position.y + px(14.0),
+                                    );
+                                    this.open_release_picker_draft_date_picker(pos, cx);
+                                }),
+                            )
+                            .child(draft_date_label),
+                    ),
+            )
+            .when_some(error, |el, err| {
+                el.child(
+                    div()
+                        .text_size(theme.font_px(10.5))
+                        .text_color(theme.danger)
+                        .child(err),
+                )
+            })
+            .child(
+                div().flex().items_center().justify_end().gap_1().child(
+                    div()
+                        .id("release-picker-create-confirm")
+                        .h(px(22.0))
+                        .px_2()
+                        .rounded(px(4.0))
+                        .bg(theme.accent_fill)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(theme.font_px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.on_accent)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.submit_release_picker_create(task_id, window, cx);
+                            }),
+                        )
+                        .child("创建并绑定"),
+                ),
+            )
+    } else {
+        let prefill = query;
+        div()
+            .pt_1()
+            .border_t_1()
+            .border_color(theme.grid_line)
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .id("release-picker-add-inline")
+                    .h(px(26.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(theme.font_px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.accent_text)
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.begin_release_picker_create(&prefill, window, cx);
+                        }),
+                    )
+                    .child("+ 新建小版本…"),
+            )
+            .when(current_release_id.is_some(), |el| {
+                el.child(
+                    div()
+                        .id("release-picker-clear")
+                        .h(px(25.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(theme.font_px(11.5))
+                        .text_color(theme.text_muted)
+                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.assign_task_release(task_id, None, window, cx);
+                            }),
+                        )
+                        .child("取消版本绑定"),
+                )
+            })
+    };
+
+    let card = div()
+        .w(px(228.0))
+        .p_2()
+        .rounded(px(10.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| {
+                cx.stop_propagation();
+                if this.active_date_picker().is_some() {
+                    this.set_active_date_picker(None);
+                    cx.notify();
+                }
+            }),
+        )
+        .child(filter_input)
+        .child(list)
+        .child(create_area);
+
+    deferred(
+        anchored()
+            .position(anchor)
+            .snap_to_window_with_margin(px(8.0))
+            .child(card),
+    )
+    .with_priority(2)
+    .into_any_element()
+}

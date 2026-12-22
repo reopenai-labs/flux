@@ -1130,7 +1130,59 @@ pub(super) fn render_filter_popover(
     let priority = view.filter_priority;
     let stage = view.filter_stage;
     let assignee = view.filter_assignee.clone();
+    let release_filter = view.filter_release;
     let risky_only = view.filter_risky_only;
+
+    let mut release_chips: Vec<Stateful<Div>> = Vec::new();
+    release_chips.push(filter_chip(
+        ("filter-release", 0),
+        "全部".into(),
+        release_filter.is_none(),
+        theme,
+        cx,
+        |this, _cx| this.filter_release = None,
+    ));
+    release_chips.push(filter_chip(
+        ("filter-release", 1),
+        "未分配".into(),
+        release_filter == Some(crate::workspace::ReleaseFilter::Unassigned),
+        theme,
+        cx,
+        |this, _cx| this.filter_release = Some(crate::workspace::ReleaseFilter::Unassigned),
+    ));
+    let mut sorted_releases: Vec<&flux_core::ProjectRelease> =
+        view.project_releases.iter().collect();
+    sorted_releases.sort_by(|a, b| {
+        a.released
+            .cmp(&b.released)
+            .then_with(|| a.release_date.is_none().cmp(&b.release_date.is_none()))
+            .then_with(|| {
+                if a.released {
+                    b.release_date.cmp(&a.release_date)
+                } else {
+                    a.release_date.cmp(&b.release_date)
+                }
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for (idx, rel) in sorted_releases.into_iter().enumerate() {
+        let rid = rel.id;
+        let label = if rel.released {
+            format!("{} ✓", rel.version)
+        } else {
+            rel.version.clone()
+        };
+        release_chips.push(filter_chip(
+            ("filter-release", idx + 2),
+            label,
+            release_filter == Some(crate::workspace::ReleaseFilter::Release(rid)),
+            theme,
+            cx,
+            move |this, _cx| {
+                this.filter_release = Some(crate::workspace::ReleaseFilter::Release(rid));
+            },
+        ));
+    }
 
     let mut priority_chips: Vec<Stateful<Div>> = Vec::new();
     priority_chips.push(filter_chip(
@@ -1283,6 +1335,21 @@ pub(super) fn render_filter_popover(
                                         ))
                                     },
                                 )),
+                        )
+                    })
+                    .when(!view.project_releases.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(theme.font_px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("所属版本"),
+                                )
+                                .child(div().flex().flex_wrap().gap_1().children(release_chips)),
                         )
                     })
                     .child(

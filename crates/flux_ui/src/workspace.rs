@@ -123,27 +123,58 @@ pub(crate) struct ProjectFormState {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Filter selection for the "所属版本" filter in the top filter popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseFilter {
+    Unassigned,
+    Release(ProjectReleaseId),
+}
+
 /// Active right-hand inspector tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InspectorTab {
-    Project,
     Task,
+    Releases,
+    Project,
 }
 
 impl InspectorTab {
+    pub(crate) const DEFAULT_ORDER: [Self; 3] = [Self::Task, Self::Releases, Self::Project];
+
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::Project => "project",
             Self::Task => "task",
+            Self::Releases => "releases",
+            Self::Project => "project",
         }
     }
 
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
-            "project" => Some(Self::Project),
             "task" => Some(Self::Task),
+            "releases" => Some(Self::Releases),
+            "project" => Some(Self::Project),
             _ => None,
         }
+    }
+
+    pub(crate) fn sanitize_order(saved: Option<&[String]>) -> [Self; 3] {
+        let mut out = Vec::with_capacity(3);
+        if let Some(items) = saved {
+            for item in items {
+                if let Some(tab) = Self::parse(item)
+                    && !out.contains(&tab)
+                {
+                    out.push(tab);
+                }
+            }
+        }
+        for fallback in Self::DEFAULT_ORDER {
+            if !out.contains(&fallback) {
+                out.push(fallback);
+            }
+        }
+        [out[0], out[1], out[2]]
     }
 }
 
@@ -166,6 +197,79 @@ pub(crate) struct MemberRenameState {
     pub member_id: i64,
     pub input: Entity<TextInput>,
     pub _subscription: Subscription,
+}
+
+/// Inline version rename state inside the Releases inspector drawer.
+pub(crate) struct ReleaseRenameState {
+    pub release_id: ProjectReleaseId,
+    pub input: Entity<TextInput>,
+    pub _subscription: Subscription,
+}
+
+/// Inline release notes edit state inside the Releases inspector drawer.
+pub(crate) struct ReleaseNotesEditState {
+    pub release_id: ProjectReleaseId,
+    pub input: Entity<TextInput>,
+    pub _subscription: Subscription,
+}
+
+/// Floating release picker shared by the table "版本" column and task inspector.
+pub(crate) struct ReleasePickerState {
+    pub task_id: TaskId,
+    pub anchor: Point<Pixels>,
+    pub filter_input: Entity<TextInput>,
+    pub active_index: usize,
+    pub last_query: String,
+    pub creating: bool,
+    pub new_version_input: Entity<TextInput>,
+    pub new_release_date: Option<CivilDate>,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub _subscriptions: Vec<Subscription>,
+}
+
+/// Right-click context menu anchored on the timeline header / release track.
+#[derive(Debug, Clone)]
+pub(crate) struct TimelineReleaseMenu {
+    pub position: Point<Pixels>,
+    pub date: CivilDate,
+    pub release_ids: Vec<ProjectReleaseId>,
+}
+
+/// How unfinished tasks are handled inside the "Publish Release" modal dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishUnfinishedChoice {
+    MoveToExisting(ProjectReleaseId),
+    MoveToNew,
+    Unbind,
+}
+
+/// Modal dialog for confirming release publication and handling unfinished tasks.
+pub(crate) struct PublishReleaseDialogState {
+    pub project_id: ProjectId,
+    pub release_id: ProjectReleaseId,
+    pub version: String,
+    pub done_count: usize,
+    pub unfinished_titles: Vec<String>,
+    pub choice: PublishUnfinishedChoice,
+    pub new_version_input: Entity<TextInput>,
+    pub new_release_date: Option<CivilDate>,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub _subscriptions: Vec<Subscription>,
+}
+
+/// Compact inline popover for creating or editing a release from the timeline header.
+pub(crate) struct TimelineReleaseEditor {
+    pub position: Point<Pixels>,
+    pub editing_release_id: Option<ProjectReleaseId>,
+    pub version_input: Entity<TextInput>,
+    pub notes_input: Entity<TextInput>,
+    pub release_date: Option<CivilDate>,
+    pub released: bool,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub _subscriptions: Vec<Subscription>,
 }
 
 /// Text columns edited inline with a `TextInput`.
@@ -253,7 +357,6 @@ pub(crate) struct StageWaitEditState {
 /// Date columns edited via the visual calendar picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DateField {
-    ExpectedLaunch,
     StartDate,
     EndDate,
 }
@@ -271,6 +374,9 @@ pub(crate) enum DatePickerTarget {
     ProjectReleaseDraft {
         project_id: ProjectId,
     },
+    ReleasePickerDraft,
+    TimelineReleaseEditorDraft,
+    PublishDialogDraft,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -389,6 +495,7 @@ pub(crate) enum ActiveOverlay {
     DatePicker(ActiveDatePicker),
     TaskContextMenu(TaskContextMenu),
     DateCellMenu(DateCellMenu),
+    TimelineReleaseMenu(TimelineReleaseMenu),
     TaskLinksPopover(TaskLinksPopover),
     DuplicatePrompt(DuplicateTaskPrompt),
     FilterMenu(Point<Pixels>),
@@ -499,7 +606,14 @@ pub(crate) enum ConfirmAction {
     DeleteProject(ProjectId),
     DeleteTask(TaskId),
     DeleteTasks(Vec<TaskId>),
-    DeleteStage { task_id: TaskId, stage_id: StageId },
+    DeleteStage {
+        task_id: TaskId,
+        stage_id: StageId,
+    },
+    DeleteRelease {
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+    },
 }
 
 /// Modal confirmation dialog shown before irreversible or branching operations.
@@ -698,6 +812,7 @@ pub struct WorkspaceView {
     pub(crate) selected_task_ids: Vec<TaskId>,
     pub(crate) selected_group_id: Option<TaskGroupId>,
     pub(crate) inspector_tab: Option<InspectorTab>,
+    pub(crate) inspector_tab_order: [InspectorTab; 3],
     pub(crate) inspector_width: f32,
     pub(crate) inspector_desc_height: f32,
     pub(crate) inspector_desc_resized: bool,
@@ -720,6 +835,8 @@ pub struct WorkspaceView {
     pub(crate) hovered_stage: Option<(TaskId, StageId)>,
     pub(crate) hovered_wait_stage: Option<(TaskId, StageId)>,
     pub(crate) hovered_expected_stage: Option<(TaskId, StageId)>,
+    pub(crate) hovered_release_id: Option<ProjectReleaseId>,
+    pub(crate) hovered_release_date: Option<CivilDate>,
     pub(crate) col_widths: [f32; 8],
     pub(crate) col_visible: [bool; 8],
     pub(crate) col_order: [usize; 8],
@@ -733,6 +850,7 @@ pub struct WorkspaceView {
     pub(crate) filter_priority: Option<TaskPriority>,
     pub(crate) filter_stage: Option<StageKey>,
     pub(crate) filter_assignee: Option<String>,
+    pub(crate) filter_release: Option<ReleaseFilter>,
     pub(crate) filter_risky_only: bool,
     pub(crate) filter_progress: Option<ProgressBucket>,
     calendar_repo: CalendarRepository,
@@ -794,6 +912,24 @@ pub struct WorkspaceView {
     pub(crate) markdown_cache: crate::markdown::MarkdownCache,
     pub(crate) markdown_edit: Option<MarkdownEditState>,
     pub(crate) assignee_picker: Option<crate::assignee_picker::AssigneePickerState>,
+    pub(crate) release_picker: Option<ReleasePickerState>,
+    pub(crate) timeline_release_editor: Option<TimelineReleaseEditor>,
+    pub(crate) publish_release_dialog: Option<PublishReleaseDialogState>,
+    /// Historical tasks currently kept mounted during horizontal scrolling (evicted at ±3d, pruned after 150ms idle).
+    pub(crate) retained_history_tasks: HashSet<TaskId>,
+    pub(crate) retained_history_revision: u64,
+    /// Last integer day window `(view_start, view_end)` used to compute historical visibility.
+    pub(crate) cached_history_view_range: Option<(CivilDate, CivilDate)>,
+    /// Cached release-grouped viewport partition to avoid per-frame sorting during 120Hz scrolling.
+    pub(crate) history_partition_cache:
+        std::cell::RefCell<Option<crate::gantt::CachedViewportPartition>>,
+    /// Per-task fade-in start instant (115ms ease-out) when a historical row enters the viewport.
+    pub(crate) history_fade_in: HashMap<TaskId, std::time::Instant>,
+    pub(crate) history_fade_task: Option<gpui::Task<()>>,
+    pub(crate) last_history_scroll_x: std::cell::Cell<f32>,
+    pub(crate) history_prune_task: Option<gpui::Task<()>>,
+    pub(crate) history_anchor_row: std::cell::Cell<Option<(TaskId, f32)>>,
+    pub(crate) history_mode_active: std::cell::Cell<bool>,
     pub(crate) inspector_project_name_input: Entity<TextInput>,
     pub(crate) inspector_project_version_input: Entity<TextInput>,
     pub(crate) inspector_project_task_space_input: Entity<TextInput>,
@@ -801,7 +937,12 @@ pub struct WorkspaceView {
     pub(crate) inspector_new_member_input: Entity<TextInput>,
     pub(crate) inspector_member_search_input: Entity<TextInput>,
     pub(crate) inspector_new_release_version_input: Entity<TextInput>,
+    pub(crate) inspector_new_release_notes_input: Entity<TextInput>,
     pub(crate) inspector_new_release_date: Option<CivilDate>,
+    pub(crate) inspector_release_rename: Option<ReleaseRenameState>,
+    pub(crate) inspector_release_notes_edit: Option<ReleaseNotesEditState>,
+    pub(crate) inspector_released_expanded: bool,
+    pub(crate) inspector_highlighted_release_id: Option<ProjectReleaseId>,
     pub(crate) inspector_group_name_input: Entity<TextInput>,
     pub(crate) inspector_link_title_input: Entity<TextInput>,
     pub(crate) inspector_link_url_input: Entity<TextInput>,

@@ -102,6 +102,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.history_mode_active.get() {
+            self.jump_timeline_to_today(cx);
+            let max_v = f32::from(self.task_v_scroll.max_offset().y).max(0.0);
+            self.task_v_scroll
+                .set_offset(gpui::point(gpui::px(0.0), gpui::px(-max_v)));
+        }
         let committing_new_row = self.active_cell_edit().is_some_and(|edit| {
             matches!(edit.target, CellEditTarget::NewRowTitle(_))
                 && !edit.input.read(cx).value().trim().is_empty()
@@ -291,7 +297,7 @@ impl WorkspaceView {
             title,
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            expected_launch_date: None,
+            release_id: None,
             start_date: today,
             end_date: today.add_days(3),
             status: TaskStatus::Pending,
@@ -359,7 +365,7 @@ impl WorkspaceView {
             "优先级",
             "负责人",
             "当前阶段",
-            "预计上线",
+            "版本",
             "开始日期",
             "结束日期",
             "",
@@ -394,8 +400,18 @@ impl WorkspaceView {
                 }
                 3 => estimate_text_width(&task.stage_display_label()) * scale + 44.0,
                 4 => {
-                    let launch_extra = if task.is_launch_at_risk() { 20.0 } else { 0.0 };
-                    106.0 * scale + launch_extra
+                    let label_w = task
+                        .release_id
+                        .and_then(|rid| self.project_releases.iter().find(|r| r.id == rid))
+                        .map_or(44.0, |rel| {
+                            let extra = if task.is_release_overdue(rel.release_date) {
+                                42.0
+                            } else {
+                                18.0
+                            };
+                            estimate_text_width(&rel.version) * scale + extra
+                        });
+                    label_w.max(88.0 * scale)
                 }
                 5 | 6 => 104.0 * scale,
                 _ => MIN_COL_WIDTHS[col_index],
