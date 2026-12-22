@@ -100,11 +100,14 @@ impl ProjectRepository {
     }
 
     /// Creates a new project appended to the end of the list.
+    ///
+    /// `current_version` is derived exclusively from `project_releases` and is always
+    /// initialized to an empty string on project creation.
     pub fn create(&self, input: &NewProject) -> Result<Project, StorageError> {
         let name = input.name.trim();
         let description = &input.description;
         let color_hex = i64::from(input.color_hex);
-        let current_version = input.current_version.trim();
+        let current_version = "";
 
         self.db.with_transaction(|tx| {
             let next_order: i64 = tx.query_row(
@@ -744,8 +747,8 @@ fn mark_release_tasks_shipped(
     let mut update_stage = tx.prepare_cached(
         "UPDATE task_stages
          SET started_at = COALESCE(started_at, ?1),
-             completed_at = COALESCE(completed_at, MAX(COALESCE(started_at, ?1), ?1))
-         WHERE task_id = ?2 AND stage_key = 'release' AND skipped = 0",
+             completed_at = MAX(COALESCE(started_at, ?1), ?1)
+         WHERE task_id = ?2 AND stage_key = 'release' AND skipped = 0 AND completed_at IS NULL",
     )?;
     let mut query_stage_completed = tx.prepare_cached(
         "SELECT completed_at FROM task_stages
@@ -755,12 +758,12 @@ fn mark_release_tasks_shipped(
         "INSERT INTO task_milestones (task_id, key, planned_date, actual_at)
          VALUES (?1, 'release', NULL, ?2)
          ON CONFLICT(task_id, key) DO UPDATE
-         SET actual_at = COALESCE(task_milestones.actual_at, excluded.actual_at)",
+         SET actual_at = excluded.actual_at",
     )?;
     let mut update_task = tx.prepare_cached(
         "UPDATE gantt_tasks
          SET status = 'done',
-             completed_at = COALESCE(completed_at, ?1),
+             completed_at = ?1,
              start_date = MIN(start_date, ?1),
              updated_at = ?2
          WHERE id = ?3",
@@ -772,13 +775,14 @@ fn mark_release_tasks_shipped(
             .query_row(params![task_id], |row| row.get::<_, Option<i64>>(0))
             .optional()?
             .flatten();
-        if let Some(actual_at) = release_stage_completed {
-            upsert_milestone.execute(params![task_id, actual_at])?;
-            let completed_iso = flux_core::date_from_unix(actual_at).format_iso();
-            update_task.execute(params![completed_iso, now, task_id])?;
+        let actual_at = release_stage_completed.unwrap_or(now);
+        let completed_iso = if release_stage_completed.is_some() {
+            flux_core::date_from_unix(actual_at).format_iso()
         } else {
-            update_task.execute(params![today_iso, now, task_id])?;
-        }
+            today_iso.clone()
+        };
+        upsert_milestone.execute(params![task_id, actual_at])?;
+        update_task.execute(params![completed_iso, now, task_id])?;
     }
     Ok(())
 }
@@ -1084,7 +1088,8 @@ mod tests {
         let list = repo.list()?;
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].id, a.id);
-        assert_eq!(list[0].current_version, "v1.0.0");
+        // current_version is derived exclusively from project_releases, never persisted raw on create.
+        assert_eq!(list[0].current_version, "");
         // Markdown descriptions must not be trimmed.
         assert_eq!(list[0].description, "  First  ");
         assert_eq!(list[1].id, b.id);

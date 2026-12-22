@@ -98,7 +98,8 @@ impl WorkspaceView {
             return;
         }
         if self.calendar_syncing {
-            self.calendar_resync_pending = true;
+            let pending_force = self.calendar_resync_pending.unwrap_or(false) || force;
+            self.calendar_resync_pending = Some(pending_force);
             return;
         }
         let now = now_unix_seconds();
@@ -115,6 +116,7 @@ impl WorkspaceView {
         }
         self.calendar_syncing = true;
         let cal_epoch = self.next_calendar_epoch();
+        let sync_epoch = self.calendar_sync_epoch;
         cx.notify();
         let repo = self.calendar_repo.clone();
         let today = CivilDate::today();
@@ -127,50 +129,79 @@ impl WorkspaceView {
             let fetched = cx
                 .background_executor()
                 .spawn(async move {
-                    subscriptions
-                        .into_iter()
-                        .map(|subscription| {
-                            let snapshot = (
-                                subscription.id.clone(),
-                                subscription.url.trim().to_string(),
-                                subscription.role,
-                                subscription.work_keywords.clone(),
-                            );
-                            let result = sync_subscription(&subscription, window_start, window_end);
-                            (snapshot, result)
-                        })
-                        .collect::<Vec<_>>()
+                    const MAX_CONCURRENT_SYNCS: usize = 4;
+                    let worker_count = subscriptions.len().clamp(1, MAX_CONCURRENT_SYNCS);
+                    let queue = std::sync::Mutex::new(subscriptions.into_iter());
+                    let results = std::sync::Mutex::new(Vec::new());
+                    std::thread::scope(|scope| {
+                        for _ in 0..worker_count {
+                            scope.spawn(|| {
+                                loop {
+                                    let next = {
+                                        let mut guard = queue
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        guard.next()
+                                    };
+                                    let Some(subscription) = next else {
+                                        break;
+                                    };
+                                    let snapshot = (
+                                        subscription.id.clone(),
+                                        subscription.url.trim().to_string(),
+                                        subscription.role,
+                                        subscription.work_keywords.clone(),
+                                    );
+                                    let result =
+                                        sync_subscription(&subscription, window_start, window_end);
+                                    results
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .push((snapshot, result));
+                                }
+                            });
+                        }
+                    });
+                    results
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                 })
                 .await;
 
-            let Ok((configured_ids, current_snapshots)) = this.update(cx, |this, _| {
-                let configured: HashSet<String> = this
-                    .config
-                    .calendar_subscriptions
-                    .iter()
-                    .map(|subscription| subscription.id.clone())
-                    .collect();
-                let snapshots: std::collections::HashMap<
-                    String,
-                    (bool, String, CalendarSubscriptionRole, Vec<String>),
-                > = this
-                    .config
-                    .calendar_subscriptions
-                    .iter()
-                    .map(|subscription| {
-                        (
-                            subscription.id.clone(),
+            let Ok((configured_ids, current_snapshots, sync_epoch_matches)) =
+                this.update(cx, |this, _| {
+                    let configured: HashSet<String> = this
+                        .config
+                        .calendar_subscriptions
+                        .iter()
+                        .map(|subscription| subscription.id.clone())
+                        .collect();
+                    let snapshots: std::collections::HashMap<
+                        String,
+                        (bool, String, CalendarSubscriptionRole, Vec<String>),
+                    > = this
+                        .config
+                        .calendar_subscriptions
+                        .iter()
+                        .map(|subscription| {
                             (
-                                subscription.enabled,
-                                subscription.url.trim().to_string(),
-                                subscription.role,
-                                subscription.work_keywords.clone(),
-                            ),
-                        )
-                    })
-                    .collect();
-                (configured, snapshots)
-            }) else {
+                                subscription.id.clone(),
+                                (
+                                    subscription.enabled,
+                                    subscription.url.trim().to_string(),
+                                    subscription.role,
+                                    subscription.work_keywords.clone(),
+                                ),
+                            )
+                        })
+                        .collect();
+                    (
+                        configured,
+                        snapshots,
+                        this.calendar_sync_epoch == sync_epoch,
+                    )
+                })
+            else {
                 return;
             };
 
@@ -224,6 +255,15 @@ impl WorkspaceView {
                             }
                         }
                     }
+                    if !sync_epoch_matches {
+                        // A subscription was removed while this sync was in flight; remove any
+                        // orphan rows that may have been written for subscriptions no longer present.
+                        for subscription_id in repo.load_sync_states()?.into_keys() {
+                            if !configured_ids.contains(&subscription_id) {
+                                let _ = repo.remove_subscription_events(&subscription_id);
+                            }
+                        }
+                    }
                     let events = repo.load_events()?;
                     let overrides = repo.load_overrides()?;
                     let sync_states = repo.load_sync_states()?;
@@ -239,7 +279,7 @@ impl WorkspaceView {
             let _ = this.update(cx, |this, cx| {
                 this.calendar_syncing = false;
                 if let Ok((_, _, _, true)) = &result {
-                    this.calendar_resync_pending = true;
+                    this.calendar_resync_pending = Some(true);
                 }
                 if this.calendar_epoch == cal_epoch {
                     match result {
@@ -260,9 +300,8 @@ impl WorkspaceView {
                 } else if result.is_ok() {
                     this.reload_calendar(cx);
                 }
-                let pending = std::mem::take(&mut this.calendar_resync_pending);
-                if pending {
-                    this.sync_calendars(true, cx);
+                if let Some(pending_force) = this.calendar_resync_pending.take() {
+                    this.sync_calendars(pending_force, cx);
                 }
                 cx.notify();
             });
@@ -468,6 +507,7 @@ impl WorkspaceView {
         }
         self.calendar_sync_states.remove(&id);
         self.calendar_sync_version = self.calendar_sync_version.wrapping_add(1);
+        self.calendar_sync_epoch = self.calendar_sync_epoch.wrapping_add(1);
         self.persist_config(cx);
         let cal_epoch = self.next_calendar_epoch();
         let repo = self.calendar_repo.clone();

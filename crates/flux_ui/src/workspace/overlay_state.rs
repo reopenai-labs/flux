@@ -784,6 +784,8 @@ impl WorkspaceView {
         self.assignee_picker = None;
         self.release_picker = None;
         self.timeline_release_editor = None;
+        self.inspector_color_picker_open = false;
+        self.inspector_group_picker_open = false;
     }
 
     /// Commits or safely clears inline inspector edits (member add/rename, release rename/notes)
@@ -793,10 +795,15 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         let mut changed = false;
-        if self.inspector_adding_member {
+        if self.inspector_adding_member
+            && self
+                .inspector_new_member_input
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty()
+        {
             self.inspector_adding_member = false;
-            self.inspector_new_member_input
-                .update(cx, |input, cx| input.set_value("", cx));
             changed = true;
         }
         if self.inspector_release_rename.is_some() {

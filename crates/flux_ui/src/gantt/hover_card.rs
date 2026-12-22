@@ -468,7 +468,7 @@ pub(super) fn render_timeline_hover_card(
     let (release_text, release_color): (SharedString, Hsla) = if let Some(rel) = release {
         if rel.released {
             let text = match rel.release_date {
-                Some(d) => format!("{} · 已于 {} 发布", rel.version, d.format_iso()),
+                Some(d) => format!("{} · 已于 {} 上线", rel.version, d.format_iso()),
                 None => format!("{} · 已上线", rel.version),
             };
             (text.into(), theme.success)

@@ -370,6 +370,7 @@ impl WorkspaceView {
                 match result {
                     Ok(created) => {
                         if same_project {
+                            let _ = this.next_tasks_epoch();
                             if let Some(task) = this.tasks.iter_mut().find(|t| t.id == task_id) {
                                 task.release_id = Some(created.id);
                                 let after_task = task.clone();
@@ -424,6 +425,7 @@ pub(crate) fn render_release_picker(
     let task_id = picker.task_id;
     let anchor = picker.anchor;
     let creating = picker.creating;
+    let submitting = picker.submitting;
     let filter_input = picker.filter_input.clone();
     let new_version_input = picker.new_version_input.clone();
     let new_release_date = picker.new_release_date;
@@ -647,18 +649,24 @@ pub(crate) fn render_release_picker(
                         .bg(theme.accent_fill)
                         .flex()
                         .items_center()
-                        .cursor_pointer()
                         .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.on_accent)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.submit_release_picker_create(task_id, window, cx);
-                            }),
-                        )
-                        .child("创建并绑定"),
+                        .when(submitting, |el| el.opacity(0.6).cursor_default())
+                        .when(!submitting, |el| {
+                            el.cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.submit_release_picker_create(task_id, window, cx);
+                                }),
+                            )
+                        })
+                        .child(if submitting {
+                            "创建中…"
+                        } else {
+                            "创建并绑定"
+                        }),
                 ),
             )
     } else {

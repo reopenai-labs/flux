@@ -297,12 +297,21 @@ impl WorkspaceView {
 
     pub(super) fn build_default_new_task(&self, project_id: ProjectId, title: String) -> NewTask {
         let today = CivilDate::today();
-        let release_id = self.default_new_task_release().map(|r| r.id);
+        let release_id = match self.filter_release {
+            Some(super::ReleaseFilter::Release(rid)) => Some(rid),
+            Some(super::ReleaseFilter::Unassigned) => None,
+            None => self.default_new_task_release().map(|r| r.id),
+        };
+        let priority = self.filter_priority.unwrap_or(TaskPriority::P1);
+        let assignees = self
+            .filter_assignee
+            .as_ref()
+            .map_or_default(|name| vec![name.clone()]);
         NewTask {
             project_id,
             title,
-            priority: TaskPriority::P1,
-            assignees: Vec::new(),
+            priority,
+            assignees,
             release_id,
             start_date: today,
             end_date: today.add_days(3),
@@ -412,10 +421,7 @@ impl WorkspaceView {
                         1 => 24.0,
                         _ => 34.0,
                     };
-                    // Account for drag handle + horizontal padding + link badge, then
-                    // add ~1/3 breathing room so titles and link icons never clip.
-                    let content_w = estimate_text_width(&task.title) * scale + 52.0 + link_width;
-                    content_w * 1.33
+                    estimate_text_width(&task.title) * scale + 38.0 + link_width + 12.0
                 }
                 1 => 64.0 * scale,
                 2 => {
@@ -443,7 +449,12 @@ impl WorkspaceView {
             fitted = fitted.max(cell_w);
         }
 
-        fitted.clamp(MIN_COL_WIDTHS[col_index], super::MAX_COL_WIDTH)
+        let cap = if col_index == 0 {
+            260.0
+        } else {
+            super::MAX_COL_WIDTH
+        };
+        fitted.clamp(MIN_COL_WIDTHS[col_index], cap)
     }
 
     pub(super) fn compute_fitted_column_widths(&self) -> [f32; 8] {
@@ -543,55 +554,69 @@ impl WorkspaceView {
     }
 
     pub(crate) fn commit_cell_edit(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(edit) = self.take_active_cell_edit() else {
+        let Some((target, raw_value)) = self
+            .active_cell_edit()
+            .map(|edit| (edit.target, edit.input.read(cx).value().trim().to_string()))
+        else {
             return;
         };
-        let raw_value = edit.input.read(cx).value().trim().to_string();
 
-        match edit.target {
+        match target {
             CellEditTarget::NewRowTitle(_) => {
                 if raw_value.is_empty() {
+                    let _ = self.take_active_cell_edit();
                     cx.notify();
                     return;
                 }
                 let Some(project_id) = self.selected_project_id else {
+                    let _ = self.take_active_cell_edit();
                     cx.notify();
                     return;
                 };
                 let payload = self.build_default_new_task(project_id, raw_value.clone());
 
-                if let Some(existing) = self
+                if let Some((existing_task_id, existing_title)) = self
                     .tasks
                     .iter()
                     .find(|t| t.title.trim().eq_ignore_ascii_case(&raw_value))
+                    .map(|existing| (existing.id, existing.title.clone()))
                 {
+                    let _ = self.take_active_cell_edit();
                     self.set_duplicate_prompt(Some(DuplicateTaskPrompt {
                         project_id,
                         payload,
-                        existing_task_id: existing.id,
-                        existing_title: existing.title.clone(),
+                        existing_task_id,
+                        existing_title,
                     }));
                     cx.notify();
                     return;
                 }
 
-                self.create_task_async(project_id, payload, "新建任务", cx);
+                if self.create_task_async(project_id, payload, "新建任务", cx) {
+                    let _ = self.take_active_cell_edit();
+                } else {
+                    self.status_message = Some("正在执行其他操作，请稍后重试".into());
+                    cx.notify();
+                }
             }
             CellEditTarget::Existing(task_id, _) => {
                 if raw_value.is_empty() {
+                    let _ = self.take_active_cell_edit();
                     self.status_message = Some("任务名称不能为空".into());
                     cx.notify();
                     return;
                 }
                 let Some(existing) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+                    let _ = self.take_active_cell_edit();
                     cx.notify();
                     return;
                 };
                 if existing.title == raw_value {
+                    let _ = self.take_active_cell_edit();
                     cx.notify();
                     return;
                 }
-                self.queue_task_patch(
+                if self.queue_task_patch(
                     task_id,
                     TaskPatch {
                         title: Some(raw_value),
@@ -599,7 +624,9 @@ impl WorkspaceView {
                     },
                     "编辑任务",
                     cx,
-                );
+                ) {
+                    let _ = self.take_active_cell_edit();
+                }
             }
         }
     }
@@ -613,7 +640,7 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        self.create_task_async(prompt.project_id, prompt.payload, "新建任务", cx);
+        let _ = self.create_task_async(prompt.project_id, prompt.payload, "新建任务", cx);
     }
 
     /// Cancels adding a duplicate task and locates + highlights the existing task.
@@ -622,16 +649,45 @@ impl WorkspaceView {
         let Some(prompt) = self.take_duplicate_prompt() else {
             return;
         };
-        self.set_single_selected_task(Some(prompt.existing_task_id));
+        let target_id = prompt.existing_task_id;
+        if self.filters_active() && !self.visible_tasks().iter().any(|task| task.id == target_id) {
+            self.clear_task_filters(cx);
+        }
+        self.set_single_selected_task(Some(target_id));
         self.sync_inspector_inputs(cx);
 
-        if let Some((idx, task)) = self
-            .tasks
-            .iter()
-            .enumerate()
-            .find(|(_, t)| t.id == prompt.existing_task_id)
-        {
-            let row_y = (idx as f32) * 40.0;
+        if let Some(task) = self.tasks.iter().find(|t| t.id == target_id).cloned() {
+            let visible = self.visible_tasks();
+            let blocks = crate::gantt::layout::build_visual_blocks(&visible, &self.task_groups);
+            let mut row_y = 0.0_f32;
+            'find_row: for block in &blocks {
+                match block {
+                    crate::gantt::layout::VisualBlock::Solo(t) => {
+                        if t.id == target_id {
+                            break 'find_row;
+                        }
+                        row_y += crate::gantt::layout::ROW_HEIGHT;
+                    }
+                    crate::gantt::layout::VisualBlock::Group { tasks, .. } => {
+                        row_y += crate::gantt::layout::GROUP_HEADER_HEIGHT;
+                        for t in tasks {
+                            if t.id == target_id {
+                                break 'find_row;
+                            }
+                            row_y += crate::gantt::layout::ROW_HEIGHT;
+                        }
+                    }
+                    crate::gantt::layout::VisualBlock::ActiveQuickAddRow(_) => {
+                        row_y += crate::gantt::layout::ROW_HEIGHT;
+                    }
+                    crate::gantt::layout::VisualBlock::HistoryDivider { .. } => {
+                        row_y += crate::gantt::layout::HISTORY_DIVIDER_HEIGHT;
+                    }
+                    crate::gantt::layout::VisualBlock::HistoryReleaseHeader { .. } => {
+                        row_y += crate::gantt::layout::HISTORY_RELEASE_HEADER_HEIGHT;
+                    }
+                }
+            }
             self.task_v_scroll.set_offset(point(px(0.0), px(-row_y)));
 
             let (timeline_start, _) = self.compute_timeline_window();

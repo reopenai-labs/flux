@@ -106,9 +106,44 @@ fn main() -> Result<()> {
         let Some(db) = db_reopen.borrow().clone() else {
             return;
         };
-        let next_config =
-            AppConfig::load_or_default(&paths_reopen.config_file()).unwrap_or_default();
-        let next_state = AppState::load_or_default(&paths_reopen.state_file()).unwrap_or_default();
+        let (next_config, next_notice) =
+            match AppConfig::load_or_default(&paths_reopen.config_file()) {
+                Ok(config) => (config, None),
+                Err(ConfigError::TomlDeserialize { path, .. }) => {
+                    let backup = corrupt_backup_path(&path);
+                    let _ = std::fs::rename(&path, &backup);
+                    warn!(
+                        path = %path.display(),
+                        backup = %backup.display(),
+                        "config.toml was corrupt on reopen; backed up and reset to defaults"
+                    );
+                    (
+                        AppConfig::default(),
+                        Some("配置文件已损坏，已恢复默认配置并备份原文件".to_string()),
+                    )
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to reload config.toml on reopen; using defaults");
+                    (AppConfig::default(), None)
+                }
+            };
+        let next_state = match AppState::load_or_default(&paths_reopen.state_file()) {
+            Ok(state) => state,
+            Err(ConfigError::Json { path, .. }) => {
+                let backup = corrupt_backup_path(&path);
+                let _ = std::fs::rename(&path, &backup);
+                warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "state.json was corrupt on reopen; backed up and reset to defaults"
+                );
+                AppState::default()
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to reload state.json on reopen; using defaults");
+                AppState::default()
+            }
+        };
         register_keybindings(cx, &next_config.keybindings);
         register_app_menus(
             cx,
@@ -120,7 +155,7 @@ fn main() -> Result<()> {
             paths_reopen.clone(),
             next_config,
             next_state,
-            None,
+            next_notice,
             &weak_reopen,
             Rc::clone(&window_reopen),
             Rc::clone(&opening_reopen),

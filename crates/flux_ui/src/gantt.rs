@@ -16,7 +16,7 @@ mod date_picker;
 mod dialogs;
 mod hover_card;
 pub(crate) use hover_card::HoverCardView;
-mod layout;
+pub(crate) mod layout;
 mod menus;
 mod pipeline;
 mod release_menu;
@@ -1153,9 +1153,10 @@ fn render_gantt_body(
                                                             } => {
                                                                 let rid = *release_id;
                                                                 let rdate = *release_date;
-                                                                let is_hovered = rid.is_some()
-                                                                    && view.hovered_release_id
-                                                                        == rid;
+                                                                let is_hovered = rid.is_some_and(|id| {
+                                                                    view.hovered_release_ids
+                                                                        .contains(&id)
+                                                                });
                                                                 let header_key = rid.map_or(0_u64, |id| {
                                                                     u64::try_from(id.as_i64())
                                                                         .unwrap_or(0)
@@ -1330,8 +1331,11 @@ fn render_gantt_body(
                                                     canvas(
                                                         |_, _, _| (),
                                                         move |bounds, (), _window, _cx| {
-                                                            origin_cell
-                                                                .set(f32::from(bounds.origin.x));
+                                                            if bounds.size.width > px(0.0) {
+                                                                origin_cell.set(f32::from(
+                                                                    bounds.origin.x,
+                                                                ));
+                                                            }
                                                         },
                                                     )
                                                     .absolute()
@@ -1372,9 +1376,11 @@ fn render_gantt_body(
                                                             release_id,
                                                             ..
                                                         } => {
-                                                            let is_hovered = release_id.is_some()
-                                                                && view.hovered_release_id
-                                                                    == *release_id;
+                                                            let is_hovered =
+                                                                release_id.is_some_and(|id| {
+                                                                    view.hovered_release_ids
+                                                                        .contains(&id)
+                                                                });
                                                             div()
                                                                 .w(px(total_timeline_width))
                                                                 .h(px(HISTORY_RELEASE_HEADER_HEIGHT))

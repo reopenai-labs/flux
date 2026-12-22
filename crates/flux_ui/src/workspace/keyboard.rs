@@ -6,6 +6,7 @@ use crate::actions::keystroke_to_spec;
 use crate::actions::register_keybindings;
 use crate::gantt::{MIN_TIMELINE_WIDTH, compute_effective_pane_width};
 use gpui::Context;
+use gpui::Focusable as _;
 use gpui::KeyDownEvent;
 use gpui::Window;
 
@@ -108,6 +109,12 @@ impl WorkspaceView {
     #[allow(clippy::too_many_lines)]
     fn handle_escape_key(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.settings_open {
+            if self.calendar_adding || self.calendar_editing_id.is_some() {
+                self.cancel_calendar_edit(cx);
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+                return;
+            }
             self.close_settings(cx);
             window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
@@ -120,6 +127,22 @@ impl WorkspaceView {
         }
         if self.active_date_picker().is_some() {
             self.set_active_date_picker(None);
+            if let Some(picker) = &self.release_picker {
+                let focus = if picker.creating {
+                    picker.new_version_input.read(cx).focus_handle(cx)
+                } else {
+                    picker.filter_input.read(cx).focus_handle(cx)
+                };
+                window.focus(&focus, cx);
+            } else if let Some(editor) = &self.timeline_release_editor {
+                let focus = editor.version_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            } else if let Some(dialog) = &self.publish_release_dialog {
+                let focus = dialog.new_version_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            } else {
+                window.focus(&self.focus_handle, cx);
+            }
             cx.notify();
             cx.stop_propagation();
             return;

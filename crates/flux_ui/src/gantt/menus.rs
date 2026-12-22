@@ -591,8 +591,6 @@ pub(super) fn render_task_context_menu(
                     theme,
                     cx,
                     move |this, _window, cx| {
-                        this.selected_task_ids.clear();
-                        this.selected_task_id = None;
                         this.dissolve_group(gid, cx);
                     },
                 ));
@@ -1245,7 +1243,7 @@ pub(super) fn render_filter_popover(
     for (idx, name) in assignees.iter().enumerate() {
         let selected = assignee
             .as_ref()
-            .is_some_and(|current| current.eq_ignore_ascii_case(name));
+            .is_some_and(|current| flux_core::member_name_eq(current, name));
         let value = name.clone();
         assignee_chips.push(filter_chip(
             ("filter-assignee", idx + 1),

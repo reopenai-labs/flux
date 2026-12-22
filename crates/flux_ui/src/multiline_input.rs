@@ -536,7 +536,7 @@ impl MultilineInput {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         match key {
-            "enter" => {
+            "enter" if !extend => {
                 cx.emit(MultilineInputEvent::Submit);
                 cx.stop_propagation();
             }
@@ -1155,6 +1155,7 @@ impl Render for MultilineInput {
         if is_active {
             self.caret_blink_tick(cx);
         } else {
+            self.marked_range = None;
             self.caret_blink_task = None;
             self.caret_blink = true;
         }

@@ -109,6 +109,21 @@ impl WorkspaceView {
         let search_input =
             cx.new(|cx| TextInput::new("搜索任务…", cx).with_return_focus(workspace_focus.clone()));
         let mut search_subscriptions = Vec::new();
+        search_subscriptions.push(cx.subscribe(&calendar_name_input, |this, _, event, cx| {
+            match event {
+                TextInputEvent::Submit => this.submit_calendar_form(cx),
+                TextInputEvent::Cancel => this.cancel_calendar_edit(cx),
+                _ => {}
+            }
+        }));
+        search_subscriptions.push(cx.subscribe(
+            &calendar_url_input,
+            |this, _, event, cx| match event {
+                TextInputEvent::Submit => this.submit_calendar_form(cx),
+                TextInputEvent::Cancel => this.cancel_calendar_edit(cx),
+                _ => {}
+            },
+        ));
         search_subscriptions.push(cx.observe(&search_input, |this, input, cx| {
             let query = input.read(cx).value().to_string();
             if this.search_query != query {
@@ -373,7 +388,7 @@ impl WorkspaceView {
             hovered_stage: None,
             hovered_wait_stage: None,
             hovered_expected_stage: None,
-            hovered_release_id: None,
+            hovered_release_ids: Vec::new(),
             hovered_release_date: None,
             col_widths,
             col_visible,
@@ -401,7 +416,8 @@ impl WorkspaceView {
             calendar_adding: false,
             calendar_form_error: None,
             calendar_syncing: false,
-            calendar_resync_pending: false,
+            calendar_resync_pending: None,
+            calendar_sync_epoch: 0,
             config,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
@@ -420,6 +436,10 @@ impl WorkspaceView {
             config_dirty: false,
             state_save_gen: 0,
             config_save_gen: 0,
+            state_persist_lock: Arc::new(std::sync::Mutex::new(())),
+            config_persist_lock: Arc::new(std::sync::Mutex::new(())),
+            state_latest_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            config_latest_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             calendar_sync_version: 0,
             calendar_render_cache: None,
             derived_gantt_cache: None,
@@ -432,13 +452,16 @@ impl WorkspaceView {
             active_cell_edit: None,
             group_name_edit: None,
             tasks_epoch: 0,
+            projects_epoch: 0,
             calendar_epoch: 0,
             members_epoch: 0,
             releases_epoch: 0,
+            member_draft_token: 0,
             tasks_version: 0,
             sidebar_version: 0,
             stage_popover_state: super::StagePopoverState::default(),
             pending_stage_tasks: std::collections::HashSet::new(),
+            deleting_task_ids: std::collections::HashSet::new(),
             task_write_queue: std::collections::VecDeque::new(),
             task_write_in_flight_project: None,
             pending_data_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -607,12 +630,26 @@ impl WorkspaceView {
         self.persist_config_task = None;
         if self.state_dirty {
             self.state_dirty = false;
+            self.state_save_gen = self.state_save_gen.wrapping_add(1);
+            self.state_latest_gen
+                .store(self.state_save_gen, std::sync::atomic::Ordering::SeqCst);
+            let _guard = self
+                .state_persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(err) = self.state.save(&self.paths.state_file()) {
                 error!(error = %err, "failed to flush state.json on shutdown");
             }
         }
         if self.config_dirty {
             self.config_dirty = false;
+            self.config_save_gen = self.config_save_gen.wrapping_add(1);
+            self.config_latest_gen
+                .store(self.config_save_gen, std::sync::atomic::Ordering::SeqCst);
+            let _guard = self
+                .config_persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(err) = self.config.save(&self.paths.config_file()) {
                 error!(error = %err, "failed to flush config.toml on shutdown");
             }
@@ -779,13 +816,25 @@ impl WorkspaceView {
         self.state_dirty = true;
         self.state_save_gen = self.state_save_gen.wrapping_add(1);
         let save_gen = self.state_save_gen;
+        self.state_latest_gen
+            .store(save_gen, std::sync::atomic::Ordering::SeqCst);
         let state_snapshot = self.state.clone();
         let state_path = self.paths.state_file();
+        let persist_lock = Arc::clone(&self.state_persist_lock);
+        let latest_gen = Arc::clone(&self.state_latest_gen);
         let executor = cx.background_executor().clone();
         self.persist_task = Some(cx.spawn(async move |this, cx| {
             executor.timer(Duration::from_millis(250)).await;
             let result = executor
-                .spawn(async move { state_snapshot.save(&state_path) })
+                .spawn(async move {
+                    let _guard = persist_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if latest_gen.load(std::sync::atomic::Ordering::SeqCst) != save_gen {
+                        return Ok(());
+                    }
+                    state_snapshot.save(&state_path)
+                })
                 .await;
             if let Err(err) = result {
                 error!(error = %err, "failed to persist state.json");
@@ -916,7 +965,8 @@ impl WorkspaceView {
                     Ok((calendar, overrides, sync_states)) => {
                         this.calendar = Arc::new(calendar);
                         this.calendar_overrides = overrides;
-                        this.calendar_sync_states = sync_states;
+                        this.calendar_sync_states =
+                            super::calendar::filter_calendar_sync_states(sync_states, &this.config);
                         this.calendar_sync_version = this.calendar_sync_version.wrapping_add(1);
                         this.sync_calendars(false, cx);
                     }
@@ -928,6 +978,11 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn next_projects_epoch(&mut self) -> u64 {
+        self.projects_epoch = self.projects_epoch.wrapping_add(1);
+        self.projects_epoch
     }
 
     pub(crate) fn next_calendar_epoch(&mut self) -> u64 {
@@ -990,6 +1045,8 @@ impl WorkspaceView {
         self.inspector_task_space_error = None;
         self.inspector_adding_release = false;
         self.inspector_adding_member = false;
+        self.member_draft_token = self.member_draft_token.wrapping_add(1);
+        self.deleting_task_ids.clear();
         self.inspector_adding_link = false;
         self.inspector_link_edit_index = None;
         self.inspector_link_custom_mode = false;
@@ -1001,7 +1058,7 @@ impl WorkspaceView {
         self.hovered_stage = None;
         self.hovered_wait_stage = None;
         self.hovered_expected_stage = None;
-        self.hovered_release_id = None;
+        self.hovered_release_ids.clear();
         self.hovered_release_date = None;
         self.active_overlay = None;
         self.active_drag = None;
@@ -1042,6 +1099,8 @@ impl WorkspaceView {
         let task_repo = self.task_repo.clone();
         let project_repo = self.project_repo.clone();
         let epoch = self.next_tasks_epoch();
+        let _ = self.next_members_epoch();
+        let _ = self.next_releases_epoch();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1109,7 +1168,7 @@ impl WorkspaceView {
         self.status_message = Some(message);
     }
 
-    pub(super) fn next_tasks_epoch(&mut self) -> u64 {
+    pub(crate) fn next_tasks_epoch(&mut self) -> u64 {
         self.tasks_epoch = self.tasks_epoch.wrapping_add(1);
         self.bump_tasks_version();
         self.tasks_epoch
@@ -1172,24 +1231,37 @@ impl WorkspaceView {
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }
-                if let Ok((tasks, groups)) = result {
-                    this.tasks = tasks;
-                    this.task_groups = groups;
-                    this.bump_tasks_version();
-                    this.selected_task_ids
-                        .retain(|id| this.tasks.iter().any(|task| task.id == *id));
-                    if this
-                        .selected_task_id
-                        .is_none_or(|id| !this.tasks.iter().any(|task| task.id == id))
-                    {
-                        this.selected_task_id = this.selected_task_ids.last().copied();
+                match result {
+                    Ok((tasks, groups)) => {
+                        this.tasks = tasks;
+                        this.task_groups = groups;
+                        this.bump_tasks_version();
+                        this.selected_task_ids
+                            .retain(|id| this.tasks.iter().any(|task| task.id == *id));
+                        if this
+                            .selected_task_id
+                            .is_none_or(|id| !this.tasks.iter().any(|task| task.id == id))
+                        {
+                            this.selected_task_id = this.selected_task_ids.last().copied();
+                        }
+                        if let Some(group_id) = this.selected_group_id
+                            && !this.task_groups.iter().any(|group| group.id == group_id)
+                        {
+                            this.selected_group_id = None;
+                        }
+                        if this
+                            .assignee_picker
+                            .as_ref()
+                            .is_some_and(|p| !this.tasks.iter().any(|t| t.id == p.task_id))
+                        {
+                            this.assignee_picker = None;
+                        }
+                        this.sync_inspector_inputs(cx);
                     }
-                    if let Some(group_id) = this.selected_group_id
-                        && !this.task_groups.iter().any(|group| group.id == group_id)
-                    {
-                        this.selected_group_id = None;
+                    Err(err) => {
+                        error!(error = %err, "failed to reload project tasks");
+                        this.status_message = Some("刷新任务列表失败，请重试".into());
                     }
-                    this.sync_inspector_inputs(cx);
                 }
                 cx.notify();
             });
@@ -1217,14 +1289,18 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Ok((members, releases, all)) = result {
-                    if this.releases_epoch == releases_epoch {
+                    let members_fresh = this.members_epoch == members_epoch;
+                    let releases_fresh = this.releases_epoch == releases_epoch;
+                    if releases_fresh {
                         this.releases_by_project = all;
                     }
-                    if this.selected_project_id == Some(project_id) {
-                        if this.members_epoch == members_epoch {
+                    if this.selected_project_id == Some(project_id)
+                        && (members_fresh || releases_fresh)
+                    {
+                        if members_fresh {
                             this.project_members = members;
                         }
-                        if this.releases_epoch == releases_epoch {
+                        if releases_fresh {
                             this.apply_project_releases_and_preserve_scroll(releases);
                             this.scroll_releases_to_current_version(cx);
                         }
@@ -1270,6 +1346,7 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let releases_epoch = self.next_releases_epoch();
+        let projects_epoch = self.projects_epoch;
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1287,7 +1364,9 @@ impl WorkspaceView {
                 }
                 if let Ok((releases, all, projects)) = result {
                     this.releases_by_project = all;
-                    this.projects = projects;
+                    if this.projects_epoch == projects_epoch {
+                        this.projects = projects;
+                    }
                     if this.selected_project_id == Some(project_id) {
                         if let Some(super::ReleaseFilter::Release(filtered_rid)) =
                             this.filter_release
@@ -1340,9 +1419,12 @@ impl WorkspaceView {
         let new_width = self.day_width();
         let (_, total_days) = self.compute_timeline_window();
         let total_w = (total_days as f32) * new_width;
-        let max_scroll = (total_w - 240.0).max(0.0);
+        let viewport_w = f32::from(self.timeline_h_scroll.bounds().size.width).max(240.0);
+        let max_scroll = (total_w - viewport_w).max(0.0);
         let next_scroll = ((viewed_days as f32) * new_width).clamp(0.0, max_scroll);
+        self.cached_history_view_range = None;
         self.apply_timeline_horizontal_scroll(next_scroll, cx);
+        self.on_timeline_viewport_moved(next_scroll, cx);
         self.persist_ui_state(cx);
         cx.notify();
     }
@@ -1364,15 +1446,21 @@ impl WorkspaceView {
             .find(|&idx| self.col_visible[idx])
     }
 
-    /// Maximum width allowed for a column while dragging its divider: reserves
-    /// 20% manual drag headroom beyond the auto-fitted width so every column can
-    /// always be widened smoothly without hitting a hard wall.
+    /// Maximum width allowed for a column while dragging its divider: only the
+    /// task title column (index 0) reserves 20% manual headroom beyond its
+    /// auto-fitted width; all other columns lock to their fitted width.
     pub(crate) fn max_col_width(&self, col_index: usize) -> f32 {
         let min_w = MIN_COL_WIDTHS
             .get(col_index)
             .copied()
             .unwrap_or(super::MAX_COL_WIDTH);
-        (self.compute_fitted_column_width(col_index) * 1.20).clamp(min_w, super::MAX_COL_WIDTH)
+        let fitted = self.compute_fitted_column_width(col_index);
+        let allowed = if col_index == 0 {
+            fitted * 1.20
+        } else {
+            fitted
+        };
+        allowed.clamp(min_w, super::MAX_COL_WIDTH)
     }
 
     /// Ensures the derived Gantt cache matches the current workspace inputs.
@@ -1652,7 +1740,7 @@ impl WorkspaceView {
         self.hovered_stage = None;
         self.hovered_wait_stage = None;
         self.hovered_expected_stage = None;
-        self.hovered_release_id = None;
+        self.hovered_release_ids.clear();
         self.hovered_release_date = None;
         if let Some(project_id) = self.selected_project_id {
             self.project_summaries

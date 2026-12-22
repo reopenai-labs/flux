@@ -190,6 +190,9 @@ impl WorkspaceView {
             color_hex,
             current_version: String::new(),
         };
+        let projects_epoch = self.next_projects_epoch();
+        let _ = self.next_releases_epoch();
+        let _ = self.next_members_epoch();
         cx.spawn(async move |this, cx| {
             let _guard = write_guard;
             let result = cx
@@ -205,10 +208,14 @@ impl WorkspaceView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok((created, list, summaries)) => {
-                        this.projects = list;
-                        this.project_summaries = summaries;
-                        this.bump_sidebar_version();
+                        if this.projects_epoch == projects_epoch {
+                            this.projects = list;
+                            this.project_summaries = summaries;
+                            this.bump_sidebar_version();
+                        }
                         let _ = this.next_tasks_epoch();
+                        let _ = this.next_releases_epoch();
+                        let _ = this.next_members_epoch();
                         this.selected_project_id = Some(created.id);
                         this.set_project_form(None);
                         this.reset_project_view_state();
@@ -240,6 +247,9 @@ impl WorkspaceView {
         };
         let project_repo = self.project_repo.clone();
         let task_repo = self.task_repo.clone();
+        let projects_epoch = self.next_projects_epoch();
+        let _ = self.next_releases_epoch();
+        let _ = self.next_members_epoch();
 
         cx.spawn(async move |this, cx| {
             let _guard = write_guard;
@@ -286,13 +296,17 @@ impl WorkspaceView {
                         releases,
                     )) => {
                         let currently_selected = this.selected_project_id == Some(project_id);
-                        this.projects = list;
-                        this.project_summaries = summaries;
-                        this.releases_by_project = all_releases;
-                        this.project_meta_version = this.project_meta_version.wrapping_add(1);
-                        this.bump_sidebar_version();
-                        this.set_project_form(None);
+                        if this.projects_epoch == projects_epoch {
+                            this.projects = list;
+                            this.project_summaries = summaries;
+                            this.releases_by_project = all_releases;
+                            this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                            this.bump_sidebar_version();
+                        }
+                        let _ = this.next_releases_epoch();
+                        let _ = this.next_members_epoch();
                         if currently_selected {
+                            this.set_project_form(None);
                             let _ = this.next_tasks_epoch();
                             this.selected_project_id = fallback_id;
                             this.reset_project_view_state();
@@ -327,8 +341,9 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn reload_projects_async(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn reload_projects_async(&mut self, cx: &mut Context<'_, Self>) {
         let project_repo = self.project_repo.clone();
+        let projects_epoch = self.next_projects_epoch();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -339,10 +354,19 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok((list, summaries)) = result {
-                    this.projects = list;
-                    this.project_summaries = summaries;
-                    this.bump_sidebar_version();
+                if this.projects_epoch != projects_epoch {
+                    return;
+                }
+                match result {
+                    Ok((list, summaries)) => {
+                        this.projects = list;
+                        this.project_summaries = summaries;
+                        this.bump_sidebar_version();
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to reload projects");
+                        this.status_message = Some("刷新项目列表失败，请重试".into());
+                    }
                 }
                 cx.notify();
             });
@@ -375,6 +399,7 @@ impl WorkspaceView {
 
         let ordered_ids: Vec<ProjectId> = self.projects.iter().map(|p| p.id).collect();
         let project_repo = self.project_repo.clone();
+        let _ = self.next_projects_epoch();
 
         cx.spawn(async move |this, cx| {
             let _guard = write_guard;

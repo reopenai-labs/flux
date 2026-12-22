@@ -244,10 +244,10 @@ impl Theme {
             today_column_bg: Hsla::from(rgb(0x003B_82F6)).opacity(0.085),
             today_column_border: Hsla::from(rgb(0x0060_A5FA)).opacity(0.16),
             release_flag_released: ReleaseFlagTokens {
-                bg: Hsla::from(rgb(0x0034_D399)).opacity(0.10),
-                bg_hover: Hsla::from(rgb(0x0034_D399)).opacity(0.18),
+                bg: Hsla::from(rgb(0x0034_D399)).opacity(0.12),
+                bg_hover: Hsla::from(rgb(0x0034_D399)).opacity(0.20),
                 pole: Hsla::from(rgb(0x0034_D399)).opacity(0.62),
-                text: Hsla::from(rgb(0x006E_E7B7)).opacity(0.85),
+                text: rgb(0x006E_E7B7).into(),
                 line: Hsla::from(rgb(0x0034_D399)).opacity(0.22),
                 line_hover: Hsla::from(rgb(0x0034_D399)).opacity(0.72),
             },

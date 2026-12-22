@@ -28,11 +28,11 @@ pub(crate) fn clamp_inspector_width(width: f32, viewport_width: f32, sidebar_res
 
 pub(super) const HEADER_HEIGHT: f32 = 46.0;
 
-pub(super) const ROW_HEIGHT: f32 = 40.0;
+pub(crate) const ROW_HEIGHT: f32 = 40.0;
 
-pub(super) const HISTORY_DIVIDER_HEIGHT: f32 = 26.0;
+pub(crate) const HISTORY_DIVIDER_HEIGHT: f32 = 26.0;
 
-pub(super) const HISTORY_RELEASE_HEADER_HEIGHT: f32 = 26.0;
+pub(crate) const HISTORY_RELEASE_HEADER_HEIGHT: f32 = 26.0;
 
 pub(super) const HISTORY_ANCHOR_BAR_HEIGHT: f32 = 32.0;
 
@@ -40,7 +40,7 @@ pub(super) const HISTORY_BUFFER_DAYS: i64 = 0;
 
 pub(super) const HISTORY_EVICT_DAYS: i64 = 3;
 
-pub(super) const GROUP_HEADER_HEIGHT: f32 = 28.0;
+pub(crate) const GROUP_HEADER_HEIGHT: f32 = 28.0;
 
 pub(super) const GROUP_MARGIN_Y: f32 = 5.0;
 
@@ -698,7 +698,6 @@ pub(crate) fn partition_viewport_blocks<'a>(
     } else {
         blocks.extend(active_blocks);
         blocks.push(VisualBlock::ActiveQuickAddRow(0));
-        blocks.push(VisualBlock::ActiveQuickAddRow(1));
         if !grouped.blocks.is_empty() {
             if active_task_count > 0 {
                 blocks.push(VisualBlock::HistoryDivider {
@@ -1007,9 +1006,8 @@ mod tests {
         );
         assert!(!daily.collapse_active_to_sticky_bar);
         assert_eq!(daily.active_task_count, 1);
-        assert_eq!(daily.blocks.len(), 3);
+        assert_eq!(daily.blocks.len(), 2);
         assert!(matches!(daily.blocks[1], VisualBlock::ActiveQuickAddRow(0)));
-        assert!(matches!(daily.blocks[2], VisualBlock::ActiveQuickAddRow(1)));
 
         // 2. Dragged left into history: active collapses into sticky bar, release header + history appear at top.
         let history = partition_viewport_blocks(
@@ -1123,15 +1121,11 @@ mod tests {
             &HashSet::new(),
             None,
         );
-        assert_eq!(clean_first_screen.blocks.len(), 3);
+        assert_eq!(clean_first_screen.blocks.len(), 2);
         assert!(matches!(clean_first_screen.blocks[0], VisualBlock::Solo(t) if t.id == TaskId(1)));
         assert!(matches!(
             clean_first_screen.blocks[1],
             VisualBlock::ActiveQuickAddRow(0)
-        ));
-        assert!(matches!(
-            clean_first_screen.blocks[2],
-            VisualBlock::ActiveQuickAddRow(1)
         ));
 
         // Dragged left to old_task's month with dec_early_task still in retained_history_ids:

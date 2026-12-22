@@ -788,38 +788,25 @@ pub(super) fn render_stage_menu(
                     }),
                 )
                 .child("开始");
-            let mut status_layer = div()
+            let status_layer = div()
                 .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .whitespace_nowrap()
                 .child("未开始");
-            status_layer = if is_jump_focused {
-                status_layer.opacity(0.0)
-            } else {
-                status_layer
-                    .opacity(1.0)
-                    .group_hover(row_group.clone(), |s| s.opacity(0.0))
-            };
-            let mut actions_layer = div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_1()
-                .child(secondary_button)
-                .child(primary_button);
-            actions_layer = if is_jump_focused {
-                actions_layer.opacity(1.0)
-            } else {
-                actions_layer
-                    .opacity(0.0)
-                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
-            };
-            row = row.child(
+            let right_slot = if is_jump_focused {
                 div()
-                    .relative()
+                    .w(px(jump_actions_width))
+                    .h(px(22.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .child(secondary_button)
+                    .child(primary_button)
+            } else {
+                div()
                     .w(px(jump_actions_width))
                     .h(px(22.0))
                     .flex_shrink_0()
@@ -827,8 +814,8 @@ pub(super) fn render_stage_menu(
                     .items_center()
                     .justify_end()
                     .child(status_layer)
-                    .child(actions_layer),
-            );
+            };
+            row = row.child(right_slot);
         } else {
             row = row.child(
                 div()

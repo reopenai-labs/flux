@@ -345,65 +345,62 @@ pub(super) fn render_timeline_release_menu(
     } else if release_ids.len() == 1 {
         // Scenario B: single release flag right-click
         let rid = release_ids[0];
-        if let Some(release) = view.project_releases.iter().find(|r| r.id == rid).cloned() {
-            let version = release.version.clone();
-            let released = release.released;
-            let rel_date = release.release_date;
-            card = card
-                .child(menu_item(
-                    "timeline-ctx-edit-release",
-                    format!("编辑 {version}…"),
-                    false,
-                    Box::new(move |this, _ev, window, cx| {
-                        this.open_timeline_release_editor(
-                            Some(rid),
-                            rel_date,
-                            position,
-                            window,
-                            cx,
-                        );
-                    }),
-                    cx,
-                ))
-                .child(menu_item(
-                    "timeline-ctx-toggle-release",
+        let release = view
+            .project_releases
+            .iter()
+            .find(|r| r.id == rid)
+            .cloned()?;
+        let version = release.version.clone();
+        let released = release.released;
+        let rel_date = release.release_date;
+        card = card
+            .child(menu_item(
+                "timeline-ctx-edit-release",
+                format!("编辑 {version}…"),
+                false,
+                Box::new(move |this, _ev, window, cx| {
+                    this.open_timeline_release_editor(Some(rid), rel_date, position, window, cx);
+                }),
+                cx,
+            ))
+            .child(menu_item(
+                "timeline-ctx-toggle-release",
+                if released {
+                    "取消已上线标记".to_string()
+                } else {
+                    "标记为已上线…".to_string()
+                },
+                false,
+                Box::new(move |this, _ev, window, cx| {
+                    this.clear_all_popovers();
                     if released {
-                        "取消已上线标记".to_string()
+                        this.unpublish_project_release(rid, cx);
                     } else {
-                        "标记为已上线…".to_string()
-                    },
-                    false,
-                    Box::new(move |this, _ev, window, cx| {
-                        this.clear_all_popovers();
-                        if released {
-                            this.unpublish_project_release(rid, cx);
-                        } else {
-                            this.request_publish_release(rid, window, cx);
-                        }
-                    }),
-                    cx,
-                ))
-                .child(menu_item(
-                    "timeline-ctx-open-drawer",
-                    "在里程碑抽屉中查看".to_string(),
-                    false,
-                    Box::new(move |this, _ev, _window, cx| {
-                        this.clear_all_popovers();
-                        this.open_releases_drawer(Some(rid), cx);
-                    }),
-                    cx,
-                ))
-                .child(div().h(px(1.0)).my_0p5().bg(theme.grid_line))
-                .child(menu_item(
-                    "timeline-ctx-delete-release",
-                    format!("删除 {version}…"),
-                    true,
-                    Box::new(move |this, _ev, window, cx| {
-                        this.request_delete_project_release(rid, window, cx);
-                    }),
-                    cx,
-                ));
-        }
+                        this.request_publish_release(rid, window, cx);
+                    }
+                }),
+                cx,
+            ))
+            .child(menu_item(
+                "timeline-ctx-open-drawer",
+                "在里程碑抽屉中查看".to_string(),
+                false,
+                Box::new(move |this, _ev, _window, cx| {
+                    this.clear_all_popovers();
+                    this.open_releases_drawer(Some(rid), cx);
+                }),
+                cx,
+            ))
+            .child(div().h(px(1.0)).my_0p5().bg(theme.grid_line))
+            .child(menu_item(
+                "timeline-ctx-delete-release",
+                format!("删除 {version}…"),
+                true,
+                Box::new(move |this, _ev, window, cx| {
+                    this.request_delete_project_release(rid, window, cx);
+                }),
+                cx,
+            ));
     } else {
         // Scenario C: merged multi-release flag right-click
         let count = release_ids.len();
@@ -499,7 +496,7 @@ pub(super) fn render_timeline_release_menu(
                                                 }
                                             }),
                                         )
-                                        .child(if released { "取消" } else { "发布" }),
+                                        .child(if released { "取消" } else { "上线" }),
                                 )
                                 .child(
                                     div()
@@ -690,6 +687,17 @@ impl WorkspaceView {
         let policy = if has_unfinished {
             match choice {
                 PublishUnfinishedChoice::MoveToExisting(target_id) => {
+                    let valid_target = self
+                        .project_releases
+                        .iter()
+                        .any(|r| r.id == target_id && !r.released && r.id != release_id);
+                    if !valid_target {
+                        if let Some(dialog) = self.publish_release_dialog.as_mut() {
+                            dialog.error = Some("目标里程碑已不存在或已上线，请重新选择".into());
+                        }
+                        cx.notify();
+                        return;
+                    }
                     UnfinishedReleasePolicy::MoveToExisting(target_id)
                 }
                 PublishUnfinishedChoice::MoveToNew => {
@@ -710,8 +718,9 @@ impl WorkspaceView {
         } else {
             UnfinishedReleasePolicy::KeepBound
         };
-        self.execute_publish_release(project_id, release_id, policy, cx);
-        window.focus(&self.focus_handle, cx);
+        if self.execute_publish_release(project_id, release_id, policy, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
     fn execute_publish_release(
@@ -720,13 +729,13 @@ impl WorkspaceView {
         release_id: ProjectReleaseId,
         policy: UnfinishedReleasePolicy,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         if self
             .publish_release_dialog
             .as_ref()
             .is_some_and(|dialog| dialog.submitting)
         {
-            return;
+            return false;
         }
         let Some(write_guard) = self.acquire_data_write_token() else {
             if let Some(dialog) = self.publish_release_dialog.as_mut() {
@@ -735,7 +744,7 @@ impl WorkspaceView {
                 self.status_message = Some("正在执行其他操作，请稍后重试".into());
             }
             cx.notify();
-            return;
+            return false;
         };
         if let Some(dialog) = self.publish_release_dialog.as_mut() {
             dialog.submitting = true;
@@ -765,6 +774,7 @@ impl WorkspaceView {
                             this.close_publish_release_dialog(cx);
                         }
                         if same_project {
+                            let _ = this.next_tasks_epoch();
                             this.apply_tasks_and_adapt_timeline(tasks);
                             this.clear_undo_stack();
                             this.trigger_inspector_save_feedback(cx);
@@ -785,6 +795,7 @@ impl WorkspaceView {
             });
         })
         .detach();
+        true
     }
 
     pub(crate) fn unpublish_project_release(
@@ -930,7 +941,7 @@ pub(super) fn render_publish_release_dialog(
                         .text_size(theme.font_px(11.5))
                         .text_color(theme.text_secondary)
                         .child(format!(
-                            "发布后将自动标记为「已上线」，并随 {version} 归入时间轴历史演进层。"
+                            "标记上线后将自动归入时间轴历史演进层（随 {version} 归档）。"
                         )),
                 ),
         );

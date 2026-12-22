@@ -328,7 +328,7 @@ pub(super) fn render_timeline_header(
         theme,
         ..
     } = *ctx;
-    let hovered_release_id = view.hovered_release_id;
+    let hovered_release_ids = &view.hovered_release_ids;
     let hovered_release_date = view.hovered_release_date;
     let month_spans = compute_month_spans(timeline_start, total_days);
     let is_day_scale = day_width >= 48.0;
@@ -745,7 +745,10 @@ pub(super) fn render_timeline_header(
                     let menu_ids = flag.release_ids.clone();
                     let primary_date = flag.primary_date;
                     let is_hovered = hovered_release_date == Some(primary_date)
-                        || hovered_release_id.is_some_and(|id| flag.release_ids.contains(&id));
+                        || flag
+                            .release_ids
+                            .iter()
+                            .any(|id| hovered_release_ids.contains(id));
                     let tokens = if flag.all_released {
                         theme.release_flag_released
                     } else {
@@ -757,6 +760,7 @@ pub(super) fn render_timeline_header(
                         tokens.bg
                     };
                     let box_width = (flag.right - flag.left).max(1.0);
+                    let hover_ids = flag.release_ids.clone();
                     let left_menu_ids = menu_ids.clone();
                     let mut pill = div()
                         .id(("release-flag", flag.key))
@@ -772,7 +776,12 @@ pub(super) fn render_timeline_header(
                         .text_color(tokens.text)
                         .cursor_pointer()
                         .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                            this.set_hovered_release(first_id, Some(primary_date), *hovered, cx);
+                            this.set_hovered_releases(
+                                hover_ids.clone(),
+                                Some(primary_date),
+                                *hovered,
+                                cx,
+                            );
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1042,7 +1051,11 @@ pub(super) fn render_timeline_row(
     });
     let color_idx = usize::try_from(task_id.as_i64().rem_euclid(6)).unwrap_or(0);
     let bar_color: Hsla = theme.gantt_bar_color(color_idx);
-    let can_drag_bar = task.status != flux_core::TaskStatus::Done;
+    let has_pipeline_segments_raw = task
+        .stages
+        .iter()
+        .any(|stage| stage.started_date().is_some() || stage.ready_date().is_some());
+    let can_drag_bar = task.status != flux_core::TaskStatus::Done && !has_pipeline_segments_raw;
     let drag_preview = view
         .bar_drag()
         .filter(|drag| drag.task_id == task_id && can_drag_bar);
@@ -1202,10 +1215,15 @@ pub(super) fn render_timeline_row(
             0.45 * fade
         }
     };
-    let row_opacity = match view.hovered_release_id {
-        Some(hovered_rid) if task.release_id == Some(hovered_rid) => base_opacity.max(0.88),
-        Some(_) => base_opacity * 0.35,
-        None => base_opacity,
+    let row_opacity = if view.hovered_release_ids.is_empty() {
+        base_opacity
+    } else if task
+        .release_id
+        .is_some_and(|rid| view.hovered_release_ids.contains(&rid))
+    {
+        base_opacity.max(0.88)
+    } else {
+        base_opacity * 0.35
     };
     div()
         .id(("timeline-row", raw_id))
@@ -1390,58 +1408,6 @@ pub(super) fn render_timeline_row(
                             .w(px(3.5))
                             .h_full()
                             .bg(bar_color),
-                    )
-                })
-                .when(has_pipeline_segments && can_drag_bar, |el| {
-                    el.child(
-                        div()
-                            .id(("bar-resize-start-pipe", raw_id))
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w(px(6.0))
-                            .h_full()
-                            .cursor_ew_resize()
-                            .hover(move |s| s.bg(theme.accent.opacity(0.28)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(
-                                    move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.start_bar_drag(
-                                            task_id,
-                                            BarDragMode::ResizeStart,
-                                            f32::from(event.position.x),
-                                            cx,
-                                        );
-                                    },
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("bar-resize-end-pipe", raw_id))
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .w(px(7.0))
-                            .h_full()
-                            .cursor_ew_resize()
-                            .hover(move |s| s.bg(theme.accent.opacity(0.28)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(
-                                    move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.start_bar_drag(
-                                            task_id,
-                                            BarDragMode::ResizeEnd,
-                                            f32::from(event.position.x),
-                                            cx,
-                                        );
-                                    },
-                                ),
-                            ),
                     )
                 }),
         )

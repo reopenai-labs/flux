@@ -54,7 +54,7 @@ impl WorkspaceView {
             return;
         };
         let message = format!(
-            "确定删除任务「{}」？其交付阶段记录将一并删除，此操作无法撤销。",
+            "确定删除任务「{}」？其交付阶段记录将一并删除（删除后可按 Cmd+Z 撤销）。",
             task.title
         );
         self.open_confirm_dialog(
@@ -93,14 +93,16 @@ impl WorkspaceView {
                 .map_or_else(|| "任务".to_string(), |task| task.title.clone());
             (
                 "删除任务".to_string(),
-                format!("确定删除任务「{title}」？其交付阶段记录将一并删除，此操作无法撤销。"),
+                format!(
+                    "确定删除任务「{title}」？其交付阶段记录将一并删除（删除后可按 Cmd+Z 撤销）。"
+                ),
                 "删除任务".to_string(),
             )
         } else {
             (
                 "删除任务".to_string(),
                 format!(
-                    "确定删除选中的 {count} 个任务？其交付阶段记录将一并删除，此操作无法撤销。"
+                    "确定删除选中的 {count} 个任务？其交付阶段记录将一并删除（删除后可按 Cmd+Z 撤销）。"
                 ),
                 format!("删除 {count} 个任务"),
             )

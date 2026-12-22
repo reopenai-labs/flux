@@ -43,20 +43,37 @@ impl Render for WorkspaceView {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        if self.last_synced_theme_mode != Some(self.config.theme) {
-            let forced_dark = match self.config.theme {
-                flux_config::ThemeMode::System => None,
-                flux_config::ThemeMode::Light => Some(false),
-                flux_config::ThemeMode::Dark => Some(true),
-            };
-            flux_macos::sync_sidebar_material(&*window, forced_dark);
-            self.last_synced_theme_mode = Some(self.config.theme);
+        if self.last_synced_theme_mode.is_none() {
+            self.sync_sidebar_material(window);
         }
+        let drag_cursor = self.active_drag.map(|drag| match drag {
+            super::ActiveDrag::InspectorDescHeightResize { .. } => gpui::CursorStyle::ResizeUpDown,
+            super::ActiveDrag::TaskBar(bar)
+                if matches!(
+                    bar.mode,
+                    super::BarDragMode::ResizeStart | super::BarDragMode::ResizeEnd
+                ) =>
+            {
+                gpui::CursorStyle::ResizeLeftRight
+            }
+            super::ActiveDrag::TaskBar(_)
+            | super::ActiveDrag::StageSegment(_)
+            | super::ActiveDrag::TimelinePan { .. } => gpui::CursorStyle::ClosedHand,
+            super::ActiveDrag::SidebarResize { .. }
+            | super::ActiveDrag::SplitResize { .. }
+            | super::ActiveDrag::InspectorResize { .. }
+            | super::ActiveDrag::ColumnResize(_)
+            | super::ActiveDrag::ExpectedMarker(_)
+            | super::ActiveDrag::TransparencySlider
+            | super::ActiveDrag::TableScrollbar { .. }
+            | super::ActiveDrag::TimelineScrollbar { .. } => gpui::CursorStyle::ResizeLeftRight,
+        });
         div()
             .relative()
             .size_full()
             .flex()
             .overflow_hidden()
+            .when_some(drag_cursor, gpui::Styled::cursor)
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.recording_shortcut_id.is_some() {
@@ -126,6 +143,9 @@ impl Render for WorkspaceView {
             }))
             .on_action(
                 cx.listener(|this, _: &ToggleInspectorRailLabels, _window, cx| {
+                    if !this.can_handle_workspace_action() {
+                        return;
+                    }
                     this.toggle_inspector_rail_labels(cx);
                 }),
             )

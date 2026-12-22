@@ -36,6 +36,9 @@ pub fn migrations() -> Migrations<'static> {
             backfill_release_driven_model,
         ),
         M::up(include_str!("migrations/019_release_id_index.sql")),
+        M::up(include_str!(
+            "migrations/020_workday_overrides_project_integrity.sql"
+        )),
     ])
 }
 

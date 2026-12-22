@@ -45,6 +45,7 @@ impl WorkspaceView {
             self.calendar.next_workday_on_or_after(date, scope)
         });
         if planned_end.is_some() {
+            let _ = self.flush_inspector_drafts(cx);
             self.set_single_selected_task(Some(task_id));
             self.sync_inspector_inputs(cx);
         }
@@ -417,14 +418,32 @@ impl WorkspaceView {
             self.set_stage_editor_error("结束日期不能早于开始日期".into(), cx);
             return;
         }
-        if let Some(message) = self.stage_editor_order_error(task_id, stage_id, end_date.is_some())
+        if let Some(message) =
+            self.stage_editor_order_error(task_id, stage_id, start_date, end_date)
         {
             self.set_stage_editor_error(message, cx);
             return;
         }
+        let existing_stage = self
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|t| t.stages.iter().find(|s| s.id == stage_id));
+        let started_at = match existing_stage {
+            Some(stage) if stage.started_date() == Some(start_date) => stage
+                .started_at
+                .unwrap_or_else(|| noon_timestamp(start_date)),
+            _ => noon_timestamp(start_date),
+        };
+        let completed_at = end_date.map(|end| match existing_stage {
+            Some(stage) if stage.completed_date() == Some(end) => {
+                stage.completed_at.unwrap_or_else(|| noon_timestamp(end))
+            }
+            _ => noon_timestamp(end),
+        });
         let payload = UpdateStage {
-            started_at: Some(noon_timestamp(start_date)),
-            completed_at: end_date.map(noon_timestamp),
+            started_at: Some(started_at),
+            completed_at,
             note: if note_raw.is_empty() {
                 None
             } else {
@@ -441,7 +460,8 @@ impl WorkspaceView {
         &self,
         task_id: TaskId,
         stage_id: StageId,
-        completed_at_provided: bool,
+        start_date: CivilDate,
+        end_date: Option<CivilDate>,
     ) -> Option<String> {
         let task = self.tasks.iter().find(|task| task.id == task_id)?;
         let stage = task.stages.iter().find(|stage| stage.id == stage_id)?;
@@ -459,7 +479,35 @@ impl WorkspaceView {
                 predecessor.stage_key.label()
             ));
         }
-        if stage.completed_at.is_some() && !completed_at_provided {
+        if let Some(prev) = task
+            .stages
+            .iter()
+            .rev()
+            .find(|candidate| candidate.order_key() < stage_key && !candidate.skipped)
+            && let Some(prev_end) = prev.completed_date()
+            && start_date < prev_end
+        {
+            return Some(format!(
+                "开始日期不能早于前置阶段「{}」的完成日期（{}）",
+                prev.stage_key.label(),
+                prev_end.format_iso()
+            ));
+        }
+        if let Some(end) = end_date
+            && let Some(next) = task
+                .stages
+                .iter()
+                .find(|candidate| candidate.order_key() > stage_key && !candidate.skipped)
+            && let Some(next_start) = next.started_date()
+            && end > next_start
+        {
+            return Some(format!(
+                "结束日期不能晚于后续阶段「{}」的开始日期（{}）",
+                next.stage_key.label(),
+                next_start.format_iso()
+            ));
+        }
+        if stage.completed_at.is_some() && end_date.is_none() {
             let has_later_progress = task.stages.iter().any(|candidate| {
                 candidate.order_key() > stage_key
                     && !candidate.skipped
@@ -656,6 +704,9 @@ impl WorkspaceView {
         if self.undo_stack.is_in_flight() {
             self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
             cx.notify();
+            return false;
+        }
+        if self.deleting_task_ids.contains(&job.task_id) {
             return false;
         }
         if self.pending_stage_tasks.contains(&job.task_id) {

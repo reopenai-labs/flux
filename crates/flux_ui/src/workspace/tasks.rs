@@ -151,6 +151,10 @@ impl WorkspaceView {
 
     /// Selects all visible tasks belonging to `group_id`.
     pub(crate) fn select_group_tasks(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
+        self.commit_markdown_edit(cx);
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -242,6 +246,9 @@ impl WorkspaceView {
         position: Point<Pixels>,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -272,6 +279,9 @@ impl WorkspaceView {
         start_x: f32,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         self.clear_all_popovers();
         self.set_single_selected_task(Some(task_id));
         let (timeline_start, total_days) = self.compute_timeline_window();
@@ -297,6 +307,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -335,6 +348,9 @@ impl WorkspaceView {
         position: Point<Pixels>,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -710,9 +726,9 @@ impl WorkspaceView {
         payload: NewTask,
         undo_label: &'static str,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
+            return false;
         };
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();
@@ -731,6 +747,7 @@ impl WorkspaceView {
                 }
                 match result {
                     Ok(task) => {
+                        let created_id = task.id;
                         this.push_undo(
                             undo_label,
                             UndoOp::CreateTask {
@@ -738,7 +755,14 @@ impl WorkspaceView {
                             },
                         );
                         this.apply_task_update_and_adapt_timeline(task);
-                        this.status_message = None;
+                        if this.filters_active()
+                            && !this.visible_tasks().iter().any(|t| t.id == created_id)
+                        {
+                            this.status_message =
+                                Some("任务已创建，当前筛选条件下未显示（可清除筛选查看）".into());
+                        } else {
+                            this.status_message = None;
+                        }
                     }
                     Err(err) => {
                         error!(error = %err, "failed to create task");
@@ -750,6 +774,7 @@ impl WorkspaceView {
         })
         .detach();
         cx.notify();
+        true
     }
 
     pub(crate) fn begin_new_task(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -856,10 +881,13 @@ impl WorkspaceView {
         } else {
             "删除任务"
         };
+        // Mark tasks as tombstoned immediately so in-flight single-task writes
+        // cannot resurrect them or push stale Undo snapshots on top of DeleteTasks.
+        self.deleting_task_ids.extend(task_ids.iter().copied());
         // Drop any queued writes targeting tasks being deleted so stale patches
         // never execute against removed rows.
         self.task_write_queue
-            .retain(|op| !task_ids.contains(&op.task_id()));
+            .retain(|op| !op.targets_any_task(&task_ids));
         for id in &task_ids {
             self.pending_stage_tasks.remove(id);
         }
@@ -881,6 +909,9 @@ impl WorkspaceView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                for id in &cleanup_ids {
+                    this.deleting_task_ids.remove(id);
+                }
                 if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
                     return;
                 }

@@ -94,7 +94,8 @@ pub(super) struct UndoStack {
     project_id: Option<ProjectId>,
     undo: VecDeque<UndoEntry>,
     redo: VecDeque<UndoEntry>,
-    in_flight: bool,
+    in_flight_token: Option<u64>,
+    next_op_token: u64,
     generation: u64,
 }
 
@@ -104,7 +105,8 @@ impl UndoStack {
             project_id: None,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
-            in_flight: false,
+            in_flight_token: None,
+            next_op_token: 0,
             generation: 0,
         }
     }
@@ -117,9 +119,9 @@ impl UndoStack {
         self.generation = self.generation.wrapping_add(1);
         self.undo.clear();
         self.redo.clear();
-        // Do NOT clear `in_flight` here: the physical SQLite undo transaction may
-        // still be running on a background thread and will release `in_flight`
-        // once it finishes.
+        // Do NOT clear `in_flight_token` here: the physical SQLite undo transaction
+        // may still be running on a background thread and will release it idempotently
+        // via `release_in_flight(token)` once it finishes.
     }
 
     pub(crate) fn clear(&mut self) {
@@ -136,19 +138,27 @@ impl UndoStack {
         self.redo.clear();
     }
 
-    fn begin(&mut self, direction: UndoDirection) -> Option<UndoEntry> {
-        if self.in_flight {
+    fn begin(&mut self, direction: UndoDirection) -> Option<(u64, UndoEntry)> {
+        if self.in_flight_token.is_some() {
             return None;
         }
         let entry = match direction {
             UndoDirection::Undo => self.undo.pop_back()?,
             UndoDirection::Redo => self.redo.pop_back()?,
         };
-        self.in_flight = true;
-        Some(entry)
+        self.next_op_token = self.next_op_token.wrapping_add(1);
+        let token = self.next_op_token;
+        self.in_flight_token = Some(token);
+        Some((token, entry))
     }
 
-    fn finish_success(&mut self, direction: UndoDirection, entry: UndoEntry) {
+    pub(super) fn release_in_flight(&mut self, token: u64) {
+        if self.in_flight_token == Some(token) {
+            self.in_flight_token = None;
+        }
+    }
+
+    fn finish_success(&mut self, token: u64, direction: UndoDirection, entry: UndoEntry) {
         let target = match direction {
             UndoDirection::Undo => &mut self.redo,
             UndoDirection::Redo => &mut self.undo,
@@ -157,16 +167,16 @@ impl UndoStack {
             target.pop_front();
         }
         target.push_back(entry);
-        self.in_flight = false;
+        self.release_in_flight(token);
     }
 
-    fn finish_failure(&mut self, direction: UndoDirection, entry: UndoEntry) {
+    fn finish_failure(&mut self, token: u64, direction: UndoDirection, entry: UndoEntry) {
         let target = match direction {
             UndoDirection::Undo => &mut self.undo,
             UndoDirection::Redo => &mut self.redo,
         };
         target.push_back(entry);
-        self.in_flight = false;
+        self.release_in_flight(token);
     }
 
     const fn generation(&self) -> u64 {
@@ -174,7 +184,7 @@ impl UndoStack {
     }
 
     pub(super) const fn is_in_flight(&self) -> bool {
-        self.in_flight
+        self.in_flight_token.is_some()
     }
 }
 
@@ -338,6 +348,7 @@ impl WorkspaceView {
             && !self.inspector_adding_member
             && !self.inspector_adding_release
             && !self.inspector_adding_link
+            && self.inspector_link_edit_index.is_none()
             && self.inspector_release_rename.is_none()
             && self.inspector_release_notes_edit.is_none()
             && self.inspector_member_rename.is_none()
@@ -357,7 +368,7 @@ impl WorkspaceView {
             return;
         };
         let generation = self.undo_stack.generation();
-        let Some(entry) = self.undo_stack.begin(direction) else {
+        let Some((op_token, entry)) = self.undo_stack.begin(direction) else {
             return;
         };
         let epoch = self.next_tasks_epoch();
@@ -380,7 +391,9 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.finish_undo_redo(direction, generation, epoch, project_id, entry, result, cx);
+                this.finish_undo_redo(
+                    direction, op_token, generation, epoch, project_id, entry, result, cx,
+                );
             });
         })
         .detach();
@@ -391,6 +404,7 @@ impl WorkspaceView {
     fn finish_undo_redo(
         &mut self,
         direction: UndoDirection,
+        op_token: u64,
         generation: u64,
         epoch: u64,
         project_id: ProjectId,
@@ -401,21 +415,22 @@ impl WorkspaceView {
         if self.undo_stack.generation() != generation
             || self.selected_project_id != Some(project_id)
         {
+            self.undo_stack.release_in_flight(op_token);
             return;
         }
         if self.tasks_epoch != epoch {
             if result.is_ok() {
-                self.undo_stack.finish_success(direction, entry);
+                self.undo_stack.finish_success(op_token, direction, entry);
                 self.resync_tasks_preserving_view(project_id, cx);
             } else {
-                self.undo_stack.finish_failure(direction, entry);
+                self.undo_stack.finish_failure(op_token, direction, entry);
             }
             return;
         }
         let label = entry.label;
         match result {
             Ok(outcome) => {
-                self.undo_stack.finish_success(direction, entry);
+                self.undo_stack.finish_success(op_token, direction, entry);
                 match outcome.update {
                     Some(UndoDataUpdate::Full { tasks, groups }) => {
                         self.task_groups = groups;
@@ -452,6 +467,7 @@ impl WorkspaceView {
                 if let Some(task_id) = outcome.focus_task
                     && self.tasks.iter().any(|task| task.id == task_id)
                 {
+                    self.selected_group_id = None;
                     self.selected_task_id = Some(task_id);
                     self.selected_task_ids = vec![task_id];
                 }
@@ -468,7 +484,7 @@ impl WorkspaceView {
             }
             Err(err) => {
                 error!(error = %err, "failed to apply undo/redo");
-                self.undo_stack.finish_failure(direction, entry);
+                self.undo_stack.finish_failure(op_token, direction, entry);
                 self.status_message = Some(format!("{}失败，请重试", direction.past_tense()));
             }
         }
@@ -486,6 +502,12 @@ impl WorkspaceView {
         }
         if self.selected_task_id.is_none() && !self.selected_task_ids.is_empty() {
             self.selected_task_id = self.selected_task_ids.last().copied();
+        }
+        if self
+            .selected_group_id
+            .is_some_and(|id| !self.task_groups.iter().any(|group| group.id == id))
+        {
+            self.selected_group_id = None;
         }
     }
 
@@ -766,8 +788,8 @@ mod tests {
         stack.reset_for_project(Some(flux_core::ProjectId(1)));
         stack.push(entry(1));
         stack.push(entry(2));
-        let popped = stack.begin(UndoDirection::Undo).expect("undo entry");
-        stack.finish_success(UndoDirection::Undo, popped);
+        let (tok, popped) = stack.begin(UndoDirection::Undo).expect("undo entry");
+        stack.finish_success(tok, UndoDirection::Undo, popped);
         assert_eq!(stack.undo.len(), 1);
         assert_eq!(stack.redo.len(), 1);
 
@@ -776,35 +798,51 @@ mod tests {
         assert!(stack.redo.is_empty());
 
         // A failed undo puts the entry back on top of the undo stack.
-        let popped = stack.begin(UndoDirection::Undo).expect("undo entry");
-        stack.finish_failure(UndoDirection::Undo, popped);
+        let (tok, popped) = stack.begin(UndoDirection::Undo).expect("undo entry");
+        stack.finish_failure(tok, UndoDirection::Undo, popped);
         assert_eq!(stack.undo.len(), 2);
         assert!(stack.redo.is_empty());
 
         // Redo works after a successful undo.
-        let popped = stack.begin(UndoDirection::Undo).expect("undo entry");
-        stack.finish_success(UndoDirection::Undo, popped);
-        let redo_entry = stack.begin(UndoDirection::Redo).expect("redo entry");
-        stack.finish_success(UndoDirection::Redo, redo_entry);
+        let (tok, popped) = stack.begin(UndoDirection::Undo).expect("undo entry");
+        stack.finish_success(tok, UndoDirection::Undo, popped);
+        let (tok, redo_entry) = stack.begin(UndoDirection::Redo).expect("redo entry");
+        stack.finish_success(tok, UndoDirection::Redo, redo_entry);
         assert_eq!(stack.undo.len(), 2);
         assert!(stack.redo.is_empty());
     }
 
     #[test]
-    fn switching_project_resets_stack_and_in_flight_guard() {
+    fn switching_project_or_clearing_releases_in_flight_on_stale_completion() {
         let mut stack = UndoStack::new();
         stack.reset_for_project(Some(flux_core::ProjectId(1)));
         stack.push(entry(1));
-        let _ = stack.begin(UndoDirection::Undo);
+        let (tok1, _entry1) = stack.begin(UndoDirection::Undo).expect("undo entry");
         assert!(stack.is_in_flight());
         assert!(stack.begin(UndoDirection::Undo).is_none());
+
+        // Switching project keeps in_flight active until stale callback returns.
         stack.reset_for_project(Some(flux_core::ProjectId(2)));
         assert!(stack.undo.is_empty());
         assert!(stack.redo.is_empty());
-        // Physical SQLite write lock stays in_flight across project switches until
-        // the background transaction actually finishes (P1-14).
         assert!(stack.is_in_flight());
-        stack.finish_failure(UndoDirection::Undo, entry(1));
+
+        // Stale completion releases in_flight idempotently without mutating the new project stack.
+        stack.release_in_flight(tok1);
+        assert!(!stack.is_in_flight());
+        assert!(stack.undo.is_empty());
+        assert!(stack.redo.is_empty());
+
+        // Clearing stack while in-flight also releases cleanly when stale callback returns.
+        stack.push(entry(2));
+        let (tok2, _entry2) = stack.begin(UndoDirection::Undo).expect("undo entry");
+        assert!(stack.is_in_flight());
+        stack.clear();
+        assert!(stack.is_in_flight());
+        // Releasing with wrong token is a no-op; releasing with matching token clears in_flight.
+        stack.release_in_flight(tok1);
+        assert!(stack.is_in_flight());
+        stack.release_in_flight(tok2);
         assert!(!stack.is_in_flight());
     }
 

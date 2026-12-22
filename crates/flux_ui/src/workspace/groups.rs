@@ -63,6 +63,9 @@ impl WorkspaceView {
             return;
         }
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         self.clear_all_popovers();
@@ -215,6 +218,16 @@ impl WorkspaceView {
         if self.undo_stack.is_in_flight() {
             return;
         }
+        let new_name = if new_name.trim().len() == new_name.len() {
+            new_name
+        } else {
+            new_name.trim().to_string()
+        };
+        if new_name.is_empty() {
+            self.status_message = Some("分组名称不能为空".into());
+            cx.notify();
+            return;
+        }
         let Some(previous) = self.task_groups.iter().find(|g| g.id == group_id).cloned() else {
             cx.notify();
             return;
@@ -224,6 +237,9 @@ impl WorkspaceView {
             return;
         }
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
@@ -294,6 +310,9 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         self.clear_all_popovers();
@@ -355,6 +374,9 @@ impl WorkspaceView {
 
     pub(crate) fn dissolve_group(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         self.clear_all_popovers();
@@ -444,6 +466,12 @@ impl WorkspaceView {
         {
             self.selected_group_id = None;
         }
+        if self
+            .group_name_edit()
+            .is_some_and(|edit| small_groups.contains(&edit.group_id))
+        {
+            self.set_group_name_edit(None);
+        }
     }
 
     pub(crate) fn remove_selected_tasks_from_group(&mut self, cx: &mut Context<'_, Self>) {
@@ -460,34 +488,42 @@ impl WorkspaceView {
             return;
         }
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
-        let shared_group = self
-            .tasks
-            .iter()
-            .find(|t| target_ids.contains(&t.id))
-            .and_then(|t| t.group_id);
         self.clear_all_popovers();
         let before_organization = self.capture_organization_snapshot();
 
         let mut remaining = Vec::with_capacity(self.tasks.len());
-        let mut removed = Vec::with_capacity(target_ids.len());
+        let mut removed_by_group: std::collections::HashMap<TaskGroupId, Vec<flux_core::Task>> =
+            std::collections::HashMap::new();
+        let mut group_order: Vec<TaskGroupId> = Vec::new();
         for mut task in self.tasks.drain(..) {
-            if target_ids.contains(&task.id) {
-                task.group_id = None;
-                removed.push(task);
+            if target_ids.contains(&task.id)
+                && let Some(orig_gid) = task.group_id.take()
+            {
+                if !removed_by_group.contains_key(&orig_gid) {
+                    group_order.push(orig_gid);
+                }
+                removed_by_group.entry(orig_gid).or_default().push(task);
             } else {
                 remaining.push(task);
             }
         }
-        let insert_pos = shared_group
-            .and_then(|gid| remaining.iter().rposition(|t| t.group_id == Some(gid)))
-            .map_or(remaining.len(), |last| last + 1);
-        let mut rebuilt = Vec::with_capacity(remaining.len() + removed.len());
-        rebuilt.extend(remaining.drain(..insert_pos));
-        rebuilt.extend(removed);
-        rebuilt.extend(remaining);
-        self.tasks = rebuilt;
+        // Re-insert each group's detached tasks right after their original group
+        // so cross-group removals preserve local proximity.
+        for orig_gid in group_order {
+            if let Some(detached) = removed_by_group.remove(&orig_gid) {
+                let insert_pos = remaining
+                    .iter()
+                    .rposition(|t| t.group_id == Some(orig_gid))
+                    .map_or(remaining.len(), |last| last + 1);
+                remaining.splice(insert_pos..insert_pos, detached);
+            }
+        }
+        self.tasks = remaining;
         self.reindex_task_sort_orders();
 
         self.prune_small_groups_in_memory();
@@ -541,6 +577,9 @@ impl WorkspaceView {
             return;
         };
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         self.clear_all_popovers();
@@ -617,6 +656,9 @@ impl WorkspaceView {
         };
         let target_group_id = target_task.group_id;
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         let before_organization = self.capture_organization_snapshot();
@@ -709,6 +751,9 @@ impl WorkspaceView {
             return;
         };
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         let before_organization = self.capture_organization_snapshot();
@@ -778,6 +823,9 @@ impl WorkspaceView {
             return;
         };
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         let before_organization = self.capture_organization_snapshot();
@@ -855,6 +903,9 @@ impl WorkspaceView {
             .find(|t| t.id == target_task_id)
             .and_then(|t| t.group_id);
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.clear_all_popovers();
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
             return;
         };
         let before_organization = self.capture_organization_snapshot();

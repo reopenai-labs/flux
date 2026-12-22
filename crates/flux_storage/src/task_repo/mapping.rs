@@ -64,6 +64,20 @@ pub(crate) fn parse_lenient_string_list(raw: &str, field: &str) -> Vec<String> {
     }
 }
 
+fn parse_string_list_strict(
+    raw: &str,
+    column: usize,
+    field: &str,
+) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str::<Vec<String>>(raw).map_err(|err| {
+        conversion_error(
+            column,
+            rusqlite::types::Type::Text,
+            format!("invalid {field}: {err}"),
+        )
+    })
+}
+
 pub(super) fn parse_optional_date(
     raw: Option<&str>,
     column: usize,
@@ -93,7 +107,7 @@ pub(super) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     })?;
 
     let assignees_raw: String = row.get(4)?;
-    let assignees = parse_lenient_string_list(&assignees_raw, "task.assignees_json");
+    let assignees = parse_string_list_strict(&assignees_raw, 4, "task.assignees_json")?;
 
     let release_id_raw: Option<i64> = row.get(5)?;
     let completed_at_raw: Option<String> = row.get(6)?;
@@ -176,7 +190,7 @@ pub(super) fn map_stage_row(row: &Row<'_>) -> rusqlite::Result<TaskStage> {
     let wait_reason: Option<String> = row.get(9)?;
     let skipped_raw: i64 = row.get(8)?;
     let assignees_json: String = row.get(11)?;
-    let assignees = parse_lenient_string_list(&assignees_json, "stage.assignees_json");
+    let assignees = parse_string_list_strict(&assignees_json, 11, "stage.assignees_json")?;
 
     Ok(TaskStage {
         id: StageId(row.get(0)?),

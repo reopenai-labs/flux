@@ -509,7 +509,12 @@ fn apply_jump_to(
         current.started_at.map_or(now, |started| started.max(now))
     } else {
         mark_stage_skipped(conn, task_id, current.id)?;
-        now
+        let prev_max_completed = stages
+            .iter()
+            .filter(|stage| stage.order_key() < current_key && !stage.skipped)
+            .filter_map(|stage| stage.completed_at)
+            .max();
+        prev_max_completed.map_or(now, |completed| completed.max(now))
     };
     for stage in &stages {
         let key = stage.order_key();
@@ -781,13 +786,22 @@ pub(crate) fn backfill_stage_invariants(conn: &Connection) -> Result<(), Storage
         if status == TaskStatus::Done {
             let completed_date =
                 flux_core::derive_completed_date(&stages).map(CivilDate::format_iso);
-            conn.execute(
-                "UPDATE gantt_tasks
-                 SET status = ?1,
-                     completed_at = COALESCE(?2, completed_at)
-                 WHERE id = ?3 AND (status <> ?1 OR (completed_at IS NULL AND ?2 IS NOT NULL))",
-                params![status.as_str(), completed_date, task_id.as_i64()],
-            )?;
+            if let Some(derived) = completed_date {
+                conn.execute(
+                    "UPDATE gantt_tasks
+                     SET status = ?1,
+                         completed_at = ?2
+                     WHERE id = ?3 AND (status <> ?1 OR completed_at IS DISTINCT FROM ?2)",
+                    params![status.as_str(), derived, task_id.as_i64()],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE gantt_tasks
+                     SET status = ?1
+                     WHERE id = ?2 AND status <> ?1",
+                    params![status.as_str(), task_id.as_i64()],
+                )?;
+            }
         } else {
             conn.execute(
                 "UPDATE gantt_tasks

@@ -1474,11 +1474,12 @@ impl Render for TextInput {
         let theme = *cx.global::<Theme>();
         let is_focused = self.focus_handle.is_focused(window);
         if self.was_focused && !is_focused {
+            self.marked_range = None;
             let entity = cx.entity();
             let blur_session = self.session_id;
             window.defer(cx, move |_window, cx| {
                 entity.update(cx, |this, cx| {
-                    if this.session_id == blur_session {
+                    if !this.was_focused && this.session_id == blur_session {
                         cx.emit(TextInputEvent::Blur);
                     }
                 });
@@ -1657,8 +1658,12 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &PasteAction, window, cx| {
-                if this.marked_range.is_some() {
-                    this.marked_range = None;
+                if let Some(range) = this.marked_range.take() {
+                    let start = clamp_char_boundary(&this.value, range.start);
+                    let end = clamp_char_boundary(&this.value, range.end.max(start));
+                    this.value.replace_range(start..end, "");
+                    this.selected_range = start..start;
+                    this.selection_reversed = false;
                 }
                 if this.paste_clipboard(cx) {
                     window.notify_text_input_changed(&this.focus_handle);

@@ -56,14 +56,13 @@ fn render_release_cell(
                 .child(div().min_w_0().truncate().child(text_label))
                 .into_any_element()
         } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
-            // Distinct outlined magenta/violet-rose style so overdue milestones never
-            // visually collide with the solid red P0 priority pill.
+            // Overdue milestone: light red tint + red border/text + (+Xd) delta.
             div()
                 .max_w_full()
                 .h(px(21.0))
                 .px_1p5()
                 .rounded(px(4.0))
-                .bg(theme.stage_test.fill.opacity(0.12))
+                .bg(theme.danger.opacity(0.10))
                 .border_1()
                 .border_color(theme.danger.opacity(0.55))
                 .flex()
@@ -76,30 +75,21 @@ fn render_release_cell(
                 .child(div().flex_shrink_0().child(format!("(+{overdue}d)")))
                 .into_any_element()
         } else if task.status != flux_core::TaskStatus::Done
-            && rel.release_date.is_some_and(|d| {
-                let days = today.days_between(d);
-                (0..=super::layout::EXPECTED_NEAR_DAYS).contains(&days)
+            && let Some(days) = rel.release_date.and_then(|d| {
+                let delta = today.days_between(d);
+                (0..=super::layout::EXPECTED_NEAR_DAYS)
+                    .contains(&delta)
+                    .then_some(delta)
             })
         {
-            // Cool cyan/teal badge for near-due milestones so they stand apart from
-            // the amber P1 priority pill right beside them.
-            div()
-                .max_w_full()
-                .h(px(21.0))
-                .px_1p5()
-                .rounded(px(4.0))
-                .bg(theme.stage_integration.fill.opacity(0.16))
-                .border_1()
-                .border_color(theme.stage_integration.text.opacity(0.40))
-                .flex()
-                .items_center()
-                .text_size(theme.font_px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.stage_integration.text)
-                .child(div().min_w_0().truncate().child(rel.version.clone()))
-                .into_any_element()
-        } else {
+            // Near-due (0..=3d): soft rose outline echoing the timeline release flag
+            // with a compact semantic countdown tag.
             let up_tokens = theme.release_flag_upcoming;
+            let countdown = if days == 0 {
+                "· 今".to_string()
+            } else {
+                format!("· {days}d")
+            };
             div()
                 .max_w_full()
                 .h(px(21.0))
@@ -107,11 +97,30 @@ fn render_release_cell(
                 .rounded(px(4.0))
                 .bg(up_tokens.bg)
                 .border_1()
-                .border_color(up_tokens.pole.opacity(0.32))
+                .border_color(up_tokens.pole.opacity(0.45))
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .text_size(theme.font_px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(up_tokens.text)
+                .child(div().min_w_0().truncate().child(rel.version.clone()))
+                .child(div().flex_shrink_0().child(countdown))
+                .into_any_element()
+        } else {
+            // Regular upcoming (>3d or undated): low-saturation neutral gray pill.
+            div()
+                .max_w_full()
+                .h(px(21.0))
+                .px_1p5()
+                .rounded(px(4.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
                 .flex()
                 .items_center()
                 .text_size(theme.font_px(11.0))
-                .text_color(up_tokens.text)
+                .text_color(theme.text_secondary)
                 .child(div().min_w_0().truncate().child(rel.version.clone()))
                 .into_any_element()
         }
@@ -649,10 +658,15 @@ pub(super) fn render_task_table_row(
             0.72 * fade
         }
     };
-    let row_opacity = match view.hovered_release_id {
-        Some(hovered_rid) if task.release_id == Some(hovered_rid) => base_opacity.max(0.95),
-        Some(_) => base_opacity * 0.42,
-        None => base_opacity,
+    let row_opacity = if view.hovered_release_ids.is_empty() {
+        base_opacity
+    } else if task
+        .release_id
+        .is_some_and(|rid| view.hovered_release_ids.contains(&rid))
+    {
+        base_opacity.max(0.95)
+    } else {
+        base_opacity * 0.42
     };
 
     div()
@@ -1302,10 +1316,11 @@ fn render_assignees_cell(
         .map(|member| member.name.clone())
         .collect();
     let has_departed = task.status != flux_core::TaskStatus::Done
-        && task
-            .assignees
-            .iter()
-            .any(|name| departed.iter().any(|item| item.eq_ignore_ascii_case(name)));
+        && task.assignees.iter().any(|name| {
+            departed
+                .iter()
+                .any(|item| flux_core::member_name_eq(item, name))
+        });
     div()
         .id(("assignees", raw_id))
         .relative()
@@ -1633,6 +1648,12 @@ pub(super) fn render_active_quick_add_row(
                     cx.stop_propagation();
                     this.begin_blank_row_edit(row_idx, window, cx);
                 }),
+            )
+            .child(
+                div()
+                    .text_size(theme.font_px(12.0))
+                    .text_color(theme.text_muted.opacity(0.65))
+                    .child("+ 新建任务"),
             )
     };
 

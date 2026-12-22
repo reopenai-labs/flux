@@ -1,6 +1,8 @@
 use std::ops::Range;
 
-use flux_core::{Task, TaskId, TaskPatch, TaskPriority, fnv1a_64, normalize_assignees};
+use flux_core::{
+    ProjectId, Task, TaskFieldSlice, TaskId, TaskPatch, TaskPriority, fnv1a_64, normalize_assignees,
+};
 use gpui::Context;
 use tracing::error;
 
@@ -25,21 +27,37 @@ pub(crate) enum TaskWriteOp {
         target_checked: bool,
     },
     Stage(Box<StageWriteJob>),
+    BatchFields {
+        project_id: ProjectId,
+        before: Vec<TaskFieldSlice>,
+        after: Vec<TaskFieldSlice>,
+        undo_label: &'static str,
+    },
 }
 
 impl TaskWriteOp {
-    pub(crate) fn project_id(&self) -> flux_core::ProjectId {
+    pub(crate) fn project_id(&self) -> ProjectId {
         match self {
             Self::Patch { before, .. } | Self::ToggleChecklist { before, .. } => before.project_id,
             Self::Stage(job) => job.project_id,
+            Self::BatchFields { project_id, .. } => *project_id,
         }
     }
 
-    pub(super) fn task_id(&self) -> TaskId {
+    pub(super) fn targets_any_task(&self, task_ids: &[TaskId]) -> bool {
         match self {
-            Self::Patch { task_id, .. } | Self::ToggleChecklist { task_id, .. } => *task_id,
-            Self::Stage(job) => job.task_id,
+            Self::Patch { task_id, .. } | Self::ToggleChecklist { task_id, .. } => {
+                task_ids.contains(task_id)
+            }
+            Self::Stage(job) => task_ids.contains(&job.task_id),
+            Self::BatchFields { after, .. } => {
+                after.iter().any(|slice| task_ids.contains(&slice.task_id))
+            }
         }
+    }
+
+    fn targets_task(&self, id: TaskId) -> bool {
+        self.targets_any_task(&[id])
     }
 
     fn is_stage_for(&self, task_id: TaskId) -> bool {
@@ -50,7 +68,7 @@ impl TaskWriteOp {
 enum FinishedWrite {
     Task {
         task_id: TaskId,
-        project_id: flux_core::ProjectId,
+        project_id: ProjectId,
         before: Box<Task>,
         undo_label: &'static str,
         assignees_changed: bool,
@@ -58,11 +76,18 @@ enum FinishedWrite {
     },
     Stage {
         task_id: TaskId,
-        project_id: flux_core::ProjectId,
+        project_id: ProjectId,
         undo_label: &'static str,
         error_message: &'static str,
         before: Option<Box<Task>>,
         result: Result<Task, flux_storage::StorageError>,
+    },
+    BatchFields {
+        project_id: ProjectId,
+        before: Vec<TaskFieldSlice>,
+        after: Vec<TaskFieldSlice>,
+        undo_label: &'static str,
+        result: Result<(), flux_storage::StorageError>,
     },
 }
 
@@ -149,31 +174,37 @@ fn toggle_description(
 
 impl WorkspaceView {
     /// Enqueues a field-level task patch with optimistic local update and undo support.
+    ///
+    /// Returns `true` when the patch was accepted and enqueued, or `false` when
+    /// rejected (busy, deleting, invalid, or no-op).
     pub(crate) fn queue_task_patch(
         &mut self,
         task_id: TaskId,
         patch: TaskPatch,
         undo_label: &'static str,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         if self.undo_stack.is_in_flight() {
             self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
             cx.notify();
-            return;
+            return false;
+        }
+        if self.deleting_task_ids.contains(&task_id) {
+            return false;
         }
         let Some(before) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
-            return;
+            return false;
         };
         if let Some(title) = &patch.title
             && title.trim().is_empty()
         {
             self.status_message = Some("任务名称不能为空".into());
             cx.notify();
-            return;
+            return false;
         }
         let optimistic = apply_patch_to_task(&before, &patch);
         if optimistic == before {
-            return;
+            return false;
         }
         self.apply_task_update_and_adapt_timeline(optimistic);
         self.task_write_queue.push_back(TaskWriteOp::Patch {
@@ -186,6 +217,7 @@ impl WorkspaceView {
         self.pump_write_queue(cx);
         self.sync_inspector_inputs(cx);
         cx.notify();
+        true
     }
 
     /// Enqueues a checklist toggle using base-hash CAS with optimistic description update.
@@ -199,6 +231,9 @@ impl WorkspaceView {
         if self.undo_stack.is_in_flight() {
             self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
             cx.notify();
+            return;
+        }
+        if self.deleting_task_ids.contains(&task_id) {
             return;
         }
         let Some(before) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
@@ -228,7 +263,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn pump_write_queue(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn pump_write_queue(&mut self, cx: &mut Context<'_, Self>) {
         if self.task_write_in_flight_project.is_some() {
             return;
         }
@@ -240,70 +275,7 @@ impl WorkspaceView {
         cx.spawn(async move |this, cx| {
             let finished = cx
                 .background_executor()
-                .spawn(async move {
-                    match op {
-                        TaskWriteOp::Patch {
-                            task_id,
-                            before,
-                            patch,
-                            undo_label,
-                        } => {
-                            let project_id = before.project_id;
-                            let assignees_changed = patch.assignees.is_some();
-                            let result = task_repo.patch_task(task_id, &patch);
-                            FinishedWrite::Task {
-                                task_id,
-                                project_id,
-                                before,
-                                undo_label,
-                                assignees_changed,
-                                result,
-                            }
-                        }
-                        TaskWriteOp::ToggleChecklist {
-                            task_id,
-                            before,
-                            expected_base_hash,
-                            expected_base_len,
-                            byte_range,
-                            target_checked,
-                        } => {
-                            let project_id = before.project_id;
-                            let result = task_repo.toggle_checklist_range(
-                                task_id,
-                                expected_base_hash,
-                                expected_base_len,
-                                byte_range,
-                                target_checked,
-                            );
-                            FinishedWrite::Task {
-                                task_id,
-                                project_id,
-                                before,
-                                undo_label: "勾选清单",
-                                assignees_changed: false,
-                                result,
-                            }
-                        }
-                        TaskWriteOp::Stage(job) => {
-                            let mut job = *job;
-                            let task_id = job.task_id;
-                            let project_id = job.project_id;
-                            let undo_label = job.undo_label();
-                            let error_message = job.error_message();
-                            let before = job.before.take().map(Box::new);
-                            let result = super::stages::execute_stage_write_job(&task_repo, job);
-                            FinishedWrite::Stage {
-                                task_id,
-                                project_id,
-                                undo_label,
-                                error_message,
-                                before,
-                                result,
-                            }
-                        }
-                    }
-                })
+                .spawn(async move { execute_task_write_op(&task_repo, op) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.task_write_in_flight_project = None;
@@ -357,6 +329,36 @@ impl WorkspaceView {
                     cx,
                 );
             }
+            FinishedWrite::BatchFields {
+                project_id,
+                before,
+                after,
+                undo_label,
+                result,
+            } => {
+                if self.selected_project_id != Some(project_id) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        let any_deleted = after.iter().any(|slice| {
+                            self.deleting_task_ids.contains(&slice.task_id)
+                                || !self.tasks.iter().any(|t| t.id == slice.task_id)
+                        });
+                        if !any_deleted {
+                            self.push_undo(undo_label, UndoOp::BatchTaskFields { before, after });
+                        }
+                        self.status_message = None;
+                        self.refresh_project_members_for(project_id, cx);
+                        self.trigger_inspector_save_feedback(cx);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to apply batch task changes");
+                        self.status_message = Some("批量更新失败，请重试".into());
+                        self.resync_tasks_preserving_view(project_id, cx);
+                    }
+                }
+            }
         }
     }
 
@@ -370,9 +372,11 @@ impl WorkspaceView {
             result,
         } = write;
         let same_project = self.selected_project_id == Some(project_id);
+        let task_tombstoned = self.deleting_task_ids.contains(&task_id)
+            || !self.tasks.iter().any(|existing| existing.id == task_id);
         match result {
             Ok(task) => {
-                if !same_project {
+                if !same_project || task_tombstoned {
                     return;
                 }
                 if before != task {
@@ -386,11 +390,7 @@ impl WorkspaceView {
                     self.trigger_inspector_save_feedback(cx);
                 }
                 let merged = self.reapply_pending_task_ops(task);
-                if self.tasks.iter().any(|existing| existing.id == task_id) {
-                    self.apply_task_update_and_adapt_timeline(merged);
-                } else {
-                    self.resync_tasks_preserving_view(project_id, cx);
-                }
+                self.apply_task_update_and_adapt_timeline(merged);
                 self.status_message = None;
                 self.sync_inspector_inputs(cx);
                 if assignees_changed {
@@ -400,7 +400,7 @@ impl WorkspaceView {
             Err(err) => {
                 error!(error = %err, "failed to apply task patch");
                 let dropped = self.drop_pending_task_ops(task_id);
-                if same_project {
+                if same_project && !task_tombstoned {
                     if matches!(err, flux_storage::StorageError::Conflict(_)) {
                         self.status_message = Some("内容已被修改，已重新加载任务".into());
                     } else if dropped > 0 {
@@ -433,9 +433,11 @@ impl WorkspaceView {
             self.pending_stage_tasks.remove(&task_id);
         }
         let same_project = self.selected_project_id == Some(project_id);
+        let task_tombstoned = self.deleting_task_ids.contains(&task_id)
+            || !self.tasks.iter().any(|existing| existing.id == task_id);
         match result {
             Ok(task) => {
-                if !same_project {
+                if !same_project || task_tombstoned {
                     return;
                 }
                 if let Some(before) = before
@@ -450,11 +452,7 @@ impl WorkspaceView {
                     );
                 }
                 let merged = self.reapply_pending_task_ops(task);
-                if self.tasks.iter().any(|existing| existing.id == merged.id) {
-                    self.apply_task_update_and_adapt_timeline(merged);
-                } else {
-                    self.resync_tasks_preserving_view(project_id, cx);
-                }
+                self.apply_task_update_and_adapt_timeline(merged);
                 self.status_message = None;
                 self.sync_inspector_inputs(cx);
                 self.refresh_project_members_for(project_id, cx);
@@ -462,7 +460,7 @@ impl WorkspaceView {
             Err(err) => {
                 error!(error = %err, "failed to update task stage");
                 let dropped = self.drop_pending_task_ops(task_id);
-                if same_project {
+                if same_project && !task_tombstoned {
                     if dropped > 0 {
                         self.status_message =
                             Some(format!("{error_message}（已取消 {dropped} 条待保存修改）"));
@@ -500,6 +498,22 @@ impl WorkspaceView {
                         task.description = next;
                     }
                 }
+                TaskWriteOp::BatchFields { after, .. } => {
+                    if let Some(slice) = after.iter().find(|s| s.task_id == task.id) {
+                        task.priority = slice.priority;
+                        task.assignees.clone_from(&slice.assignees);
+                        task.release_id = slice.release_id;
+                        task.start_date = slice.start_date;
+                        task.end_date = slice.end_date;
+                        for (stage_id, planned_end) in &slice.stage_planned_ends {
+                            if let Some(stage) =
+                                task.stages.iter_mut().find(|stage| stage.id == *stage_id)
+                            {
+                                stage.planned_end = *planned_end;
+                            }
+                        }
+                    }
+                }
                 TaskWriteOp::Patch { .. }
                 | TaskWriteOp::ToggleChecklist { .. }
                 | TaskWriteOp::Stage(_) => {}
@@ -510,7 +524,7 @@ impl WorkspaceView {
 
     fn drop_pending_task_ops(&mut self, task_id: TaskId) -> usize {
         let before = self.task_write_queue.len();
-        self.task_write_queue.retain(|op| op.task_id() != task_id);
+        self.task_write_queue.retain(|op| !op.targets_task(task_id));
         self.pending_stage_tasks.remove(&task_id);
         before.saturating_sub(self.task_write_queue.len())
     }
@@ -521,5 +535,90 @@ pub(crate) fn priority_patch(priority: TaskPriority) -> TaskPatch {
     TaskPatch {
         priority: Some(priority),
         ..TaskPatch::default()
+    }
+}
+
+fn execute_task_write_op(
+    task_repo: &flux_storage::TaskRepository,
+    op: TaskWriteOp,
+) -> FinishedWrite {
+    match op {
+        TaskWriteOp::Patch {
+            task_id,
+            before,
+            patch,
+            undo_label,
+        } => {
+            let project_id = before.project_id;
+            let assignees_changed = patch.assignees.is_some();
+            let result = task_repo.patch_task(task_id, &patch);
+            FinishedWrite::Task {
+                task_id,
+                project_id,
+                before,
+                undo_label,
+                assignees_changed,
+                result,
+            }
+        }
+        TaskWriteOp::ToggleChecklist {
+            task_id,
+            before,
+            expected_base_hash,
+            expected_base_len,
+            byte_range,
+            target_checked,
+        } => {
+            let project_id = before.project_id;
+            let result = task_repo.toggle_checklist_range(
+                task_id,
+                expected_base_hash,
+                expected_base_len,
+                byte_range,
+                target_checked,
+            );
+            FinishedWrite::Task {
+                task_id,
+                project_id,
+                before,
+                undo_label: "勾选清单",
+                assignees_changed: false,
+                result,
+            }
+        }
+        TaskWriteOp::Stage(job) => {
+            let mut job = *job;
+            let task_id = job.task_id;
+            let project_id = job.project_id;
+            let undo_label = job.undo_label();
+            let error_message = job.error_message();
+            let before = job.before.take().map(Box::new);
+            let result = super::stages::execute_stage_write_job(task_repo, job);
+            FinishedWrite::Stage {
+                task_id,
+                project_id,
+                undo_label,
+                error_message,
+                before,
+                result,
+            }
+        }
+        TaskWriteOp::BatchFields {
+            project_id,
+            before,
+            after,
+            undo_label,
+        } => {
+            let result = task_repo
+                .apply_batch_task_fields(project_id, &after)
+                .map(|_| ());
+            FinishedWrite::BatchFields {
+                project_id,
+                before,
+                after,
+                undo_label,
+                result,
+            }
+        }
     }
 }

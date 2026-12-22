@@ -6,6 +6,8 @@ use crate::CalendarError;
 
 /// Global upper bound on expanded occurrences returned by a single `parse_ics` call.
 const MAX_TOTAL_OCCURRENCES: usize = 50_000;
+/// Shared RRULE iteration budget across all events in a single `parse_ics` call.
+const MAX_TOTAL_RRULE_ITERATIONS: usize = 500_000;
 
 /// One expanded calendar event occurrence (inclusive date range).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,17 +65,21 @@ pub fn parse_ics(
     }
 
     let mut occurrences = Vec::new();
-    'events: for event in &events {
+    let mut remaining_rrule_budget = MAX_TOTAL_RRULE_ITERATIONS;
+    for event in &events {
         if event.recurrence_id.is_some() || event.cancelled {
             continue;
         }
         let accept_start = window_start.add_days(-event.end_offset);
-        let mut starts = expand_event_dates(event, accept_start, window_end);
+        let mut starts =
+            expand_event_dates(event, accept_start, window_end, &mut remaining_rrule_budget)?;
         starts.sort_unstable();
         starts.dedup();
         for start in starts {
             if occurrences.len() >= MAX_TOTAL_OCCURRENCES {
-                break 'events;
+                return Err(CalendarError::InvalidFormat(
+                    "calendar recurrence expansion exceeded maximum occurrence limit".into(),
+                ));
             }
             if event.exdates.contains(&start) {
                 continue;
@@ -98,7 +104,9 @@ pub fn parse_ics(
 
     for ((uid, _original_day), event) in &overrides {
         if occurrences.len() >= MAX_TOTAL_OCCURRENCES {
-            break;
+            return Err(CalendarError::InvalidFormat(
+                "calendar recurrence expansion exceeded maximum occurrence limit".into(),
+            ));
         }
         let start = event.dtstart;
         let end = start.add_days(event.end_offset);
@@ -135,10 +143,21 @@ pub fn parse_ics(
 }
 
 #[derive(Debug, Clone)]
+enum EventTimeZone {
+    Floating,
+    Utc,
+    Tzid(String),
+}
+
+#[derive(Debug, Clone)]
 struct RawEvent {
     uid: String,
     summary: String,
     dtstart: CivilDate,
+    source_dtstart: CivilDate,
+    source_seconds: u32,
+    source_tz: EventTimeZone,
+    is_date_only: bool,
     /// Inclusive end offset in days from `dtstart`.
     end_offset: i64,
     rrule: Option<RRule>,
@@ -281,11 +300,26 @@ fn unescape_text(value: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ParsedDateTime {
     date: CivilDate,
     seconds_of_day: u32,
+    source_date: CivilDate,
+    source_seconds: u32,
+    source_tz: EventTimeZone,
     is_date_only: bool,
+}
+
+fn convert_source_to_local(
+    date: CivilDate,
+    seconds_of_day: u32,
+    tz: &EventTimeZone,
+) -> (CivilDate, u32) {
+    match tz {
+        EventTimeZone::Floating => (date, seconds_of_day),
+        EventTimeZone::Utc => convert_utc_to_local(date, seconds_of_day),
+        EventTimeZone::Tzid(tzid) => convert_tz_to_local(date, seconds_of_day, tzid),
+    }
 }
 
 fn parse_event_time(value: &str, params: &HashMap<String, String>) -> Option<ParsedDateTime> {
@@ -308,6 +342,9 @@ fn parse_event_time(value: &str, params: &HashMap<String, String>) -> Option<Par
         return Some(ParsedDateTime {
             date,
             seconds_of_day: 0,
+            source_date: date,
+            source_seconds: 0,
+            source_tz: EventTimeZone::Floating,
             is_date_only: true,
         });
     };
@@ -315,6 +352,9 @@ fn parse_event_time(value: &str, params: &HashMap<String, String>) -> Option<Par
         return Some(ParsedDateTime {
             date,
             seconds_of_day: 0,
+            source_date: date,
+            source_seconds: 0,
+            source_tz: EventTimeZone::Floating,
             is_date_only: true,
         });
     }
@@ -331,20 +371,29 @@ fn parse_event_time(value: &str, params: &HashMap<String, String>) -> Option<Par
         return None;
     }
     let (hour, minute, second) = parse_hms(digits)?;
-    // RFC 5545 permits a leap second (`:60`); clamp it so civil-time conversion
-    // stays valid instead of rolling 23:59:60 into an out-of-range hour.
-    let seconds_of_day =
-        u32::from(hour) * 3_600 + u32::from(minute) * 60 + u32::from(second.min(59));
-    let (local_date, local_seconds) = if is_utc {
-        convert_utc_to_local(date, seconds_of_day)
-    } else if let Some(tzid) = params.get("TZID") {
-        convert_tz_to_local(date, seconds_of_day, tzid)
+    let (source_date, source_seconds) = if hour == 24 {
+        (date.add_days(1), 0_u32)
     } else {
-        (date, seconds_of_day)
+        // RFC 5545 permits a leap second (`:60`); clamp it so civil-time conversion
+        // stays valid instead of rolling 23:59:60 into an out-of-range hour.
+        let secs = u32::from(hour) * 3_600 + u32::from(minute) * 60 + u32::from(second.min(59));
+        (date, secs)
     };
+    let source_tz = if is_utc {
+        EventTimeZone::Utc
+    } else if let Some(tzid) = params.get("TZID") {
+        EventTimeZone::Tzid(tzid.clone())
+    } else {
+        EventTimeZone::Floating
+    };
+    let (local_date, local_seconds) =
+        convert_source_to_local(source_date, source_seconds, &source_tz);
     Some(ParsedDateTime {
         date: local_date,
         seconds_of_day: local_seconds,
+        source_date,
+        source_seconds,
+        source_tz,
         is_date_only: false,
     })
 }
@@ -363,6 +412,9 @@ fn parse_hms(digits: &str) -> Option<(u8, u8, u8)> {
         ),
         _ => return None,
     };
+    if hour == 24 && minute == 0 && second == 0 {
+        return Some((24, 0, 0));
+    }
     if hour >= 24 || minute >= 60 || second > 60 {
         return None;
     }
@@ -506,6 +558,10 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
         uid: uid.trim().to_string(),
         summary: summary.trim().to_string(),
         dtstart,
+        source_dtstart: start.source_date,
+        source_seconds: start.source_seconds,
+        source_tz: start.source_tz,
+        is_date_only: start.is_date_only,
         end_offset,
         rrule: rrule_raw.as_deref().and_then(parse_rrule),
         exdates,
@@ -554,8 +610,11 @@ fn parse_duration_days(value: &str) -> Option<i64> {
     let owned = value.trim().to_ascii_uppercase();
     let trimmed = owned.strip_prefix('+').unwrap_or(&owned);
     let rest = trimmed.strip_prefix('P')?;
-    let date_part = rest.split('T').next().unwrap_or(rest);
-    let mut total: i64 = 0;
+    let (date_part, time_part) = match rest.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (rest, None),
+    };
+    let mut total_seconds: i64 = 0;
     let mut digits = String::new();
     let mut recognized = false;
     for ch in date_part.chars() {
@@ -569,13 +628,40 @@ fn parse_duration_days(value: &str) -> Option<i64> {
             } else {
                 number
             };
-            total = total.saturating_add(days);
+            total_seconds = total_seconds.saturating_add(days.saturating_mul(86_400));
             recognized = true;
         } else {
             digits.clear();
         }
     }
-    if recognized { Some(total.max(1)) } else { None }
+    if let Some(time) = time_part {
+        digits.clear();
+        for ch in time.chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+            } else if matches!(ch, 'H' | 'M' | 'S') {
+                let number: i64 = digits.parse().ok()?;
+                digits.clear();
+                let mult = match ch {
+                    'H' => 3_600,
+                    'M' => 60,
+                    _ => 1,
+                };
+                total_seconds = total_seconds.saturating_add(number.saturating_mul(mult));
+                recognized = true;
+            } else {
+                digits.clear();
+            }
+        }
+    }
+    if !recognized {
+        return None;
+    }
+    if total_seconds == 0 {
+        Some(0)
+    } else {
+        Some((total_seconds.saturating_add(86_399)) / 86_400)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -721,9 +807,35 @@ fn expand_event_dates(
     event: &RawEvent,
     accept_start: CivilDate,
     accept_end: CivilDate,
-) -> Vec<CivilDate> {
+    remaining_budget: &mut usize,
+) -> Result<Vec<CivilDate>, CalendarError> {
     let mut dates = if let Some(rule) = &event.rrule {
-        expand_rrule(rule, event.dtstart, accept_start, accept_end)
+        if !event.is_date_only && !matches!(event.source_tz, EventTimeZone::Floating) {
+            // Expand in the event's source timezone first, then convert each instance
+            // individually to local civil date so DST transitions never shift instances by ±1 day.
+            let expanded_source = expand_rrule(
+                rule,
+                event.source_dtstart,
+                accept_start.add_days(-1),
+                accept_end.add_days(1),
+                remaining_budget,
+            )?;
+            expanded_source
+                .into_iter()
+                .map(|src_date| {
+                    convert_source_to_local(src_date, event.source_seconds, &event.source_tz).0
+                })
+                .filter(|&local_date| local_date >= accept_start && local_date <= accept_end)
+                .collect()
+        } else {
+            expand_rrule(
+                rule,
+                event.dtstart,
+                accept_start,
+                accept_end,
+                remaining_budget,
+            )?
+        }
     } else if event.dtstart <= accept_end && event.dtstart >= accept_start {
         vec![event.dtstart]
     } else {
@@ -734,7 +846,7 @@ fn expand_event_dates(
             dates.push(*rdate);
         }
     }
-    dates
+    Ok(dates)
 }
 
 fn expand_rrule(
@@ -742,21 +854,30 @@ fn expand_rrule(
     dtstart: CivilDate,
     accept_start: CivilDate,
     accept_end: CivilDate,
-) -> Vec<CivilDate> {
+    remaining_budget: &mut usize,
+) -> Result<Vec<CivilDate>, CalendarError> {
     if rule.count.is_some_and(|count| count <= 0) || accept_end < dtstart {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let max_generated = rule.count.unwrap_or(100_000).clamp(1, 100_000);
-    RruleExpander {
+    let mut expander = RruleExpander {
         rule,
         dtstart,
         accept_start,
         accept_end,
         max_generated,
         generated: 0,
+        remaining_budget,
+        budget_exhausted: false,
         out: Vec::new(),
+    };
+    expander.expand();
+    if expander.budget_exhausted {
+        return Err(CalendarError::InvalidFormat(
+            "calendar RRULE expansion exceeded iteration budget".into(),
+        ));
     }
-    .expand()
+    Ok(expander.out)
 }
 
 struct RruleExpander<'a> {
@@ -766,10 +887,20 @@ struct RruleExpander<'a> {
     accept_end: CivilDate,
     max_generated: i64,
     generated: i64,
+    remaining_budget: &'a mut usize,
+    budget_exhausted: bool,
     out: Vec<CivilDate>,
 }
 
 impl RruleExpander<'_> {
+    fn consume_iteration(&mut self) -> bool {
+        if *self.remaining_budget == 0 {
+            self.budget_exhausted = true;
+            return false;
+        }
+        *self.remaining_budget -= 1;
+        true
+    }
     // Advances the recurrence cursor: returns `true` when expansion must stop.
     fn consider(&mut self, candidate: CivilDate) -> bool {
         if candidate < self.dtstart {
@@ -795,14 +926,13 @@ impl RruleExpander<'_> {
         self.generated >= self.max_generated
     }
 
-    fn expand(mut self) -> Vec<CivilDate> {
+    fn expand(&mut self) {
         match self.rule.freq {
             Freq::Daily => self.expand_daily(),
             Freq::Weekly => self.expand_weekly(),
             Freq::Monthly => self.expand_monthly(),
             Freq::Yearly => self.expand_yearly(),
         }
-        self.out
     }
 
     fn expand_daily(&mut self) {
@@ -816,6 +946,9 @@ impl RruleExpander<'_> {
         }
         let mut iterations = 0_i64;
         while iterations < 100_000 {
+            if !self.consume_iteration() {
+                break;
+            }
             if cursor > self.accept_end {
                 break;
             }
@@ -833,6 +966,7 @@ impl RruleExpander<'_> {
             .rule
             .by_day
             .iter()
+            .filter(|item| item.ordinal.is_none())
             .map(|item| (item.weekday + 7 - wkst) % 7)
             .collect();
         if offsets.is_empty() {
@@ -855,6 +989,9 @@ impl RruleExpander<'_> {
         };
         let mut iterations = 0_i64;
         while iterations < 20_000 {
+            if !self.consume_iteration() {
+                break;
+            }
             let period_start = week_start.add_days(week.saturating_mul(period_days));
             if period_start > self.accept_end {
                 break;
@@ -894,6 +1031,9 @@ impl RruleExpander<'_> {
         }
         let mut iterations = 0_i64;
         while iterations < 12_000 {
+            if !self.consume_iteration() {
+                break;
+            }
             if cursor > self.accept_end {
                 break;
             }
@@ -930,6 +1070,9 @@ impl RruleExpander<'_> {
         }
         let mut iterations = 0_i64;
         while year <= max_year && iterations < 12_000 {
+            if !self.consume_iteration() {
+                break;
+            }
             let mut candidates = Vec::new();
             for by_day in &self.rule.by_day {
                 if let Some(ordinal) = by_day.ordinal {
@@ -978,6 +1121,9 @@ impl RruleExpander<'_> {
         }
         let mut iterations = 0_i64;
         while year <= max_year && iterations < 12_000 {
+            if !self.consume_iteration() {
+                break;
+            }
             let mut candidates: Vec<CivilDate> = months
                 .iter()
                 .filter_map(|&month| CivilDate::new(year, month, 1))

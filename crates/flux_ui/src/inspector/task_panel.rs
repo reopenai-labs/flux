@@ -194,10 +194,7 @@ fn render_task_header(
         cx,
     );
 
-    let stage_label: String = task.current_stage().map_or_else(
-        || "未开始".to_string(),
-        |stage| stage.stage_key.label().to_string(),
-    );
+    let stage_label: String = task.stage_display_label();
     let stage_color = theme.task_stage_pair(task).text;
     let stage_chip = div()
         .id("inspector-stage-chip")
@@ -437,7 +434,7 @@ fn render_task_release_button(
         .child(div().min_w_0().truncate().child(label))
         .child(
             gpui::svg()
-                .path("icons/chevron-down.svg")
+                .path("chevron-down.svg")
                 .size(px(12.0))
                 .flex_shrink_0()
                 .text_color(theme.text_muted),
@@ -456,7 +453,8 @@ fn render_task_assignee_button(
     let has_departed = task.status != TaskStatus::Done
         && task.assignees.iter().any(|name| {
             view.project_members.iter().any(|member| {
-                member.status == MemberStatus::Departed && member.name.eq_ignore_ascii_case(name)
+                member.status == MemberStatus::Departed
+                    && flux_core::member_name_eq(&member.name, name)
             })
         });
     let first_initial = task
@@ -1015,9 +1013,9 @@ fn render_task_links(
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(move |this, _event, _window, cx| {
+                                            cx.listener(move |this, _event, window, cx| {
                                                 cx.stop_propagation();
-                                                this.start_task_link_edit(index, cx);
+                                                this.start_task_link_edit(index, window, cx);
                                             }),
                                         )
                                         .child("编辑"),
@@ -1598,6 +1596,29 @@ fn render_group_state(
         theme,
         cx,
     ));
+    if let Some(err) = &view.inspector_error {
+        panel = panel.child(
+            div()
+                .pb_2()
+                .text_size(theme.font_px(11.5))
+                .text_color(theme.danger)
+                .child(err.clone()),
+        );
+    }
+
+    let visible_group_count = view
+        .visible_tasks()
+        .iter()
+        .filter(|task| task.group_id == Some(group_id))
+        .count();
+    let group_list_label = if view.filters_active() && visible_group_count != group_tasks.len() {
+        format!(
+            "组内任务（可见 {visible_group_count} / 共 {} 项）",
+            group_tasks.len()
+        )
+    } else {
+        "组内任务".to_string()
+    };
 
     // Group task list
     let mut list = div()
@@ -1619,7 +1640,7 @@ fn render_group_state(
                         .text_size(theme.font_px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_muted)
-                        .child("组内任务"),
+                        .child(group_list_label),
                 )
                 .child(
                     div()
@@ -1758,9 +1779,11 @@ fn render_multi_state(
             .assignees
             .iter()
             .filter(|name| {
-                tasks
-                    .iter()
-                    .all(|t| t.assignees.iter().any(|a| a.eq_ignore_ascii_case(name)))
+                tasks.iter().all(|t| {
+                    t.assignees
+                        .iter()
+                        .any(|a| flux_core::member_name_eq(a, name))
+                })
             })
             .cloned()
             .collect()
@@ -1961,6 +1984,15 @@ fn render_multi_state(
     panel = panel.child(selected_list);
 
     // Footer
+    if let Some(err) = &view.inspector_error {
+        panel = panel.child(
+            div()
+                .pb_2()
+                .text_size(theme.font_px(11.5))
+                .text_color(theme.danger)
+                .child(err.clone()),
+        );
+    }
     let footer = div()
         .w_full()
         .flex()

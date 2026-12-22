@@ -153,8 +153,9 @@ pub(super) fn build_pipeline_fills(
                 let left = f32_from_i64(bar_start.days_between(wait_start)) * day_width
                     + GANTT_BAR_PADDING_X
                     + SEGMENT_INSET_X;
-                let width =
-                    (f32_from_i64(calendar_days) * day_width - SEGMENT_INSET_X * 2.0).max(4.0);
+                let min_wait_w = day_width.clamp(1.0, 4.0);
+                let width = (f32_from_i64(calendar_days) * day_width - SEGMENT_INSET_X * 2.0)
+                    .max(min_wait_w);
                 let seg_abs_left = bar_left + left;
                 let clipped_left = (visible_left - seg_abs_left).max(0.0);
                 let clipped_right = (seg_abs_left + width - visible_right).max(0.0);
@@ -321,6 +322,7 @@ pub(super) fn build_pipeline_fills(
                         } else if is_active {
                             cx.stop_propagation();
                             this.dismiss_overlays(cx);
+                            this.select_task(task_id, cx);
                             window.focus(&this.focus_handle, cx);
                             this.start_stage_drag(
                                 task_id,

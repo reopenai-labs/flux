@@ -34,6 +34,9 @@ impl WorkspaceView {
         if self.is_undo_in_flight() || !self.tasks.iter().any(|task| task.id == task_id) {
             return;
         }
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         self.dismiss_inspector_transient_state(cx);
         self.set_single_selected_task(Some(task_id));
         self.sync_inspector_inputs(cx);
@@ -124,7 +127,7 @@ impl WorkspaceView {
         } else {
             assignees.push(name.to_string());
         }
-        self.queue_task_patch(
+        if self.queue_task_patch(
             task_id,
             TaskPatch {
                 assignees: Some(assignees),
@@ -132,13 +135,14 @@ impl WorkspaceView {
             },
             "修改负责人",
             cx,
-        );
-        if let Some(picker) = self.assignee_picker.as_ref() {
-            let input = picker.input.clone();
-            input.update(cx, |input, cx| input.set_value("", cx));
-        }
-        if let Some(picker) = self.assignee_picker.as_mut() {
-            picker.active_index = 0;
+        ) {
+            if let Some(picker) = self.assignee_picker.as_ref() {
+                let input = picker.input.clone();
+                input.update(cx, |input, cx| input.set_value("", cx));
+            }
+            if let Some(picker) = self.assignee_picker.as_mut() {
+                picker.active_index = 0;
+            }
         }
         cx.notify();
     }
@@ -227,7 +231,7 @@ impl WorkspaceView {
         {
             assignees.push(query.to_string());
         }
-        self.queue_task_patch(
+        if self.queue_task_patch(
             task_id,
             TaskPatch {
                 assignees: Some(assignees),
@@ -235,13 +239,14 @@ impl WorkspaceView {
             },
             "添加成员并指派",
             cx,
-        );
-        if let Some(picker) = self.assignee_picker.as_ref() {
-            let input = picker.input.clone();
-            input.update(cx, |input, cx| input.set_value("", cx));
-        }
-        if let Some(picker) = self.assignee_picker.as_mut() {
-            picker.active_index = 0;
+        ) {
+            if let Some(picker) = self.assignee_picker.as_ref() {
+                let input = picker.input.clone();
+                input.update(cx, |input, cx| input.set_value("", cx));
+            }
+            if let Some(picker) = self.assignee_picker.as_mut() {
+                picker.active_index = 0;
+            }
         }
         cx.notify();
     }
@@ -317,6 +322,10 @@ pub(crate) fn render_assignee_picker(
         .filter(|member| member.status == MemberStatus::Departed)
         .map(|member| member.name.clone())
         .collect();
+    let matched_departed = !query.is_empty()
+        && departed_names
+            .iter()
+            .any(|name| member_name_eq(name, &query));
 
     let card = div()
         .w(px(268.0))
@@ -352,6 +361,7 @@ pub(crate) fn render_assignee_picker(
                 assignees: &assignees,
                 active_index,
                 show_add_row,
+                matched_departed,
                 query: &query,
                 task_id,
             },
@@ -433,6 +443,7 @@ struct AssigneeCandidatesProps<'a> {
     assignees: &'a [String],
     active_index: usize,
     show_add_row: bool,
+    matched_departed: bool,
     query: &'a str,
     task_id: TaskId,
 }
@@ -447,9 +458,15 @@ fn render_assignee_candidates(
         assignees,
         active_index,
         show_add_row,
+        matched_departed,
         query,
         task_id,
     } = props;
+    let empty_hint = if matched_departed {
+        "该成员已离职，无法指派"
+    } else {
+        "暂无匹配的在职成员"
+    };
     div()
         .id("assignee-candidates")
         .flex()
@@ -464,7 +481,7 @@ fn render_assignee_candidates(
                     .py_2()
                     .text_size(theme.font_px(11.0))
                     .text_color(theme.text_muted)
-                    .child("暂无匹配的在职成员"),
+                    .child(empty_hint),
             )
         })
         .children(candidates.iter().enumerate().map(|(index, member)| {

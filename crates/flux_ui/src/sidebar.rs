@@ -561,7 +561,7 @@ fn format_release_countdown(
                 ReleaseTone::Overdue,
             )
         }
-        std::cmp::Ordering::Equal => (format!("{date_str} 今日发布"), ReleaseTone::Soon),
+        std::cmp::Ordering::Equal => (format!("{date_str} 今日上线"), ReleaseTone::Soon),
         std::cmp::Ordering::Greater => {
             let remaining = calendar.workdays_after(today, release_date, scope);
             let tone = if remaining <= 3 {

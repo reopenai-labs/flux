@@ -1280,9 +1280,33 @@ impl WorkspaceView {
         rollback_snapshot: Option<flux_core::Project>,
         cx: &mut Context<'_, Self>,
     ) {
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            let had_queued = !self.pending_project_updates.is_empty();
+            self.pending_project_updates.clear();
+            if let Some(snapshot) = rollback_snapshot
+                && let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id)
+            {
+                *project = snapshot;
+                self.project_meta_version = self.project_meta_version.wrapping_add(1);
+                self.bump_sidebar_version();
+                if self.selected_project_id == Some(project_id) {
+                    self.sync_inspector_inputs(cx);
+                }
+            }
+            if had_queued {
+                self.reload_projects_async(cx);
+            }
+            if self.selected_project_id == Some(project_id) {
+                self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
+            }
+            cx.notify();
+            return;
+        };
         self.project_update_in_flight = true;
+        let projects_epoch = self.next_projects_epoch();
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1295,7 +1319,9 @@ impl WorkspaceView {
                 this.project_update_in_flight = false;
                 match result {
                     Ok((_updated, list)) => {
-                        if this.pending_project_updates.is_empty() {
+                        if this.pending_project_updates.is_empty()
+                            && this.projects_epoch == projects_epoch
+                        {
                             this.projects = list;
                             this.project_meta_version = this.project_meta_version.wrapping_add(1);
                             this.bump_sidebar_version();
@@ -1359,8 +1385,16 @@ impl WorkspaceView {
         if name.is_empty() {
             return;
         }
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
+            return;
+        };
+        let members_epoch = self.next_members_epoch();
+        let draft_token = self.member_draft_token;
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1369,14 +1403,19 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) {
+                    return;
+                }
                 match result {
                     Ok(members) => {
-                        if this.selected_project_id == Some(project_id) {
+                        if this.members_epoch == members_epoch {
                             this.project_members = members;
                         }
-                        let input = this.inspector_new_member_input.clone();
-                        input.update(cx, |input, cx| input.set_value("", cx));
-                        this.inspector_adding_member = false;
+                        if this.member_draft_token == draft_token {
+                            let input = this.inspector_new_member_input.clone();
+                            input.update(cx, |input, cx| input.set_value("", cx));
+                            this.inspector_adding_member = false;
+                        }
                         this.inspector_error = None;
                         this.trigger_inspector_save_feedback(cx);
                     }
@@ -1431,6 +1470,7 @@ impl WorkspaceView {
 
     pub(crate) fn commit_member_rename(&mut self, cx: &mut Context<'_, Self>) {
         if self.task_write_in_flight_project.is_some() || !self.task_write_queue.is_empty() {
+            self.inspector_member_rename = None;
             self.inspector_error = Some("正在保存任务变更，请稍后重试".into());
             cx.notify();
             return;
@@ -1446,11 +1486,13 @@ impl WorkspaceView {
             return;
         };
         if new_name.is_empty() {
+            self.inspector_member_rename = None;
             self.inspector_error = Some("成员姓名不能为空".into());
             cx.notify();
             return;
         }
         let Some(write_guard) = self.acquire_data_write_token() else {
+            self.inspector_member_rename = None;
             self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
             cx.notify();
             return;
@@ -1458,6 +1500,7 @@ impl WorkspaceView {
         let Some(rename) = self.inspector_member_rename.take() else {
             return;
         };
+        let members_epoch = self.next_members_epoch();
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
             let _guard = write_guard;
@@ -1473,7 +1516,9 @@ impl WorkspaceView {
                 if this.selected_project_id == Some(project_id) {
                     match result {
                         Ok(members) => {
-                            this.project_members = members;
+                            if this.members_epoch == members_epoch {
+                                this.project_members = members;
+                            }
                             this.clear_undo_stack();
                             this.resync_tasks_preserving_view(project_id, cx);
                             this.inspector_error = None;
@@ -1500,8 +1545,15 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        let Some(write_guard) = self.acquire_data_write_token() else {
+            self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
+            return;
+        };
+        let members_epoch = self.next_members_epoch();
         let project_repo = self.project_repo.clone();
         cx.spawn(async move |this, cx| {
+            let _guard = write_guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1513,7 +1565,9 @@ impl WorkspaceView {
                 if this.selected_project_id == Some(project_id) {
                     match result {
                         Ok(members) => {
-                            this.project_members = members;
+                            if this.members_epoch == members_epoch {
+                                this.project_members = members;
+                            }
                             this.inspector_error = None;
                             this.trigger_inspector_save_feedback(cx);
                         }
@@ -2235,8 +2289,7 @@ impl WorkspaceView {
             }
             links.push(link);
         }
-        self.reset_task_link_draft(cx);
-        self.queue_task_patch(
+        if self.queue_task_patch(
             task_id,
             TaskPatch {
                 links: Some(links),
@@ -2244,10 +2297,17 @@ impl WorkspaceView {
             },
             "编辑关联单据",
             cx,
-        );
+        ) {
+            self.reset_task_link_draft(cx);
+        }
     }
 
-    pub(crate) fn start_task_link_edit(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+    pub(crate) fn start_task_link_edit(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let Some(task_id) = self.selected_task_id else {
             return;
         };
@@ -2271,6 +2331,8 @@ impl WorkspaceView {
         self.inspector_adding_link = true;
         self.inspector_link_custom_mode = true;
         self.inspector_link_error = None;
+        let focus = self.inspector_link_title_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -2545,7 +2607,17 @@ impl WorkspaceView {
         workdays: bool,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        let before = self.slices_for_tasks(ids);
+        let active_ids: Vec<TaskId> = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.tasks
+                    .iter()
+                    .find(|task| task.id == *id)
+                    .is_some_and(|task| task.status != flux_core::TaskStatus::Done)
+            })
+            .collect();
+        let before = self.slices_for_tasks(&active_ids);
         let mut after = Vec::with_capacity(before.len());
         for slice in &before {
             let Some(task) = self.tasks.iter().find(|task| task.id == slice.task_id) else {
@@ -2634,44 +2706,28 @@ impl WorkspaceView {
         if before.is_empty() || before == after {
             return false;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+        if self.is_undo_in_flight() {
+            self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
             cx.notify();
             return false;
-        };
+        }
+        if after
+            .iter()
+            .any(|slice| self.deleting_task_ids.contains(&slice.task_id))
+        {
+            return false;
+        }
+        let _ = self.next_tasks_epoch();
         self.apply_field_slices_locally(&after, cx);
-        let task_repo = self.task_repo.clone();
-        let after_bg = after.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { task_repo.apply_batch_task_fields(project_id, &after_bg) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) {
-                    return;
-                }
-                match result {
-                    Ok(_) => {
-                        this.push_undo(
-                            label,
-                            crate::workspace::UndoOp::BatchTaskFields { before, after },
-                        );
-                        this.status_message = None;
-                        this.refresh_project_members_for(project_id, cx);
-                        this.trigger_inspector_save_feedback(cx);
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to apply batch task changes");
-                        this.status_message = Some("批量更新失败，请重试".into());
-                        this.resync_tasks_preserving_view(project_id, cx);
-                    }
-                }
-                cx.notify();
+        self.task_write_queue
+            .push_back(crate::workspace::TaskWriteOp::BatchFields {
+                project_id,
+                before,
+                after,
+                undo_label: label,
             });
-        })
-        .detach();
+        self.status_message = None;
+        self.pump_write_queue(cx);
         cx.notify();
         true
     }

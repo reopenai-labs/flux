@@ -837,7 +837,7 @@ pub struct WorkspaceView {
     pub(crate) hovered_stage: Option<(TaskId, StageId)>,
     pub(crate) hovered_wait_stage: Option<(TaskId, StageId)>,
     pub(crate) hovered_expected_stage: Option<(TaskId, StageId)>,
-    pub(crate) hovered_release_id: Option<ProjectReleaseId>,
+    pub(crate) hovered_release_ids: Vec<ProjectReleaseId>,
     pub(crate) hovered_release_date: Option<CivilDate>,
     pub(crate) col_widths: [f32; 8],
     pub(crate) col_visible: [bool; 8],
@@ -865,7 +865,8 @@ pub struct WorkspaceView {
     pub(crate) calendar_adding: bool,
     pub(crate) calendar_form_error: Option<String>,
     pub(crate) calendar_syncing: bool,
-    pub(crate) calendar_resync_pending: bool,
+    pub(crate) calendar_resync_pending: Option<bool>,
+    pub(crate) calendar_sync_epoch: u64,
     pub(crate) config: AppConfig,
     pub(crate) settings_open: bool,
     pub(crate) settings_tab: SettingsTab,
@@ -884,6 +885,10 @@ pub struct WorkspaceView {
     config_dirty: bool,
     state_save_gen: u64,
     pub(crate) config_save_gen: u64,
+    state_persist_lock: Arc<std::sync::Mutex<()>>,
+    config_persist_lock: Arc<std::sync::Mutex<()>>,
+    state_latest_gen: Arc<std::sync::atomic::AtomicU64>,
+    config_latest_gen: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) calendar_sync_version: u64,
     pub(crate) calendar_render_cache: Option<CalendarRenderCache>,
     pub(crate) derived_gantt_cache: Option<DerivedGanttCache>,
@@ -896,13 +901,16 @@ pub struct WorkspaceView {
     active_cell_edit: Option<ActiveCellEdit>,
     group_name_edit: Option<GroupNameEditState>,
     tasks_epoch: u64,
+    pub(crate) projects_epoch: u64,
     calendar_epoch: u64,
-    members_epoch: u64,
+    pub(crate) members_epoch: u64,
     releases_epoch: u64,
+    pub(crate) member_draft_token: u64,
     pub(crate) tasks_version: u64,
     pub(crate) sidebar_version: u64,
     pub(crate) stage_popover_state: StagePopoverState,
     pub(crate) pending_stage_tasks: HashSet<TaskId>,
+    pub(crate) deleting_task_ids: HashSet<TaskId>,
     pub(crate) task_write_queue: VecDeque<task_queue::TaskWriteOp>,
     pub(crate) task_write_in_flight_project: Option<ProjectId>,
     pending_data_writes: Arc<AtomicUsize>,
@@ -1021,6 +1029,7 @@ mod render;
 mod stages;
 mod table;
 mod task_queue;
+pub(crate) use task_queue::TaskWriteOp;
 mod tasks;
 mod undo;
 pub(crate) use undo::UndoOp;
@@ -1071,7 +1080,7 @@ fn estimate_text_width(text: &str) -> f32 {
     let mut width = 0.0_f32;
     for ch in text.chars() {
         if ch.is_ascii() {
-            width += 7.6;
+            width += 6.5;
         } else {
             width += 13.0;
         }

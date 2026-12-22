@@ -57,7 +57,14 @@ pub(crate) fn render_releases_panel(
     let next_release_id = upcoming_release(releases, today).map(|r| r.id);
 
     let mut upcoming: Vec<&ProjectRelease> = releases.iter().filter(|r| !r.released).collect();
-    upcoming.sort_by_key(|r| (r.release_date.is_none(), r.release_date, r.id));
+    upcoming.sort_by_key(|r| {
+        let bucket = match r.release_date {
+            Some(d) if d >= today => 0_u8,
+            Some(_) => 1_u8,
+            None => 2_u8,
+        };
+        (bucket, r.release_date, r.id)
+    });
 
     let mut shipped: Vec<&ProjectRelease> = releases.iter().filter(|r| r.released).collect();
     shipped.sort_by(|a, b| {
@@ -612,7 +619,7 @@ fn render_release_card(
                     this.request_publish_release(release_id, window, cx);
                 }),
             )
-            .child("发布")
+            .child("上线")
     };
 
     let delete_btn = div()

@@ -169,21 +169,21 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn set_hovered_release(
+    pub(crate) fn set_hovered_releases(
         &mut self,
-        release_id: Option<flux_core::ProjectReleaseId>,
+        release_ids: Vec<flux_core::ProjectReleaseId>,
         date: Option<CivilDate>,
         hovered: bool,
         cx: &mut Context<'_, Self>,
     ) {
         if hovered {
-            if self.hovered_release_id != release_id || self.hovered_release_date != date {
-                self.hovered_release_id = release_id;
+            if self.hovered_release_ids != release_ids || self.hovered_release_date != date {
+                self.hovered_release_ids = release_ids;
                 self.hovered_release_date = date;
                 cx.notify();
             }
-        } else if self.hovered_release_id == release_id && self.hovered_release_date == date {
-            self.hovered_release_id = None;
+        } else if self.hovered_release_ids == release_ids && self.hovered_release_date == date {
+            self.hovered_release_ids.clear();
             self.hovered_release_date = None;
             cx.notify();
         }
@@ -489,7 +489,11 @@ impl WorkspaceView {
         }
     }
 
-    fn on_timeline_viewport_moved(&mut self, scroll_left: f32, cx: &mut Context<'_, Self>) {
+    pub(super) fn on_timeline_viewport_moved(
+        &mut self,
+        scroll_left: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
         let today = CivilDate::today();
         let (view_start, view_end) = self.timeline_viewport_date_range(today, scroll_left);
         // Day-boundary caching: skip all historical filtering/sorting when scrolling within the same day window.
@@ -618,6 +622,9 @@ impl WorkspaceView {
         start_x: f32,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
             return;
         };
@@ -682,6 +689,9 @@ impl WorkspaceView {
             Some(min_s) => CivilDate::today().max(original_start).max(min_s),
             None => CivilDate::today().max(original_start),
         };
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
 
         self.clear_all_popovers();
         self.selected_group_id = None;
@@ -714,7 +724,21 @@ impl WorkspaceView {
         // Release any active pointer drag if the mouse button was released outside
         // the window (e.g. Cmd+Tab or moving off-screen).
         if self.active_drag.is_some() && !event.dragging() {
-            self.active_drag = None;
+            if let Some(drag) = self.active_drag.take() {
+                match drag {
+                    super::ActiveDrag::SidebarResize { .. }
+                    | super::ActiveDrag::SplitResize { .. }
+                    | super::ActiveDrag::InspectorResize { .. }
+                    | super::ActiveDrag::InspectorDescHeightResize { .. }
+                    | super::ActiveDrag::ColumnResize(_) => {
+                        self.persist_ui_state(cx);
+                    }
+                    super::ActiveDrag::TransparencySlider => {
+                        self.persist_config(cx);
+                    }
+                    _ => {}
+                }
+            }
             cx.notify();
             return;
         }
@@ -809,7 +833,8 @@ impl WorkspaceView {
             return;
         }
         if let Some(mut drag) = self.expected_marker_drag() {
-            let delta_days = ((current_x - drag.start_x) / self.day_width()).round() as i64;
+            let delta_days =
+                ((current_x - drag.start_x) / self.day_width().max(1.0)).round() as i64;
             let timeline_start = drag.timeline_start;
             let max_date = drag.max_date;
             let raw_date = drag
@@ -1012,6 +1037,7 @@ impl WorkspaceView {
         if let Some(drag) = self.take_expected_marker_drag() {
             if drag.current_date != drag.original_date {
                 if !self.selected_task_ids.contains(&drag.task_id) {
+                    let _ = self.flush_inspector_drafts(cx);
                     self.set_single_selected_task(Some(drag.task_id));
                     self.sync_inspector_inputs(cx);
                 }

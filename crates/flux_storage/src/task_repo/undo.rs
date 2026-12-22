@@ -122,6 +122,10 @@ impl TaskRepository {
                 .collect::<Result<_, _>>()?;
             for id in existing {
                 if !keep.contains(&id) {
+                    tx.execute(
+                        "UPDATE gantt_tasks SET group_id = NULL WHERE project_id = ?1 AND group_id = ?2",
+                        params![project_id.as_i64(), id],
+                    )?;
                     tx.execute("DELETE FROM task_groups WHERE id = ?1", params![id])?;
                 }
             }
@@ -317,6 +321,25 @@ fn validate_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<()
                 "group {} does not belong to project {}",
                 group_id.as_i64(),
                 task.project_id.as_i64()
+            )));
+        }
+    }
+    let mut seen_stage_keys = HashSet::with_capacity(task.stages.len());
+    for stage in &task.stages {
+        if !seen_stage_keys.insert(stage.stage_key) {
+            return Err(StorageError::InvalidData(format!(
+                "duplicate stage {:?} in task {} snapshot",
+                stage.stage_key,
+                task.id.as_i64()
+            )));
+        }
+        if let (Some(started), Some(completed)) = (stage.started_at, stage.completed_at)
+            && completed < started
+        {
+            return Err(StorageError::InvalidData(format!(
+                "stage {} completed_at precedes started_at in task {} snapshot",
+                stage.id.as_i64(),
+                task.id.as_i64()
             )));
         }
     }

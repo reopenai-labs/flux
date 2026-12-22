@@ -2,7 +2,6 @@ mod ics;
 
 use std::io::Read;
 use std::net::ToSocketAddrs as _;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use flux_config::{CalendarSubscription, CalendarSubscriptionRole};
@@ -64,18 +63,6 @@ impl CalendarError {
 const MAX_ICS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_REDIRECTS: usize = 5;
 
-fn http_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .user_agent("Flux Calendar/0.1")
-            .build()
-    })
-}
-
 /// Validates a user-entered calendar subscription source (HTTP(S)/webcal URL,
 /// `file://` URI, or local `.ics` file path).
 pub fn validate_subscription_url(source: &str) -> Result<(), String> {
@@ -133,13 +120,21 @@ fn validate_local_ics_extension(path: &str) -> Result<(), CalendarError> {
 fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64 // CGNAT 100.64.0.0/10
+                || a == 0 // 0.0.0.0/8 "this network"
+                || (a == 100 && (b & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+                || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+                || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+                || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+                || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3
+                || a >= 240 // 240.0.0.0/4 reserved
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
@@ -151,6 +146,8 @@ fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
                 || v6.is_multicast()
                 || (segments[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
                 || (segments[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32 documentation
+                || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0) // 100::/64 discard
         }
     }
 }
@@ -168,7 +165,7 @@ fn extract_host_and_port(url: &str) -> Result<(String, u16), CalendarError> {
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return Err(CalendarError::InvalidFormat("invalid URL authority".into()));
     }
     if let Some(bracketed) = authority.strip_prefix('[') {
@@ -198,7 +195,7 @@ fn extract_host_and_port(url: &str) -> Result<(String, u16), CalendarError> {
     }
 }
 
-fn validate_remote_hop(url: &str) -> Result<(), CalendarError> {
+fn validate_remote_hop(url: &str) -> Result<Vec<std::net::SocketAddr>, CalendarError> {
     flux_core::validate_external_url(url)
         .map_err(|err| CalendarError::InvalidFormat(err.to_string()))?;
     let (host, port) = extract_host_and_port(url)?;
@@ -220,30 +217,35 @@ fn validate_remote_hop(url: &str) -> Result<(), CalendarError> {
                 "refusing to fetch calendar from private or loopback IP".into(),
             ));
         }
-        return Ok(());
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
     let addrs = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|err| CalendarError::Network(err.to_string()))?;
-    let mut resolved_any = false;
+    let mut validated = Vec::new();
     for addr in addrs {
-        resolved_any = true;
         if is_disallowed_ip(addr.ip()) {
             return Err(CalendarError::Network(
                 "refusing to fetch calendar resolving to private or loopback IP".into(),
             ));
         }
+        validated.push(addr);
     }
-    if !resolved_any {
+    if validated.is_empty() {
         return Err(CalendarError::Network(
             "failed to resolve calendar host".into(),
         ));
     }
-    Ok(())
+    Ok(validated)
 }
 
 fn resolve_redirect_url(base: &str, location: &str) -> Result<String, CalendarError> {
     let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(CalendarError::InvalidFormat(
+            "invalid redirect Location header".into(),
+        ));
+    }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return Ok(trimmed.to_string());
@@ -266,7 +268,19 @@ fn resolve_redirect_url(base: &str, location: &str) -> Result<String, CalendarEr
     if trimmed.starts_with('/') {
         return Ok(format!("{origin}{trimmed}"));
     }
-    let base_path = &after_scheme[authority_end..];
+    if trimmed.starts_with('?') {
+        let before_query = base.split(['?', '#']).next().unwrap_or(base);
+        return Ok(format!("{before_query}{trimmed}"));
+    }
+    if trimmed.starts_with('#') {
+        let before_fragment = base.split('#').next().unwrap_or(base);
+        return Ok(format!("{before_fragment}{trimmed}"));
+    }
+    let base_path_and_rest = &after_scheme[authority_end..];
+    let base_path = base_path_and_rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(base_path_and_rest);
     let dir = match base_path.rfind('/') {
         Some(idx) => &base_path[..=idx],
         None => "/",
@@ -274,11 +288,21 @@ fn resolve_redirect_url(base: &str, location: &str) -> Result<String, CalendarEr
     Ok(format!("{origin}{dir}{trimmed}"))
 }
 
+fn pinned_http_agent(addrs: Vec<std::net::SocketAddr>) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .user_agent("Flux Calendar/0.1")
+        .resolver(move |_netloc: &str| Ok(addrs.clone()))
+        .build()
+}
+
 fn fetch_http_with_safe_redirects(initial_url: &str) -> Result<Vec<u8>, CalendarError> {
     let mut current = initial_url.to_string();
     for _ in 0..=MAX_HTTP_REDIRECTS {
-        validate_remote_hop(&current)?;
-        let response = http_agent()
+        let pinned_addrs = validate_remote_hop(&current)?;
+        let response = pinned_http_agent(pinned_addrs)
             .get(&current)
             .call()
             .map_err(|err| classify_ureq_error(&err))?;
@@ -390,8 +414,8 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     } else {
         trimmed.to_string()
     };
-    let file = open_regular_file(&path)?;
     validate_local_ics_extension(&path)?;
+    let file = open_regular_file(&path)?;
     let bytes = read_limited(file, true)?;
     String::from_utf8(bytes)
         .map_err(|err| CalendarError::InvalidFormat(format!("{path}: invalid UTF-8: {err}")))
@@ -704,7 +728,7 @@ END:VCALENDAR\n";
     #[test]
     fn rejects_fifo_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
-        let fifo_path = temp.path().join("calendar.fifo");
+        let fifo_path = temp.path().join("calendar.ics");
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo_path)
             .status()?;
@@ -713,5 +737,34 @@ END:VCALENDAR\n";
             .expect_err("FIFO must be rejected without blocking");
         assert!(matches!(err, super::CalendarError::Io(_)));
         Ok(())
+    }
+
+    #[test]
+    fn resolves_query_and_fragment_redirects_preserving_path() {
+        let query =
+            super::resolve_redirect_url("https://example.com/cal/feed.ics?old=1", "?token=2")
+                .expect("query redirect");
+        assert_eq!(query, "https://example.com/cal/feed.ics?token=2");
+
+        let frag = super::resolve_redirect_url("https://example.com/cal/feed.ics?a=1#old", "#sec")
+            .expect("fragment redirect");
+        assert_eq!(frag, "https://example.com/cal/feed.ics?a=1#sec");
+
+        assert!(
+            super::resolve_redirect_url("https://example.com/cal/feed.ics", "bad\r\nheader")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_ips_and_backslash_authority() {
+        assert!(super::is_disallowed_ip("0.1.2.3".parse().expect("ip")));
+        assert!(super::is_disallowed_ip("100.64.0.1".parse().expect("ip")));
+        assert!(super::is_disallowed_ip("198.51.100.1".parse().expect("ip")));
+        assert!(super::is_disallowed_ip("2001:db8::1".parse().expect("ip")));
+        assert!(!super::is_disallowed_ip(
+            "93.184.216.34".parse().expect("ip")
+        ));
+        assert!(super::extract_host_and_port("https://example.com\\@evil.com/a.ics").is_err());
     }
 }

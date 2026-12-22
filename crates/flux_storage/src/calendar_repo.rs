@@ -4,7 +4,7 @@ use flux_core::{
     CalendarEventRange, CalendarEventRole, CivilDate, OverrideEffect, ProjectId, TaskId,
     WorkdayOverride,
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::{Database, StorageError};
 
@@ -205,6 +205,9 @@ impl CalendarRepository {
             (end, start)
         };
         self.db.with_transaction(|tx| {
+            if let (Some(pid), Some(tid)) = (project_id, task_id) {
+                validate_override_task_owner(tx, pid, tid)?;
+            }
             tx.execute(
                 "INSERT INTO workday_overrides
                  (scope, project_id, task_id, start_date, end_date, effect, note)
@@ -241,6 +244,28 @@ impl CalendarRepository {
     }
 }
 
+fn validate_override_task_owner(
+    conn: &rusqlite::Connection,
+    project_id: ProjectId,
+    task_id: TaskId,
+) -> Result<(), StorageError> {
+    let owner: Option<i64> = conn
+        .query_row(
+            "SELECT project_id FROM gantt_tasks WHERE id = ?1",
+            params![task_id.as_i64()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if owner != Some(project_id.as_i64()) {
+        return Err(StorageError::InvalidData(format!(
+            "task {} does not belong to project {}",
+            task_id.as_i64(),
+            project_id.as_i64()
+        )));
+    }
+    Ok(())
+}
+
 fn override_scope_columns(
     project_id: Option<ProjectId>,
     task_id: Option<TaskId>,
@@ -260,6 +285,9 @@ pub(crate) fn write_override_row(
     item: &WorkdayOverride,
 ) -> Result<(), StorageError> {
     let (scope, project_id, task_id) = override_scope_columns(item.project_id, item.task_id)?;
+    if let (Some(pid), Some(tid)) = (item.project_id, item.task_id) {
+        validate_override_task_owner(conn, pid, tid)?;
+    }
     let (start, end) = if item.start <= item.end {
         (item.start, item.end)
     } else {
@@ -529,6 +557,66 @@ mod tests {
         );
         repo.restore_override(&original)?;
         assert_eq!(repo.load_overrides()?, vec![original]);
+        Ok(())
+    }
+
+    #[test]
+    fn task_override_rejects_cross_project_task_in_repo_and_trigger()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{ProjectRepository, StorageError, TaskRepository};
+        use flux_core::{NewProject, NewTask, PROJECT_COLORS, TaskPriority, TaskStatus};
+        use rusqlite::params;
+
+        let db = Database::open_in_memory()?;
+        let project_repo = ProjectRepository::new(db.clone());
+        let task_repo = TaskRepository::new(db.clone());
+        let calendar_repo = CalendarRepository::new(db.clone());
+
+        let p1 = project_repo.create(&NewProject {
+            name: "P1".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[0],
+            current_version: String::new(),
+        })?;
+        let p2 = project_repo.create(&NewProject {
+            name: "P2".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[1],
+            current_version: String::new(),
+        })?;
+        let t1 = task_repo.create(&NewTask {
+            project_id: p1.id,
+            title: "T1".into(),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            release_id: None,
+            start_date: day("2026-05-01"),
+            end_date: day("2026-05-05"),
+            status: TaskStatus::default(),
+        })?;
+
+        // Application-level validation rejects mismatched project_id/task_id.
+        let err = calendar_repo.add_override(
+            Some(p2.id),
+            Some(t1.id),
+            day("2026-05-02"),
+            day("2026-05-02"),
+            OverrideEffect::Work,
+            "cross-project",
+        );
+        assert!(matches!(err, Err(StorageError::InvalidData(_))));
+
+        // Direct SQL INSERT is also rejected by migration 020 trigger.
+        let trigger_res = db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO workday_overrides
+                 (scope, project_id, task_id, start_date, end_date, effect, note)
+                 VALUES ('task', ?1, ?2, '2026-05-02', '2026-05-02', 'work', 'raw')",
+                params![p2.id.as_i64(), t1.id.as_i64()],
+            )?;
+            Ok(())
+        });
+        assert!(trigger_res.is_err());
         Ok(())
     }
 }
