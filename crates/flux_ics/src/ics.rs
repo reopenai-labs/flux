@@ -4,6 +4,9 @@ use flux_core::CivilDate;
 
 use crate::CalendarError;
 
+/// Global upper bound on expanded occurrences returned by a single `parse_ics` call.
+const MAX_TOTAL_OCCURRENCES: usize = 50_000;
+
 /// One expanded calendar event occurrence (inclusive date range).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalendarOccurrence {
@@ -18,6 +21,7 @@ pub struct CalendarOccurrence {
 
 /// Parses an iCalendar document and expands all event recurrences overlapping
 /// the `[window_start, window_end]` date window.
+#[allow(clippy::too_many_lines)]
 pub fn parse_ics(
     text: &str,
     window_start: CivilDate,
@@ -59,7 +63,7 @@ pub fn parse_ics(
     }
 
     let mut occurrences = Vec::new();
-    for event in &events {
+    'events: for event in &events {
         if event.recurrence_id.is_some() || event.cancelled {
             continue;
         }
@@ -68,6 +72,9 @@ pub fn parse_ics(
         starts.sort_unstable();
         starts.dedup();
         for start in starts {
+            if occurrences.len() >= MAX_TOTAL_OCCURRENCES {
+                break 'events;
+            }
             if event.exdates.contains(&start) {
                 continue;
             }
@@ -90,6 +97,9 @@ pub fn parse_ics(
     }
 
     for ((uid, _original_day), event) in &overrides {
+        if occurrences.len() >= MAX_TOTAL_OCCURRENCES {
+            break;
+        }
         let start = event.dtstart;
         let end = start.add_days(event.end_offset);
         if end < window_start || start > window_end {
@@ -512,40 +522,30 @@ fn fallback_event_uid(
     summary: &str,
     block: &[Prop],
 ) -> String {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-    fn feed_bytes(hash: &mut u64, bytes: &[u8]) {
-        for &byte in bytes {
-            *hash ^= u64::from(byte);
-            *hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-
-    let mut hash = FNV_OFFSET_BASIS;
-    feed_bytes(&mut hash, &dtstart.to_epoch_days().to_le_bytes());
-    feed_bytes(&mut hash, b"\0");
-    feed_bytes(&mut hash, &end_offset.to_le_bytes());
-    feed_bytes(&mut hash, b"\0");
-    feed_bytes(&mut hash, summary.as_bytes());
-    feed_bytes(&mut hash, b"\0");
+    let mut hash = flux_core::FNV1A_64_OFFSET_BASIS;
+    hash = flux_core::fnv1a_64_feed(hash, &dtstart.to_epoch_days().to_le_bytes());
+    hash = flux_core::fnv1a_64_feed(hash, b"\0");
+    hash = flux_core::fnv1a_64_feed(hash, &end_offset.to_le_bytes());
+    hash = flux_core::fnv1a_64_feed(hash, b"\0");
+    hash = flux_core::fnv1a_64_feed(hash, summary.as_bytes());
+    hash = flux_core::fnv1a_64_feed(hash, b"\0");
     for (name, params, value) in block {
-        feed_bytes(&mut hash, name.trim().as_bytes());
-        feed_bytes(&mut hash, b";");
+        hash = flux_core::fnv1a_64_feed(hash, name.trim().as_bytes());
+        hash = flux_core::fnv1a_64_feed(hash, b";");
         let mut sorted_params: Vec<(&str, &str)> = params
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         sorted_params.sort_unstable();
         for (k, v) in sorted_params {
-            feed_bytes(&mut hash, k.as_bytes());
-            feed_bytes(&mut hash, b"=");
-            feed_bytes(&mut hash, v.trim().as_bytes());
-            feed_bytes(&mut hash, b";");
+            hash = flux_core::fnv1a_64_feed(hash, k.as_bytes());
+            hash = flux_core::fnv1a_64_feed(hash, b"=");
+            hash = flux_core::fnv1a_64_feed(hash, v.trim().as_bytes());
+            hash = flux_core::fnv1a_64_feed(hash, b";");
         }
-        feed_bytes(&mut hash, b":");
-        feed_bytes(&mut hash, value.trim().as_bytes());
-        feed_bytes(&mut hash, b"\n");
+        hash = flux_core::fnv1a_64_feed(hash, b":");
+        hash = flux_core::fnv1a_64_feed(hash, value.trim().as_bytes());
+        hash = flux_core::fnv1a_64_feed(hash, b"\n");
     }
     format!("flux-{hash:016x}")
 }
@@ -598,9 +598,23 @@ struct RRule {
     interval: i64,
     count: Option<i64>,
     until: Option<CivilDate>,
+    wkst: u8,
     by_month: Vec<u8>,
     by_month_day: Vec<i32>,
     by_day: Vec<ByDay>,
+}
+
+fn parse_weekday_code(code: &str) -> Option<u8> {
+    match code {
+        "MO" => Some(0),
+        "TU" => Some(1),
+        "WE" => Some(2),
+        "TH" => Some(3),
+        "FR" => Some(4),
+        "SA" => Some(5),
+        "SU" => Some(6),
+        _ => None,
+    }
 }
 
 fn parse_rrule(raw: &str) -> Option<RRule> {
@@ -608,6 +622,7 @@ fn parse_rrule(raw: &str) -> Option<RRule> {
     let mut interval = 1_i64;
     let mut count = None;
     let mut until = None;
+    let mut wkst = 0_u8;
     let mut by_month = Vec::new();
     let mut by_month_day = Vec::new();
     let mut by_day = Vec::new();
@@ -630,6 +645,11 @@ fn parse_rrule(raw: &str) -> Option<RRule> {
             "INTERVAL" => interval = value.parse().ok().map_or(1, |v: i64| v.clamp(1, 10_000)),
             "COUNT" => count = value.parse().ok(),
             "UNTIL" => until = parse_date_token(&value),
+            "WKST" => {
+                if let Some(day) = parse_weekday_code(&value) {
+                    wkst = day;
+                }
+            }
             "BYMONTH" => {
                 for token in value.split(',') {
                     if let Ok(month) = token.parse::<u8>()
@@ -666,6 +686,7 @@ fn parse_rrule(raw: &str) -> Option<RRule> {
         interval,
         count,
         until,
+        wkst,
         by_month,
         by_month_day,
         by_day,
@@ -807,15 +828,20 @@ impl RruleExpander<'_> {
     }
 
     fn expand_weekly(&mut self) {
-        let mut weekdays: Vec<u8> = self.rule.by_day.iter().map(|item| item.weekday).collect();
-        if weekdays.is_empty() {
-            weekdays.push(self.dtstart.weekday_monday_zero());
+        let wkst = self.rule.wkst;
+        let mut offsets: Vec<u8> = self
+            .rule
+            .by_day
+            .iter()
+            .map(|item| (item.weekday + 7 - wkst) % 7)
+            .collect();
+        if offsets.is_empty() {
+            offsets.push((self.dtstart.weekday_monday_zero() + 7 - wkst) % 7);
         }
-        weekdays.sort_unstable();
-        weekdays.dedup();
-        let week_start = self
-            .dtstart
-            .add_days(-i64::from(self.dtstart.weekday_monday_zero()));
+        offsets.sort_unstable();
+        offsets.dedup();
+        let dtstart_offset = i64::from((self.dtstart.weekday_monday_zero() + 7 - wkst) % 7);
+        let week_start = self.dtstart.add_days(-dtstart_offset);
         let period_days = 7_i64.saturating_mul(self.rule.interval);
         let mut week = if self.rule.count.is_none() && week_start < self.accept_start {
             let diff = week_start.days_between(self.accept_start);
@@ -833,10 +859,15 @@ impl RruleExpander<'_> {
             if period_start > self.accept_end {
                 break;
             }
-            for &weekday in &weekdays {
-                let candidate = period_start.add_days(i64::from(weekday));
+            for &offset in &offsets {
+                let candidate = period_start.add_days(i64::from(offset));
                 if !self.rule.by_month.is_empty()
                     && !self.rule.by_month.contains(&candidate.month())
+                {
+                    continue;
+                }
+                if !self.rule.by_month_day.is_empty()
+                    && !matches_month_day(&self.rule.by_month_day, candidate)
                 {
                     continue;
                 }
@@ -897,7 +928,8 @@ impl RruleExpander<'_> {
             let steps = (self.accept_start.year() - year) / step;
             year = year.saturating_add(steps.saturating_mul(step));
         }
-        while year <= max_year {
+        let mut iterations = 0_i64;
+        while year <= max_year && iterations < 12_000 {
             let mut candidates = Vec::new();
             for by_day in &self.rule.by_day {
                 if let Some(ordinal) = by_day.ordinal {
@@ -917,12 +949,17 @@ impl RruleExpander<'_> {
                 }
             }
             candidates.sort_unstable();
+            candidates.dedup();
             for candidate in candidates {
                 if self.consider(candidate) {
                     return;
                 }
             }
-            year = year.saturating_add(step);
+            let Some(next_year) = year.checked_add(step) else {
+                break;
+            };
+            year = next_year;
+            iterations += 1;
         }
     }
 
@@ -939,20 +976,27 @@ impl RruleExpander<'_> {
             let steps = (self.accept_start.year() - year) / step;
             year = year.saturating_add(steps.saturating_mul(step));
         }
-        while year <= max_year {
-            let candidates: Vec<CivilDate> = months
+        let mut iterations = 0_i64;
+        while year <= max_year && iterations < 12_000 {
+            let mut candidates: Vec<CivilDate> = months
                 .iter()
                 .filter_map(|&month| CivilDate::new(year, month, 1))
                 .flat_map(|month_start| {
                     month_candidates(self.rule, month_start, Some(self.dtstart.day()))
                 })
                 .collect();
+            candidates.sort_unstable();
+            candidates.dedup();
             for candidate in candidates {
                 if self.consider(candidate) {
                     return;
                 }
             }
-            year = year.saturating_add(step);
+            let Some(next_year) = year.checked_add(step) else {
+                break;
+            };
+            year = next_year;
+            iterations += 1;
         }
     }
 }

@@ -35,6 +35,7 @@ pub fn migrations() -> Migrations<'static> {
             include_str!("migrations/018_release_driven_model.sql"),
             backfill_release_driven_model,
         ),
+        M::up(include_str!("migrations/019_release_id_index.sql")),
     ])
 }
 
@@ -64,33 +65,49 @@ fn backfill_release_driven_model(tx: &Transaction<'_>) -> HookResult {
         collected
     };
 
-    // Assign each task to the existing release covering its legacy expected_launch_date:
-    // exact same date first (unreleased before released), otherwise the earliest existing
-    // release with release_date > expected_launch_date. Never create new releases.
-    let mut find_covering_release = tx.prepare(
-        "SELECT id FROM project_releases
-         WHERE project_id = ?1
-           AND release_date IS NOT NULL
-           AND release_date >= ?2
-         ORDER BY release_date ASC, released ASC, id ASC
-         LIMIT 1",
-    )?;
-    let mut bind_task = tx.prepare("UPDATE gantt_tasks SET release_id = ?1 WHERE id = ?2")?;
-
-    for (task_id, project_id, raw_date) in legacy_tasks {
-        let Some(date) = CivilDate::parse_iso(raw_date.trim()) else {
-            continue;
-        };
-        let date_iso = date.format_iso();
-        let matched_id: Option<i64> = match find_covering_release
-            .query_row(rusqlite::params![project_id, &date_iso], |row| row.get(0))
+    if !legacy_tasks.is_empty() {
+        // Preload dated releases grouped by project_id in canonical order
+        // (release_date ASC, released ASC, id ASC) so each task matches via
+        // binary search without N+1 SQL queries.
+        let mut releases_by_project: std::collections::HashMap<i64, Vec<(String, i64)>> =
+            std::collections::HashMap::new();
         {
-            Ok(id) => Some(id),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(err) => return Err(err.into()),
-        };
-        if let Some(release_id) = matched_id {
-            bind_task.execute(rusqlite::params![release_id, task_id])?;
+            let mut stmt = tx.prepare(
+                "SELECT project_id, release_date, id
+                 FROM project_releases
+                 WHERE release_date IS NOT NULL
+                 ORDER BY project_id ASC, release_date ASC, released ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (project_id, release_date, release_id) = row?;
+                releases_by_project
+                    .entry(project_id)
+                    .or_default()
+                    .push((release_date, release_id));
+            }
+        }
+
+        let mut bind_task = tx.prepare("UPDATE gantt_tasks SET release_id = ?1 WHERE id = ?2")?;
+        for (task_id, project_id, raw_date) in legacy_tasks {
+            let Some(date) = CivilDate::parse_iso(raw_date.trim()) else {
+                continue;
+            };
+            let Some(project_releases) = releases_by_project.get(&project_id) else {
+                continue;
+            };
+            let date_iso = date.format_iso();
+            let pos = project_releases
+                .partition_point(|(release_date, _)| release_date.as_str() < date_iso.as_str());
+            if let Some((_, release_id)) = project_releases.get(pos) {
+                bind_task.execute(rusqlite::params![release_id, task_id])?;
+            }
         }
     }
 

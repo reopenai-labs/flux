@@ -24,7 +24,10 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), ConfigErr
         .unwrap_or("flux");
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let temp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let temp_path = parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
 
     let write_result = (|| -> Result<(), ConfigError> {
         let mut options = fs::OpenOptions::new();

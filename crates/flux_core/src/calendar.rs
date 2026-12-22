@@ -341,11 +341,14 @@ impl WorkCalendar {
                     OverrideEffect::Rest => KindRef::ManualRest(manual.display_name()),
                 };
             }
+            // When multiple subscriptions define events on the same day, resolve
+            // deterministically by lexicographically smallest `subscription_id`.
             let work = entries
                 .events
                 .iter()
                 .filter_map(|&index| self.events.get(index))
-                .find(|event| event.role == CalendarEventRole::Work);
+                .filter(|event| event.role == CalendarEventRole::Work)
+                .min_by(|left, right| left.subscription_id.cmp(&right.subscription_id));
             if let Some(work) = work {
                 return KindRef::MakeupWorkday(&work.summary, &work.subscription_id);
             }
@@ -353,7 +356,8 @@ impl WorkCalendar {
                 .events
                 .iter()
                 .filter_map(|&index| self.events.get(index))
-                .find(|event| event.role == CalendarEventRole::Rest);
+                .filter(|event| event.role == CalendarEventRole::Rest)
+                .min_by(|left, right| left.subscription_id.cmp(&right.subscription_id));
             if let Some(rest) = rest {
                 return KindRef::Holiday(&rest.summary, &rest.subscription_id);
             }

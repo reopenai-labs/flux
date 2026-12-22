@@ -4,7 +4,7 @@ use crate::actions::SHORTCUT_SPECS;
 use crate::actions::effective_key_for;
 use crate::actions::keystroke_to_spec;
 use crate::actions::register_keybindings;
-use crate::gantt::{INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH, compute_effective_pane_width};
+use crate::gantt::{MIN_TIMELINE_WIDTH, compute_effective_pane_width};
 use gpui::Context;
 use gpui::KeyDownEvent;
 use gpui::Window;
@@ -113,17 +113,7 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        let mut cancelled_drag = false;
-        if self.take_bar_drag().is_some() {
-            cancelled_drag = true;
-        }
-        if self.take_stage_drag().is_some() {
-            cancelled_drag = true;
-        }
-        if self.take_expected_marker_drag().is_some() {
-            cancelled_drag = true;
-        }
-        if cancelled_drag {
+        if self.active_drag.take().is_some() {
             cx.notify();
             cx.stop_propagation();
             return;
@@ -251,7 +241,7 @@ impl WorkspaceView {
                 0.0
             };
             let main_area_width =
-                (window_width - reserved_sidebar - INSPECTOR_RAIL_WIDTH).max(320.0);
+                (window_width - reserved_sidebar - self.inspector_rail_width()).max(320.0);
             let docked_available = main_area_width - compute_effective_pane_width(self);
             let overlay_mode = docked_available < MIN_TIMELINE_WIDTH + self.inspector_width;
             if overlay_mode {

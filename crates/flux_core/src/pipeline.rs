@@ -561,6 +561,95 @@ pub fn now_unix_seconds() -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
+/// Derives a task's completion date from its non-skipped stages.
+///
+/// Returns `Some(date)` corresponding to the latest `completed_at` timestamp
+/// across all non-skipped stages, or `None` if no non-skipped stage has a
+/// completion timestamp.
+pub fn derive_completed_date(stages: &[TaskStage]) -> Option<CivilDate> {
+    stages
+        .iter()
+        .filter(|stage| !stage.skipped)
+        .filter_map(|stage| stage.completed_at)
+        .max()
+        .map(date_from_unix)
+}
+
+/// Validates a manual stage timeline update against domain invariants:
+///
+/// 1. Skipped stages cannot be edited.
+/// 2. A completed stage must also have a start timestamp.
+/// 3. `completed_at >= started_at` when both are present.
+/// 4. No unfinished non-skipped predecessor exists when setting timestamps.
+/// 5. A completed stage cannot be reopened while later stages have progress.
+/// 6. Cross-stage monotonicity: `started_at >= prev_completed_at` and
+///    `completed_at <= next_started_at`.
+pub fn validate_stage_timeline(
+    stages: &[TaskStage],
+    stage: &TaskStage,
+    input: &UpdateStage,
+) -> Result<(), String> {
+    if stage.skipped {
+        return Err(format!("stage {} is skipped", stage.id.as_i64()));
+    }
+    if input.completed_at.is_some() && input.started_at.is_none() {
+        return Err("a completed stage requires a start time".into());
+    }
+    if let (Some(start), Some(end)) = (input.started_at, input.completed_at)
+        && end < start
+    {
+        return Err("completion time cannot be earlier than start time".into());
+    }
+    let stage_key = stage.order_key();
+    if input.started_at.is_some() || input.completed_at.is_some() {
+        let has_unfinished_predecessor = stages.iter().any(|candidate| {
+            candidate.order_key() < stage_key
+                && !candidate.skipped
+                && candidate.completed_at.is_none()
+        });
+        if has_unfinished_predecessor {
+            return Err(format!(
+                "stage {} has unfinished preceding stages",
+                stage.id.as_i64()
+            ));
+        }
+    }
+    if stage.completed_at.is_some() && input.completed_at.is_none() {
+        let has_later_progress = stages.iter().any(|candidate| {
+            candidate.order_key() > stage_key
+                && !candidate.skipped
+                && (candidate.started_at.is_some() || candidate.completed_at.is_some())
+        });
+        if has_later_progress {
+            return Err(format!(
+                "stage {} cannot be reopened while later stages have progress; use rollback",
+                stage.id.as_i64()
+            ));
+        }
+    }
+    if let Some(start) = input.started_at
+        && let Some(prev_completed) = stages
+            .iter()
+            .filter(|candidate| candidate.order_key() < stage_key && !candidate.skipped)
+            .filter_map(|candidate| candidate.completed_at)
+            .max()
+        && start < prev_completed
+    {
+        return Err("stage start time cannot precede previous stage completion".into());
+    }
+    if let Some(end) = input.completed_at
+        && let Some(next_started) = stages
+            .iter()
+            .filter(|candidate| candidate.order_key() > stage_key && !candidate.skipped)
+            .filter_map(|candidate| candidate.started_at)
+            .min()
+        && end > next_started
+    {
+        return Err("stage completion time cannot follow next stage start".into());
+    }
+    Ok(())
+}
+
 impl Task {
     /// Returns the current stage: the first stage not yet completed or skipped.
     pub fn current_stage(&self) -> Option<&TaskStage> {

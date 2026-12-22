@@ -205,9 +205,20 @@ impl WorkspaceView {
     pub(super) fn can_handle_workspace_action(&self) -> bool {
         !self.settings_open
             && self.confirm_dialog().is_none()
+            && self.project_form().is_none()
+            && self.stage_editor().is_none()
+            && self.stage_wait_editor().is_none()
+            && self.duplicate_prompt().is_none()
             && self.assignee_picker.is_none()
             && self.release_picker.is_none()
             && self.timeline_release_editor.is_none()
             && self.publish_release_dialog.is_none()
+            && self.active_cell_edit().is_none()
+            && self.group_name_edit().is_none()
+            && self.markdown_edit.is_none()
+            && self.inspector_member_rename.is_none()
+            && self.inspector_release_rename.is_none()
+            && self.inspector_release_notes_edit.is_none()
+            && self.stage_popover_state.inline_reason.is_none()
     }
 }

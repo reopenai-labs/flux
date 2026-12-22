@@ -135,6 +135,7 @@ pub(super) fn render_timeline_hover_card(
     hovered_stage: Option<flux_core::StageId>,
     hovered_wait_stage: Option<flux_core::StageId>,
     hovered_expected_stage: Option<flux_core::StageId>,
+    cached_metrics: Option<HoverCardTaskMetrics>,
     today: CivilDate,
     theme: Theme,
 ) -> impl IntoElement {
@@ -468,7 +469,7 @@ pub(super) fn render_timeline_hover_card(
         if rel.released {
             let text = match rel.release_date {
                 Some(d) => format!("{} · 已于 {} 发布", rel.version, d.format_iso()),
-                None => format!("{} · 已发布", rel.version),
+                None => format!("{} · 已上线", rel.version),
             };
             (text.into(), theme.success)
         } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
@@ -476,7 +477,7 @@ pub(super) fn render_timeline_hover_card(
                 .release_date
                 .map_or_else(String::new, |d| format!(" · 预计 {}", d.format_iso()));
             (
-                format!("{}{date_part}（排期晚于发版 {overdue} 天）", rel.version).into(),
+                format!("{}{date_part}（排期晚于里程碑 {overdue} 天）", rel.version).into(),
                 theme.danger,
             )
         } else if task.status != flux_core::TaskStatus::Done
@@ -489,7 +490,7 @@ pub(super) fn render_timeline_hover_card(
                 .release_date
                 .map_or_else(String::new, |d| format!(" · 预计 {}", d.format_iso()));
             (
-                format!("{}{date_part}（临近发版）", rel.version).into(),
+                format!("{}{date_part}（临近里程碑）", rel.version).into(),
                 theme.warning.text,
             )
         } else {
@@ -744,7 +745,7 @@ pub(super) fn render_timeline_hover_card(
                             )),
                         )
                         .child(div().flex_1().min_w_0().child(render_detail_field(
-                            "所属版本",
+                            "所属里程碑",
                             release_text,
                             release_color,
                             theme,
@@ -823,7 +824,13 @@ pub(super) fn render_timeline_hover_card(
                 .pt_2()
                 .border_t_1()
                 .border_color(theme.grid_line)
-                .child(render_stage_summary_section(task, calendar, today, theme)),
+                .child(render_stage_summary_section(
+                    task,
+                    calendar,
+                    today,
+                    cached_metrics,
+                    theme,
+                )),
         );
     }
     if let Some(section) = render_expected_delivery_section(task, today, calendar, theme) {
@@ -842,7 +849,7 @@ pub(super) fn render_timeline_hover_card(
                 .border_t_1()
                 .border_color(theme.grid_line)
                 .child(render_detail_field(
-                    "备注",
+                    "阶段备注",
                     note.into(),
                     theme.text_primary,
                     theme,
@@ -950,16 +957,15 @@ pub(super) fn render_stage_summary_section(
     task: &Task,
     calendar: &WorkCalendar,
     today: CivilDate,
+    cached_metrics: Option<HoverCardTaskMetrics>,
     theme: Theme,
 ) -> Div {
     let current_id = task.current_stage().map(|stage| stage.id);
-    let total_days = task_recorded_total_days(task, today, calendar);
-    let total_wait_days: i64 = task
-        .stages
-        .iter()
-        .map(|stage| stage_counted_wait_days(stage, today, calendar, task.project_id))
-        .sum();
-    let overtime_days = task_overtime_days(task, today, calendar);
+    let metrics =
+        cached_metrics.unwrap_or_else(|| compute_hover_card_metrics(task, today, calendar));
+    let total_days = metrics.total;
+    let total_wait_days = metrics.wait;
+    let overtime_days = metrics.overtime;
     let dash = "—".to_string();
     let mut rows: Vec<Div> = vec![
         div()
@@ -1005,7 +1011,9 @@ pub(super) fn render_stage_summary_section(
                 theme,
             )),
     ];
-    for stage in &task.stages {
+    let mut ordered_stages: Vec<&flux_core::TaskStage> = task.stages.iter().collect();
+    ordered_stages.sort_by_key(|stage| stage.order_key());
+    for stage in ordered_stages {
         let state = stage.state();
         if matches!(state, StageState::Skipped) {
             continue;
@@ -1045,7 +1053,7 @@ pub(super) fn render_stage_summary_section(
                     "等待中".to_string(),
                     days_text,
                     wait_pct.unwrap_or_else(|| dash.clone()),
-                    theme.danger,
+                    theme.warning.text,
                     theme.text_primary,
                 )
             } else if state == StageState::InProgress {
@@ -1311,7 +1319,9 @@ pub(super) fn stage_table_cell(
 pub(super) fn task_overtime_days(task: &Task, today: CivilDate, calendar: &WorkCalendar) -> i64 {
     let scope = WorkScope::task(task.project_id, task.id);
     let mut days = std::collections::BTreeSet::new();
-    for stage in &task.stages {
+    let mut ordered_stages: Vec<&flux_core::TaskStage> = task.stages.iter().collect();
+    ordered_stages.sort_by_key(|stage| stage.order_key());
+    for stage in ordered_stages {
         if stage.skipped {
             continue;
         }
@@ -1388,10 +1398,47 @@ pub(super) fn format_share_percent(days: i64, total: i64) -> Option<String> {
     })
 }
 
+/// Cached per-task hover card statistics decoupled from cursor `(x, y)` coordinates
+/// so 1px mouse motion never re-runs the day-by-day overtime/wait scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HoverCardTaskMetrics {
+    pub(super) total: i64,
+    pub(super) wait: i64,
+    pub(super) overtime: i64,
+}
+
+#[derive(PartialEq)]
+struct HoverCardMetricsKey {
+    task_id: TaskId,
+    tasks_version: u64,
+    calendar: CalendarIdentity,
+    today: CivilDate,
+}
+
+fn compute_hover_card_metrics(
+    task: &Task,
+    today: CivilDate,
+    calendar: &WorkCalendar,
+) -> HoverCardTaskMetrics {
+    let total = task_recorded_total_days(task, today, calendar);
+    let wait: i64 = task
+        .stages
+        .iter()
+        .map(|stage| stage_counted_wait_days(stage, today, calendar, task.project_id))
+        .sum();
+    let overtime = task_overtime_days(task, today, calendar);
+    HoverCardTaskMetrics {
+        total,
+        wait,
+        overtime,
+    }
+}
+
 /// Independent GPUI entity rendering the timeline task hover card.
 pub(crate) struct HoverCardView {
     workspace: WeakEntity<WorkspaceView>,
     last_key: Option<HoverCardKey>,
+    metrics_cache: Option<(HoverCardMetricsKey, HoverCardTaskMetrics)>,
     _subscription: Subscription,
 }
 
@@ -1425,16 +1472,7 @@ struct HoverCardVisibleKey {
 
 impl HoverCardKey {
     fn capture(view: &WorkspaceView, theme: Theme) -> Self {
-        if view.settings_open
-            || view.active_overlay.is_some()
-            || view.active_drag.is_some()
-            || view.confirm_dialog().is_some()
-            || view.group_name_edit().is_some()
-            || view.assignee_picker.is_some()
-            || view.release_picker.is_some()
-            || view.timeline_release_editor.is_some()
-            || view.publish_release_dialog.is_some()
-        {
+        if view.should_hide_hover_card() || view.group_name_edit().is_some() {
             return Self::Hidden;
         }
         let Some(hovered_id) = view.hovered_timeline_task else {
@@ -1482,6 +1520,7 @@ impl HoverCardView {
         Self {
             workspace: workspace.downgrade(),
             last_key: None,
+            metrics_cache: None,
             _subscription: subscription,
         }
     }
@@ -1494,12 +1533,7 @@ impl Render for HoverCardView {
         };
         let theme = *cx.global::<Theme>();
         workspace.read_with(cx, |view, _app| {
-            if view.settings_open
-                || view.active_overlay.is_some()
-                || view.active_drag.is_some()
-                || view.confirm_dialog().is_some()
-                || view.group_name_edit().is_some()
-            {
+            if view.should_hide_hover_card() || view.group_name_edit().is_some() {
                 return div().into_any_element();
             }
             let Some(hovered_id) = view.hovered_timeline_task else {
@@ -1528,6 +1562,20 @@ impl Render for HoverCardView {
             let release = task
                 .release_id
                 .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid));
+            let metrics_key = HoverCardMetricsKey {
+                task_id: task.id,
+                tasks_version: view.tasks_version,
+                calendar: CalendarIdentity::new(&view.calendar),
+                today,
+            };
+            let metrics = match self.metrics_cache.as_ref() {
+                Some((cached_key, cached)) if *cached_key == metrics_key => *cached,
+                _ => {
+                    let computed = compute_hover_card_metrics(task, today, &view.calendar);
+                    self.metrics_cache = Some((metrics_key, computed));
+                    computed
+                }
+            };
             render_timeline_hover_card(
                 task,
                 release,
@@ -1538,6 +1586,7 @@ impl Render for HoverCardView {
                 hovered_stage,
                 hovered_wait,
                 hovered_expected,
+                Some(metrics),
                 today,
                 theme,
             )

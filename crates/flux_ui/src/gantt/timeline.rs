@@ -510,23 +510,35 @@ pub(super) fn render_timeline_header(
                     })
             }))
     } else if is_week_scale {
-        // Week view: group into Monday-aligned weekly cells with readable date ranges.
+        // Week view: group into Monday-aligned weekly cells and cull off-screen spans.
+        let (first_day, end_day) = visible_days;
+        let mut left_spacer_w = 0.0_f32;
         let mut week_spans: Vec<(CivilDate, CivilDate, usize, bool)> = Vec::new();
         let mut cursor = 0_usize;
         while cursor < total_days {
             let start = timeline_start.add_days(i64::try_from(cursor).unwrap_or(0));
             let days_to_sunday = 7 - usize::from(start.weekday_monday_zero());
             let count = days_to_sunday.min(total_days - cursor);
-            let end = start.add_days(i64::try_from(count.saturating_sub(1)).unwrap_or(0));
-            let contains_today = today >= start && today <= end;
-            week_spans.push((start, end, count, contains_today));
-            cursor += count;
+            let span_end = cursor + count;
+            if span_end <= first_day {
+                left_spacer_w += f32_from_usize(count) * day_width;
+            } else if cursor < end_day {
+                let end = start.add_days(i64::try_from(count.saturating_sub(1)).unwrap_or(0));
+                let contains_today = today >= start && today <= end;
+                week_spans.push((start, end, count, contains_today));
+            } else {
+                break;
+            }
+            cursor = span_end;
         }
 
         div()
             .relative()
             .flex_1()
             .flex()
+            .when(left_spacer_w > 0.0, |el| {
+                el.child(div().w(px(left_spacer_w)).h_full().flex_shrink_0())
+            })
             .children(
                 week_spans
                     .into_iter()
@@ -587,12 +599,30 @@ pub(super) fn render_timeline_header(
                 )
             })
     } else {
-        // Month view: clean monthly cells with a subtle dot indicator for today.
+        // Month view: clean monthly cells horizontally culled to the visible day range.
+        let (first_day, end_day) = visible_days;
+        let mut left_spacer_w = 0.0_f32;
+        let mut visible_months: Vec<(i32, u8, usize)> = Vec::new();
+        let mut cursor = 0_usize;
+        for (year, month, count) in month_spans {
+            let span_end = cursor + count;
+            if span_end <= first_day {
+                left_spacer_w += f32_from_usize(count) * day_width;
+            } else if cursor < end_day {
+                visible_months.push((year, month, count));
+            } else {
+                break;
+            }
+            cursor = span_end;
+        }
         div()
             .relative()
             .flex_1()
             .flex()
-            .children(month_spans.into_iter().map(|(year, month, count)| {
+            .when(left_spacer_w > 0.0, |el| {
+                el.child(div().w(px(left_spacer_w)).h_full().flex_shrink_0())
+            })
+            .children(visible_months.into_iter().map(|(year, month, count)| {
                 let span_width = f32_from_usize(count) * day_width;
                 let is_current_month = year == today.year() && month == today.month();
                 let label = if span_width >= 36.0 {
@@ -727,6 +757,7 @@ pub(super) fn render_timeline_header(
                         tokens.bg
                     };
                     let box_width = (flag.right - flag.left).max(1.0);
+                    let left_menu_ids = menu_ids.clone();
                     let mut pill = div()
                         .id(("release-flag", flag.key))
                         .h(px(17.0))
@@ -745,9 +776,18 @@ pub(super) fn render_timeline_header(
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                                 cx.stop_propagation();
-                                this.open_releases_drawer(first_id, cx);
+                                if left_menu_ids.len() > 1 {
+                                    this.open_timeline_release_menu(
+                                        primary_date,
+                                        left_menu_ids.clone(),
+                                        event.position,
+                                        cx,
+                                    );
+                                } else {
+                                    this.open_releases_drawer(first_id, cx);
+                                }
                             }),
                         )
                         .on_mouse_down(
@@ -1063,7 +1103,9 @@ pub(super) fn render_timeline_row(
     let bar_clipped_left = (visible_left - bar_left).max(0.0);
     let bar_clipped_right = (bar_left + bar_width - visible_right).max(0.0);
     let visible_bar_w = (bar_width - bar_clipped_left - bar_clipped_right).max(0.0);
-    let fills = if has_pipeline_segments {
+    let bar_near_viewport =
+        bar_left + bar_width >= visible_left - 220.0 && bar_left <= visible_right;
+    let fills = if has_pipeline_segments && bar_near_viewport {
         build_pipeline_fills(
             ctx,
             effective_task,
@@ -1261,8 +1303,7 @@ pub(super) fn render_timeline_row(
                             .bg(bar_color),
                     )
                     .when(inline_bar_label && visible_bar_w >= 24.0, |el| {
-                        let stick_right = bar_clipped_right > 0.0 && bar_clipped_left == 0.0;
-                        let mut container = div()
+                        let container = div()
                             .absolute()
                             .top_0()
                             .bottom_0()
@@ -1270,12 +1311,10 @@ pub(super) fn render_timeline_row(
                             .w(px(visible_bar_w))
                             .overflow_hidden()
                             .flex()
-                            .items_center();
-                        container = if stick_right {
-                            container.justify_end().pl_1p5().pr(px(6.0))
-                        } else {
-                            container.justify_start().pl(px(8.0)).pr_1p5()
-                        };
+                            .items_center()
+                            .justify_start()
+                            .pl(px(8.0))
+                            .pr_1p5();
                         el.child(
                             container.child(
                                 div()

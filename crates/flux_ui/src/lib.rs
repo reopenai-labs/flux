@@ -19,8 +19,8 @@ pub use actions::{
     NewProjectAction, NewTaskAction, OpenSettings, PasteAction, Quit, RedoAction, SelectAllAction,
     TimelineDayAction, TimelineMonthAction, TimelineWeekAction, ToggleCalendarOnly,
     ToggleColAssignee, ToggleColEndDate, ToggleColExpectedLaunch, ToggleColPriority,
-    ToggleColStage, ToggleColStartDate, ToggleSidebar, UndoAction, ZoomWindow, register_app_menus,
-    register_keybindings,
+    ToggleColStage, ToggleColStartDate, ToggleInspectorRailLabels, ToggleSidebar, UndoAction,
+    ZoomWindow, register_app_menus, register_keybindings,
 };
 pub use theme::{ColorPair, Theme};
 pub use workspace::WorkspaceView;

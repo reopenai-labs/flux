@@ -64,8 +64,10 @@ impl WorkspaceView {
         let released = existing.as_ref().is_some_and(|r| r.released);
 
         self.clear_all_popovers();
+        let return_focus = self.focus_handle.clone();
         let version_input = cx.new(|cx| {
-            let mut input = TextInput::new("如 v2.5 或 v2.4.1", cx);
+            let mut input =
+                TextInput::new("如 v2.5 或 v2.4.1", cx).with_return_focus(return_focus.clone());
             if !initial_version.is_empty() {
                 input.set_value(&initial_version, cx);
                 input.select_all_text(cx);
@@ -73,7 +75,8 @@ impl WorkspaceView {
             input
         });
         let notes_input = cx.new(|cx| {
-            let mut input = TextInput::new("版本说明（可选）", cx);
+            let mut input =
+                TextInput::new("里程碑说明（可选）", cx).with_return_focus(return_focus);
             if !initial_notes.is_empty() {
                 input.set_value(&initial_notes, cx);
             }
@@ -143,6 +146,7 @@ impl WorkspaceView {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn submit_timeline_release_editor(
         &mut self,
         window: &mut Window,
@@ -170,7 +174,7 @@ impl WorkspaceView {
         }
         if version.is_empty() {
             if let Some(ed) = self.timeline_release_editor.as_mut() {
-                ed.error = Some("版本号不能为空".into());
+                ed.error = Some("里程碑名称不能为空".into());
             }
             cx.notify();
             return;
@@ -214,27 +218,33 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let same_project = this.selected_project_id == Some(project_id);
                 match result {
                     Ok(saved) => {
-                        this.close_timeline_release_editor(cx);
-                        this.inspector_highlighted_release_id = Some(saved.id);
-                        this.refresh_project_releases_for(project_id, cx);
-                        if editing_id.is_some()
-                            && previous_date != saved.release_date
-                            && let Some(date) = saved.release_date
-                            && !this.is_date_visible_in_timeline(date)
-                        {
-                            this.status_message = Some(format!(
-                                "已将 {} 调整至 {}月{}日",
-                                saved.version,
-                                date.month(),
-                                date.day()
-                            ));
+                        if same_project {
+                            this.close_timeline_release_editor(cx);
+                            this.inspector_highlighted_release_id = Some(saved.id);
+                            if editing_id.is_some()
+                                && previous_date != saved.release_date
+                                && let Some(date) = saved.release_date
+                                && !this.is_date_visible_in_timeline(date)
+                            {
+                                this.status_message = Some(format!(
+                                    "已将 {} 调整至 {}月{}日",
+                                    saved.version,
+                                    date.month(),
+                                    date.day()
+                                ));
+                            }
+                            window.focus(&focus, cx);
                         }
-                        window.focus(&focus, cx);
+                        this.refresh_project_releases_for(project_id, cx);
                     }
                     Err(err) => {
-                        if let Some(ed) = this.timeline_release_editor.as_mut() {
+                        if same_project
+                            && let Some(ed) = this.timeline_release_editor.as_mut()
+                            && ed.editing_release_id == editing_id
+                        {
                             ed.submitting = false;
                             ed.error = Some(err.to_string());
                         }
@@ -325,7 +335,7 @@ pub(super) fn render_timeline_release_menu(
         // Scenario A: blank header / track right-click
         card = card.child(menu_item(
             "timeline-ctx-new-release",
-            format!("在 {}月{}日 新增版本…", date.month(), date.day()),
+            format!("在 {}月{}日 新增里程碑…", date.month(), date.day()),
             false,
             Box::new(move |this, _ev, window, cx| {
                 this.open_timeline_release_editor(None, Some(date), position, window, cx);
@@ -358,9 +368,9 @@ pub(super) fn render_timeline_release_menu(
                 .child(menu_item(
                     "timeline-ctx-toggle-release",
                     if released {
-                        "取消已发布标记".to_string()
+                        "取消已上线标记".to_string()
                     } else {
-                        "标记为已发布…".to_string()
+                        "标记为已上线…".to_string()
                     },
                     false,
                     Box::new(move |this, _ev, window, cx| {
@@ -375,7 +385,7 @@ pub(super) fn render_timeline_release_menu(
                 ))
                 .child(menu_item(
                     "timeline-ctx-open-drawer",
-                    "在版本抽屉中查看".to_string(),
+                    "在里程碑抽屉中查看".to_string(),
                     false,
                     Box::new(move |this, _ev, _window, cx| {
                         this.clear_all_popovers();
@@ -403,7 +413,7 @@ pub(super) fn render_timeline_release_menu(
                 .py_1()
                 .text_size(theme.font_px(11.0))
                 .text_color(theme.text_muted)
-                .child(format!("该位置包含 {count} 个版本")),
+                .child(format!("该位置包含 {count} 个里程碑")),
         );
         for (idx, rid) in release_ids.into_iter().enumerate() {
             if let Some(release) = view.project_releases.iter().find(|r| r.id == rid).cloned() {
@@ -520,7 +530,7 @@ pub(super) fn render_timeline_release_menu(
             .child(div().h(px(1.0)).my_0p5().bg(theme.grid_line))
             .child(menu_item(
                 "timeline-ctx-cluster-add",
-                format!("在 {}月{}日 新增版本…", date.month(), date.day()),
+                format!("在 {}月{}日 新增里程碑…", date.month(), date.day()),
                 false,
                 Box::new(move |this, _ev, window, cx| {
                     this.open_timeline_release_editor(None, Some(date), position, window, cx);
@@ -599,7 +609,9 @@ impl WorkspaceView {
             Some(next_id) => PublishUnfinishedChoice::MoveToExisting(next_id),
             None => PublishUnfinishedChoice::MoveToNew,
         };
-        let new_version_input = cx.new(|cx| TextInput::new("新版本号，如 v2.5", cx));
+        let return_focus = self.focus_handle.clone();
+        let new_version_input = cx
+            .new(|cx| TextInput::new("新里程碑名称，如 v2.5", cx).with_return_focus(return_focus));
         let sub =
             cx.subscribe_in(
                 &new_version_input,
@@ -629,6 +641,7 @@ impl WorkspaceView {
             done_count,
             unfinished_titles,
             choice,
+            last_selected_existing_id: default_next,
             new_version_input,
             new_release_date: None,
             error: None,
@@ -682,7 +695,7 @@ impl WorkspaceView {
                 PublishUnfinishedChoice::MoveToNew => {
                     if new_ver.is_empty() {
                         if let Some(dialog) = self.publish_release_dialog.as_mut() {
-                            dialog.error = Some("请输入新版本号".into());
+                            dialog.error = Some("请输入新里程碑名称".into());
                         }
                         cx.notify();
                         return;
@@ -741,21 +754,29 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let same_project = this.selected_project_id == Some(project_id);
+                let dialog_matches = this
+                    .publish_release_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.project_id == project_id && d.release_id == release_id);
                 match result {
                     Ok((_, tasks)) => {
-                        this.close_publish_release_dialog(cx);
-                        if this.selected_project_id == Some(project_id) {
+                        if dialog_matches {
+                            this.close_publish_release_dialog(cx);
+                        }
+                        if same_project {
                             this.apply_tasks_and_adapt_timeline(tasks);
                             this.clear_undo_stack();
+                            this.trigger_inspector_save_feedback(cx);
                         }
                         this.refresh_project_releases_for(project_id, cx);
-                        this.trigger_inspector_save_feedback(cx);
                     }
                     Err(err) => {
-                        if let Some(dialog) = this.publish_release_dialog.as_mut() {
+                        if dialog_matches && let Some(dialog) = this.publish_release_dialog.as_mut()
+                        {
                             dialog.submitting = false;
                             dialog.error = Some(err.to_string());
-                        } else {
+                        } else if same_project {
                             this.status_message = Some(err.to_string());
                         }
                     }
@@ -790,14 +811,19 @@ impl WorkspaceView {
                 .spawn(async move { project_repo.unpublish_release(project_id, release_id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let same_project = this.selected_project_id == Some(project_id);
                 match result {
                     Ok(_) => {
                         this.refresh_project_releases_for(project_id, cx);
-                        this.bump_tasks_version();
-                        this.trigger_inspector_save_feedback(cx);
+                        if same_project {
+                            this.bump_tasks_version();
+                            this.trigger_inspector_save_feedback(cx);
+                        }
                     }
                     Err(err) => {
-                        this.status_message = Some(err.to_string());
+                        if same_project {
+                            this.status_message = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -815,6 +841,9 @@ pub(super) fn render_publish_release_dialog(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Option<gpui::AnyElement> {
     let dialog = view.publish_release_dialog.as_ref()?;
+    if view.selected_project_id != Some(dialog.project_id) {
+        return None;
+    }
     let release_id = dialog.release_id;
     let version = dialog.version.clone();
     let done_count = dialog.done_count;
@@ -875,7 +904,7 @@ pub(super) fn render_publish_release_dialog(
                 .text_size(theme.font_px(15.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
-                .child(format!("发布版本 {version}")),
+                .child(format!("上线里程碑 {version}")),
         );
 
     if done_count > 0 {
@@ -952,41 +981,51 @@ pub(super) fn render_publish_release_dialog(
                 _ => None,
             };
             let first_id = other_unreleased[0].0;
-            unfinished_box =
-                unfinished_box.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .id("publish-choice-existing")
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(d) = this.publish_release_dialog.as_mut() {
-                                            d.choice =
-                                                PublishUnfinishedChoice::MoveToExisting(first_id);
-                                            d.error = None;
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(radio_dot(selected_existing.is_some()))
-                                .child(
-                                    div()
-                                        .text_size(theme.font_px(12.0))
-                                        .text_color(theme.text_primary)
-                                        .child("顺延至下一个未发布版本"),
-                                ),
-                        )
-                        .when(selected_existing.is_some(), |el| {
-                            el.child(div().pl_6().flex().flex_wrap().gap_1().children(
+            unfinished_box = unfinished_box.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("publish-choice-existing")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(d) = this.publish_release_dialog.as_mut() {
+                                        let target = d
+                                            .last_selected_existing_id
+                                            .filter(|id| {
+                                                this.project_releases.iter().any(|r| {
+                                                    r.id == *id
+                                                        && !r.released
+                                                        && r.id != d.release_id
+                                                })
+                                            })
+                                            .unwrap_or(first_id);
+                                        d.last_selected_existing_id = Some(target);
+                                        d.choice = PublishUnfinishedChoice::MoveToExisting(target);
+                                        d.error = None;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(radio_dot(selected_existing.is_some()))
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("顺延至下一个待上线里程碑"),
+                            ),
+                    )
+                    .when(selected_existing.is_some(), |el| {
+                        el.child(
+                            div().pl_6().flex().flex_wrap().gap_1().children(
                                 other_unreleased.into_iter().enumerate().map(
                                     |(idx, (rid, label))| {
                                         let is_cur = selected_existing == Some(rid);
@@ -1022,6 +1061,7 @@ pub(super) fn render_publish_release_dialog(
                                                     if let Some(d) =
                                                         this.publish_release_dialog.as_mut()
                                                     {
+                                                        d.last_selected_existing_id = Some(rid);
                                                         d.choice =
                                                             PublishUnfinishedChoice::MoveToExisting(
                                                                 rid,
@@ -1033,9 +1073,10 @@ pub(super) fn render_publish_release_dialog(
                                             .child(label)
                                     },
                                 ),
-                            ))
-                        }),
-                );
+                            ),
+                        )
+                    }),
+            );
         }
 
         let is_new = choice == PublishUnfinishedChoice::MoveToNew;
@@ -1070,7 +1111,7 @@ pub(super) fn render_publish_release_dialog(
                                 div()
                                     .text_size(theme.font_px(12.0))
                                     .text_color(theme.text_primary)
-                                    .child("新建下一个版本并顺延"),
+                                    .child("新建下一个里程碑并顺延"),
                             ),
                     )
                     .when(is_new, |el| {
@@ -1136,7 +1177,7 @@ pub(super) fn render_publish_release_dialog(
                         div()
                             .text_size(theme.font_px(12.0))
                             .text_color(theme.text_primary)
-                            .child("取消版本绑定（留在活跃区待规划）"),
+                            .child("取消关联里程碑（留在活跃区待规划）"),
                     ),
             );
 
@@ -1157,7 +1198,7 @@ pub(super) fn render_publish_release_dialog(
             .text_size(theme.font_px(11.0))
             .text_color(theme.text_muted)
             .child(format!(
-                "发布后已完成任务将归入历史演进，项目当前版本将同步更新为 {version}"
+                "上线后已完成任务将归入历史演进，项目当前里程碑将同步更新为 {version}"
             )),
     );
 
@@ -1192,7 +1233,8 @@ pub(super) fn render_publish_release_dialog(
                     )
                     .child("取消"),
             )
-            .child(
+            .child({
+                let submitting = dialog.submitting;
                 div()
                     .id("publish-dialog-confirm")
                     .h(px(30.0))
@@ -1201,20 +1243,27 @@ pub(super) fn render_publish_release_dialog(
                     .bg(theme.accent_fill)
                     .flex()
                     .items_center()
-                    .cursor_pointer()
                     .text_size(theme.font_px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.on_accent)
-                    .hover(move |s| s.opacity(0.9))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.confirm_publish_release_dialog(window, cx);
-                        }),
-                    )
-                    .child(format!("确认发布 {version}")),
-            ),
+                    .when(submitting, |el| el.opacity(0.55))
+                    .when(!submitting, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.opacity(0.9))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, window, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_publish_release_dialog(window, cx);
+                                }),
+                            )
+                    })
+                    .child(if submitting {
+                        "处理中…".to_string()
+                    } else {
+                        format!("确认上线 {version}")
+                    })
+            }),
     );
 
     Some(
@@ -1292,9 +1341,9 @@ pub(super) fn render_timeline_release_editor(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
                 .child(if is_edit {
-                    "编辑版本"
+                    "编辑里程碑"
                 } else {
-                    "新增版本"
+                    "新增里程碑"
                 }),
         )
         .child(version_input)

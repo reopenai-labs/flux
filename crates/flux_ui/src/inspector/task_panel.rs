@@ -372,7 +372,7 @@ fn render_task_properties(
         .gap_1()
         .child(render_property_row("负责人", assignee_btn, theme))
         .child(render_property_row("分组", group_btn, theme))
-        .child(render_property_row("所属版本", release_btn, theme))
+        .child(render_property_row("所属里程碑", release_btn, theme))
         .child(render_property_row("开始日期", start_btn, theme))
         .child(render_property_row("结束日期", end_btn, theme))
 }
@@ -950,9 +950,9 @@ fn render_task_links(
                     .hover(move |s| s.bg(theme.surface_hover))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |_this, _event, _window, cx| {
+                        cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
-                            cx.open_url(&url);
+                            crate::markdown::open_validated_url(this, &url, cx);
                         }),
                     )
                     .child(
@@ -1073,7 +1073,6 @@ fn render_task_links(
                 .value()
                 .trim()
                 .to_string();
-            let can_submit = !raw_val.is_empty();
             let preview_url = if raw_val.is_empty() {
                 None
             } else if raw_val.to_ascii_lowercase().starts_with("http://")
@@ -1083,6 +1082,9 @@ fn render_task_links(
             } else {
                 Some(compose_task_space_url(&task_space_url, &raw_val))
             };
+            let can_submit = preview_url
+                .as_deref()
+                .is_some_and(|url| flux_core::validate_external_url(url).is_ok());
             form = form.child(
                 div()
                     .w_full()
@@ -1172,9 +1174,12 @@ fn render_task_links(
                             .hover(move |s| s.text_color(theme.accent_text))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| {
+                                cx.listener(|this, _event, window, cx| {
                                     cx.stop_propagation();
                                     this.inspector_link_custom_mode = true;
+                                    let handle =
+                                        this.inspector_link_url_input.read(cx).focus_handle(cx);
+                                    window.focus(&handle, cx);
                                     cx.notify();
                                 }),
                             )

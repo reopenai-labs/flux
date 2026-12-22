@@ -33,12 +33,15 @@ impl WorkspaceView {
         self.set_single_selected_task(Some(task_id));
         self.sync_inspector_inputs(cx);
 
+        let return_focus = self.focus_handle.clone();
         let filter_input = cx.new(|cx| {
-            let mut input = TextInput::new("搜索版本…", cx);
+            let mut input =
+                TextInput::new("搜索里程碑…", cx).with_return_focus(return_focus.clone());
             input.set_list_navigation(true);
             input
         });
-        let new_version_input = cx.new(|cx| TextInput::new("如 v2.4.1", cx));
+        let new_version_input =
+            cx.new(|cx| TextInput::new("如 v2.4.1", cx).with_return_focus(return_focus));
 
         let filter_sub = cx.subscribe_in(
             &filter_input,
@@ -97,6 +100,7 @@ impl WorkspaceView {
             filter_input,
             active_index: 0,
             last_query: String::new(),
+            show_all: false,
             creating: false,
             new_version_input,
             new_release_date: Some(default_date),
@@ -119,16 +123,32 @@ impl WorkspaceView {
         }
     }
 
+    /// Returns `(upcoming, released, hidden_count)` for the release picker menu.
+    ///
+    /// By default (empty query and `!show_all`), shows only the current (nearest)
+    /// and next upcoming unreleased milestones (plus the task's currently bound
+    /// milestone if it falls outside those two) so the dropdown stays focused;
+    /// typing a search query or clicking "显示全部" reveals all milestones.
     fn release_picker_filtered(
         &self,
         cx: &gpui::App,
-    ) -> (Vec<ProjectRelease>, Vec<ProjectRelease>) {
-        let query = self
-            .release_picker
-            .as_ref()
-            .map_or_else(String::new, |picker| {
-                picker.filter_input.read(cx).value().trim().to_lowercase()
-            });
+    ) -> (Vec<ProjectRelease>, Vec<ProjectRelease>, usize) {
+        let (query, show_all, current_release_id) = match self.release_picker.as_ref() {
+            Some(picker) => {
+                let bound = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == picker.task_id)
+                    .and_then(|t| t.release_id);
+                (
+                    picker.filter_input.read(cx).value().trim().to_lowercase(),
+                    picker.show_all,
+                    bound,
+                )
+            }
+            None => (String::new(), false, None),
+        };
+        let today = CivilDate::today();
         let mut upcoming: Vec<ProjectRelease> = self
             .project_releases
             .iter()
@@ -136,7 +156,16 @@ impl WorkspaceView {
             .filter(|r| query.is_empty() || r.version.to_lowercase().contains(&query))
             .cloned()
             .collect();
-        upcoming.sort_by_key(|r| (r.release_date.is_none(), r.release_date, r.id));
+        // Order upcoming milestones with the same priority as `upcoming_release`:
+        // on-or-after-today dated first, then overdue dated, then undated.
+        upcoming.sort_by_key(|r| {
+            let bucket = match r.release_date {
+                Some(d) if d >= today => 0_u8,
+                Some(_) => 1_u8,
+                None => 2_u8,
+            };
+            (bucket, r.release_date, r.id)
+        });
 
         let mut released: Vec<ProjectRelease> = self
             .project_releases
@@ -152,12 +181,34 @@ impl WorkspaceView {
                 .then_with(|| b.release_date.cmp(&a.release_date))
                 .then_with(|| b.id.cmp(&a.id))
         });
-        released.truncate(6);
-        (upcoming, released)
+
+        if query.is_empty() && !show_all {
+            let total_before = upcoming.len() + released.len();
+            let mut compact_upcoming: Vec<ProjectRelease> =
+                upcoming.iter().take(2).cloned().collect();
+            if let Some(bound_id) = current_release_id
+                && !compact_upcoming.iter().any(|r| r.id == bound_id)
+                && let Some(bound_rel) = upcoming.iter().find(|r| r.id == bound_id)
+            {
+                compact_upcoming.push(bound_rel.clone());
+            }
+            let compact_released: Vec<ProjectRelease> = current_release_id
+                .and_then(|bound_id| released.iter().find(|r| r.id == bound_id).cloned())
+                .into_iter()
+                .collect();
+            let shown = compact_upcoming.len() + compact_released.len();
+            let hidden = total_before.saturating_sub(shown);
+            return (compact_upcoming, compact_released, hidden);
+        }
+
+        if query.is_empty() {
+            released.truncate(20);
+        }
+        (upcoming, released, 0)
     }
 
     fn move_release_picker_selection(&mut self, delta: i32, cx: &mut Context<'_, Self>) {
-        let (upcoming, released) = self.release_picker_filtered(cx);
+        let (upcoming, released, _) = self.release_picker_filtered(cx);
         let total = upcoming.len() + released.len();
         if total == 0 {
             return;
@@ -177,7 +228,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let (upcoming, released) = self.release_picker_filtered(cx);
+        let (upcoming, released, _) = self.release_picker_filtered(cx);
         let all: Vec<ProjectRelease> = upcoming.into_iter().chain(released).collect();
         let active_index = self
             .release_picker
@@ -226,9 +277,9 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let label = if release_id.is_some() {
-            "修改所属版本"
+            "修改所属里程碑"
         } else {
-            "取消版本绑定"
+            "取消关联里程碑"
         };
         self.queue_task_patch(
             task_id,
@@ -243,6 +294,7 @@ impl WorkspaceView {
         window.focus(&self.focus_handle, cx);
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn submit_release_picker_create(
         &mut self,
         task_id: TaskId,
@@ -268,12 +320,17 @@ impl WorkspaceView {
         }
         if version.is_empty() {
             if let Some(picker) = self.release_picker.as_mut() {
-                picker.error = Some("版本号不能为空".into());
+                picker.error = Some("里程碑名称不能为空".into());
             }
             cx.notify();
             return;
         }
-        if self.task_write_in_flight_project.is_some() || !self.task_write_queue.is_empty() {
+        let project_write_busy = self.task_write_in_flight_project == Some(project_id)
+            || self
+                .task_write_queue
+                .iter()
+                .any(|queued| queued.project_id() == project_id);
+        if project_write_busy {
             if let Some(picker) = self.release_picker.as_mut() {
                 picker.error = Some("正在保存其他任务修改，请稍后重试".into());
             }
@@ -309,15 +366,16 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let same_project = this.selected_project_id == Some(project_id);
                 match result {
                     Ok(created) => {
-                        if this.selected_project_id == Some(project_id) {
+                        if same_project {
                             if let Some(task) = this.tasks.iter_mut().find(|t| t.id == task_id) {
                                 task.release_id = Some(created.id);
                                 let after_task = task.clone();
                                 if let Some(before) = before_task {
                                     this.push_undo(
-                                        "新建并绑定版本",
+                                        "新建并绑定里程碑",
                                         crate::workspace::UndoOp::TaskSnapshot {
                                             before: Box::new(before),
                                             after: Box::new(after_task),
@@ -326,13 +384,22 @@ impl WorkspaceView {
                                 }
                             }
                             this.bump_tasks_version();
+                            if this
+                                .release_picker
+                                .as_ref()
+                                .is_some_and(|p| p.task_id == task_id)
+                            {
+                                this.close_release_picker(cx);
+                                window.focus(&focus, cx);
+                            }
                         }
-                        this.close_release_picker(cx);
                         this.refresh_project_releases_for(project_id, cx);
-                        window.focus(&focus, cx);
                     }
                     Err(err) => {
-                        if let Some(picker) = this.release_picker.as_mut() {
+                        if same_project
+                            && let Some(picker) = this.release_picker.as_mut()
+                            && picker.task_id == task_id
+                        {
                             picker.submitting = false;
                             picker.error = Some(err.to_string());
                         }
@@ -367,7 +434,7 @@ pub(crate) fn render_release_picker(
         .find(|t| t.id == task_id)
         .and_then(|t| t.release_id);
     let query = filter_input.read(cx).value().trim().to_string();
-    let (upcoming, released) = view.release_picker_filtered(cx);
+    let (upcoming, released, hidden_count) = view.release_picker_filtered(cx);
     let total_options = upcoming.len() + released.len();
     let active_index = if total_options == 0 {
         0
@@ -466,7 +533,7 @@ pub(crate) fn render_release_picker(
                 .py_2()
                 .text_size(theme.font_px(11.5))
                 .text_color(theme.text_muted)
-                .child("无匹配版本，按回车或点击下方新建"),
+                .child("无匹配里程碑，按回车或点击下方新建"),
         );
     } else {
         for (idx, release) in upcoming.iter().enumerate() {
@@ -481,12 +548,38 @@ pub(crate) fn render_release_picker(
                     .text_size(theme.font_px(10.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_muted)
-                    .child("已发布"),
+                    .child("已上线"),
             );
             let offset = upcoming.len();
             for (i, release) in released.iter().enumerate() {
                 list = list.child(render_option_row(offset + i, release, cx));
             }
+        }
+        if hidden_count > 0 {
+            list = list.child(
+                div()
+                    .id("release-picker-show-all")
+                    .h(px(24.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(theme.font_px(11.0))
+                    .text_color(theme.text_muted)
+                    .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(picker) = this.release_picker.as_mut() {
+                                picker.show_all = true;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("显示其余 {hidden_count} 个里程碑…")),
+            );
         }
     }
 
@@ -597,7 +690,7 @@ pub(crate) fn render_release_picker(
                             this.begin_release_picker_create(&prefill, window, cx);
                         }),
                     )
-                    .child("+ 新建小版本…"),
+                    .child("+ 新建里程碑…"),
             )
             .when(current_release_id.is_some(), |el| {
                 el.child(
@@ -619,7 +712,7 @@ pub(crate) fn render_release_picker(
                                 this.assign_task_release(task_id, None, window, cx);
                             }),
                         )
-                        .child("取消版本绑定"),
+                        .child("取消关联里程碑"),
                 )
             })
     };

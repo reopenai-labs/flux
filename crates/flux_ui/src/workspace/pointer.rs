@@ -11,7 +11,7 @@ use super::WorkspaceView;
 use super::calendar::noon_timestamp;
 use super::compute_default_left_date;
 use crate::gantt::ProgressBucket;
-use crate::gantt::{INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH, clamp_inspector_width};
+use crate::gantt::{MIN_TIMELINE_WIDTH, clamp_inspector_width};
 use flux_core::CivilDate;
 use flux_core::StageId;
 use flux_core::StageState;
@@ -304,7 +304,13 @@ impl WorkspaceView {
         next_scroll: f32,
         cx: &mut Context<'_, Self>,
     ) {
-        let clamped_x = -next_scroll.max(0.0);
+        let today = CivilDate::today();
+        let (_, total_days) = self.compute_timeline_window_at(today);
+        let day_width = self.day_width().max(1.0);
+        let viewport_w = f32::from(self.timeline_h_scroll.bounds().size.width).max(day_width);
+        #[allow(clippy::cast_precision_loss)]
+        let max_h = (total_days.max(1) as f32 * day_width - viewport_w).max(0.0);
+        let clamped_x = -next_scroll.clamp(0.0, max_h);
         self.timeline_h_scroll
             .set_offset(point(px(clamped_x), px(0.0)));
         if (self.last_history_scroll_x.get() - clamped_x).abs() > 0.5 {
@@ -461,11 +467,14 @@ impl WorkspaceView {
         let max_h = f32::from(self.timeline_h_scroll.max_offset().x).max(0.0);
         let offset = self.timeline_h_scroll.offset();
         let clamped_x = f32::from(offset.x).clamp(-max_h, 0.0);
-        if (f32::from(offset.x) - clamped_x).abs() > 0.5 || f32::from(offset.y).abs() > 0.5 {
+        let corrected =
+            (f32::from(offset.x) - clamped_x).abs() > 0.5 || f32::from(offset.y).abs() > 0.5;
+        if corrected {
             self.timeline_h_scroll
                 .set_offset(point(px(clamped_x), px(0.0)));
         }
-        if (self.last_history_scroll_x.get() - clamped_x).abs() > 0.5 {
+        let delta_x = (self.last_history_scroll_x.get() - clamped_x).abs();
+        if delta_x > 0.5 {
             self.last_history_scroll_x.set(clamped_x);
             if self.timeline_release_menu().is_some() {
                 self.active_overlay = None;
@@ -474,8 +483,10 @@ impl WorkspaceView {
                 self.close_timeline_release_editor(cx);
             }
             self.on_timeline_viewport_moved(clamped_x, cx);
+            cx.notify();
+        } else if delta_x > 0.1 || corrected {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn on_timeline_viewport_moved(&mut self, scroll_left: f32, cx: &mut Context<'_, Self>) {
@@ -667,7 +678,10 @@ impl WorkspaceView {
             .rev()
             .find_map(|prev| (!prev.skipped).then(|| prev.completed_date()).flatten());
         let min_start = stage.ready_date().or(prev_completed);
-        let max_start = CivilDate::today().max(original_start);
+        let max_start = match min_start {
+            Some(min_s) => CivilDate::today().max(original_start).max(min_s),
+            None => CivilDate::today().max(original_start),
+        };
 
         self.clear_all_popovers();
         self.selected_group_id = None;
@@ -697,14 +711,22 @@ impl WorkspaceView {
         if self.hover_pending_task.is_some() {
             self.hover_anchor = event.position;
         }
+        // Release any active pointer drag if the mouse button was released outside
+        // the window (e.g. Cmd+Tab or moving off-screen).
+        if self.active_drag.is_some() && !event.dragging() {
+            self.active_drag = None;
+            cx.notify();
+            return;
+        }
         let current_x: f32 = event.position.x.into();
         if self.dragging_transparency_slider() {
             self.update_transparency_from_x(current_x, window, cx);
             return;
         }
         let viewport_width = f32::from(window.viewport_size().width);
+        let safe_day_width = self.day_width().max(1.0);
         if let Some(mut drag) = self.stage_drag() {
-            let delta_days = ((current_x - drag.start_x) / self.day_width()).round() as i64;
+            let delta_days = ((current_x - drag.start_x) / safe_day_width).round() as i64;
             let mut next = drag.original_start.add_days(delta_days).min(drag.max_start);
             if let Some(min_start) = drag.min_start {
                 next = next.max(min_start);
@@ -717,7 +739,7 @@ impl WorkspaceView {
             return;
         }
         if let Some(mut drag) = self.bar_drag() {
-            let day_width = self.day_width();
+            let day_width = safe_day_width;
             let delta_days = ((current_x - drag.start_x) / day_width).round() as i64;
             if delta_days == drag.last_delta_days {
                 return;
@@ -916,9 +938,11 @@ impl WorkspaceView {
             } else {
                 0.0
             };
-            let available_max =
-                (viewport_width - sidebar_reserved - INSPECTOR_RAIL_WIDTH - MIN_TIMELINE_WIDTH)
-                    .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+            let available_max = (viewport_width
+                - sidebar_reserved
+                - self.inspector_rail_width()
+                - MIN_TIMELINE_WIDTH)
+                .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
             let max_w = self.max_col_width(resize.col_index);
             let new_width = (resize.start_width + delta).clamp(min_w, max_w);
             let frame_delta = new_width - prev_width;
@@ -928,6 +952,14 @@ impl WorkspaceView {
             {
                 self.table_pane_width = (self.table_pane_width + frame_delta)
                     .clamp(MIN_TABLE_PANE_WIDTH, available_max);
+            }
+            let new_total = self.total_table_columns_width();
+            let max_h = (new_total - self.table_pane_width).max(0.0);
+            let cur_x = f32::from(self.table_h_scroll.offset().x);
+            let clamped_x = cur_x.clamp(-max_h, 0.0);
+            if (clamped_x - cur_x).abs() > f32::EPSILON {
+                self.table_h_scroll
+                    .set_offset(point(px(clamped_x), px(0.0)));
             }
             cx.notify();
         }
@@ -962,13 +994,8 @@ impl WorkspaceView {
         }
         if let Some(drag) = self.take_bar_drag() {
             if (drag.current_start != drag.original_start || drag.current_end != drag.original_end)
-                && let Some(task) = self
-                    .tasks
-                    .iter()
-                    .find(|task| task.id == drag.task_id)
-                    .cloned()
+                && self.tasks.iter().any(|task| task.id == drag.task_id)
             {
-                let _ = task;
                 self.queue_task_patch(
                     drag.task_id,
                     TaskPatch {
@@ -984,8 +1011,10 @@ impl WorkspaceView {
         }
         if let Some(drag) = self.take_expected_marker_drag() {
             if drag.current_date != drag.original_date {
-                self.set_single_selected_task(Some(drag.task_id));
-                self.sync_inspector_inputs(cx);
+                if !self.selected_task_ids.contains(&drag.task_id) {
+                    self.set_single_selected_task(Some(drag.task_id));
+                    self.sync_inspector_inputs(cx);
+                }
                 self.update_stage_plan_async(
                     drag.task_id,
                     drag.stage_id,

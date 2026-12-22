@@ -51,12 +51,14 @@ pub struct NewProject {
 }
 
 /// Payload for updating an existing project's metadata.
+///
+/// `current_version` is a read-only derived field managed exclusively by
+/// `project_releases` and is intentionally excluded from manual edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateProject {
     pub name: String,
     pub description: String,
     pub color_hex: u32,
-    pub current_version: String,
     pub task_space_url: String,
 }
 

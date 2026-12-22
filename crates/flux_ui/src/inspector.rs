@@ -74,14 +74,22 @@ impl gpui::Render for DragInspectorTabPreview {
     }
 }
 
-fn inspector_tab_meta(tab: InspectorTab) -> (&'static str, &'static str, &'static str) {
+fn inspector_tab_meta(
+    tab: InspectorTab,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     match tab {
-        InspectorTab::Task => ("rail-task", "inspector-task.svg", "任务详情"),
-        InspectorTab::Releases => ("rail-releases", "inspector-releases.svg", "版本管理"),
-        InspectorTab::Project => ("rail-project", "inspector-project.svg", "项目设置"),
+        InspectorTab::Task => ("rail-task", "inspector-task.svg", "任务详情", "任务"),
+        InspectorTab::Releases => (
+            "rail-releases",
+            "inspector-releases.svg",
+            "里程碑",
+            "里程碑",
+        ),
+        InspectorTab::Project => ("rail-project", "inspector-project.svg", "项目设置", "项目"),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn render_tool_rail(
     view: &WorkspaceView,
     theme: Theme,
@@ -89,21 +97,29 @@ pub(crate) fn render_tool_rail(
 ) -> gpui::AnyElement {
     let active_tab = view.inspector_tab;
     let tab_order = view.inspector_tab_order;
+    let show_labels = view.show_inspector_rail_labels;
+    let hovered_tab = view.hovered_rail_tab;
+    let rail_width = view.inspector_rail_width();
+
     let rail_button = |tab: InspectorTab, cx: &mut Context<'_, WorkspaceView>| {
-        let (id, icon, label) = inspector_tab_meta(tab);
+        let (id, icon, label, short_label) = inspector_tab_meta(tab);
         let active = active_tab == Some(tab);
+        let is_hovered = !show_labels && hovered_tab == Some(tab);
         let drag_payload = DraggedInspectorTab { tab, icon, label };
-        div()
+        let mut btn = div()
             .id(id)
             .group(id)
             .relative()
-            .size(px(28.0))
             .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
             .flex_shrink_0()
             .cursor_pointer()
+            .when(show_labels, |el| {
+                el.w(px(38.0)).py(px(5.0)).flex_col().gap(px(2.0))
+            })
+            .when(!show_labels, |el| el.size(px(28.0)))
             .when(active, |el| {
                 el.bg(theme.accent.opacity(0.14))
                     .text_color(theme.accent_text)
@@ -112,6 +128,18 @@ pub(crate) fn render_tool_rail(
                 el.text_color(theme.text_muted)
                     .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
             })
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                let next = if *hovered { Some(tab) } else { None };
+                if *hovered {
+                    if this.hovered_rail_tab != next {
+                        this.hovered_rail_tab = next;
+                        cx.notify();
+                    }
+                } else if this.hovered_rail_tab == Some(tab) {
+                    this.hovered_rail_tab = None;
+                    cx.notify();
+                }
+            }))
             .on_drag(drag_payload, |payload, _offset, _window, cx| {
                 cx.new(|_| DragInspectorTabPreview {
                     icon: payload.icon,
@@ -133,7 +161,7 @@ pub(crate) fn render_tool_rail(
             .child(
                 svg()
                     .path(icon)
-                    .size(px(18.0))
+                    .size(px(if show_labels { 16.0 } else { 18.0 }))
                     .text_color(if active {
                         theme.accent_text
                     } else {
@@ -142,24 +170,69 @@ pub(crate) fn render_tool_rail(
                     .when(!active, |el| {
                         el.group_hover(id, move |s| s.text_color(theme.text_primary))
                     }),
-            )
-            .when(active, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right(px(2.0))
-                        .top(px(7.0))
-                        .h(px(14.0))
-                        .w(px(2.0))
-                        .rounded_full()
-                        .bg(theme.accent),
-                )
-            })
+            );
+
+        if show_labels {
+            btn = btn.child(
+                div()
+                    .text_size(px(9.5))
+                    .line_height(px(12.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        theme.accent_text
+                    } else {
+                        theme.text_secondary
+                    })
+                    .when(!active, |el| {
+                        el.group_hover(id, move |s| s.text_color(theme.text_primary))
+                    })
+                    .child(short_label),
+            );
+        }
+
+        if active {
+            btn = btn.child(
+                div()
+                    .absolute()
+                    .right(px(2.0))
+                    .top(px(if show_labels { 8.0 } else { 7.0 }))
+                    .bottom(px(if show_labels { 8.0 } else { 7.0 }))
+                    .w(px(2.0))
+                    .rounded_full()
+                    .bg(theme.accent),
+            );
+        }
+
+        if is_hovered {
+            btn = btn.child(
+                div()
+                    .absolute()
+                    .right(px(34.0))
+                    .top(px(3.0))
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .whitespace_nowrap()
+                    .text_size(theme.font_px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child(label),
+            );
+        }
+        btn
     };
 
     let mut rail = div()
         .id("inspector-tool-rail")
-        .w(px(crate::gantt::INSPECTOR_RAIL_WIDTH))
+        .w(px(rail_width))
         .h_full()
         .flex_shrink_0()
         .bg(theme.sidebar)
@@ -169,7 +242,7 @@ pub(crate) fn render_tool_rail(
         .flex_col()
         .items_center()
         .pt(px(6.0))
-        .gap(px(4.0))
+        .gap(px(if show_labels { 6.0 } else { 4.0 }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|_this, _event, _window, cx| {
@@ -970,8 +1043,9 @@ impl WorkspaceView {
             MarkdownTarget::Project(_) => "添加项目备注…",
             MarkdownTarget::Task(_) => "添加备注…",
         };
+        let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
-            let mut input = MultilineInput::new(placeholder, cx);
+            let mut input = MultilineInput::new(placeholder, cx).with_return_focus(return_focus);
             input.set_value(content.clone(), cx);
             input
         });
@@ -1049,7 +1123,6 @@ impl WorkspaceView {
                         name: project.name,
                         description: value,
                         color_hex: project.color_hex,
-                        current_version: project.current_version,
                         task_space_url: project.task_space_url,
                     };
                     self.persist_project_update(project_id, payload, cx);
@@ -1108,12 +1181,6 @@ impl WorkspaceView {
         self.inspector_project_name_error = None;
         self.inspector_project_name_input
             .update(cx, |input, cx| input.set_error_highlight(false, cx));
-        let current_version = self
-            .inspector_project_version_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
         let task_space_url = self
             .inspector_project_task_space_input
             .read(cx)
@@ -1131,10 +1198,7 @@ impl WorkspaceView {
         self.inspector_task_space_error = None;
         self.inspector_project_task_space_input
             .update(cx, |input, cx| input.set_error_highlight(false, cx));
-        if name == project.name
-            && current_version == project.current_version
-            && task_space_url == project.task_space_url
-        {
+        if name == project.name && task_space_url == project.task_space_url {
             return;
         }
         self.inspector_error = None;
@@ -1144,7 +1208,6 @@ impl WorkspaceView {
                 name,
                 description: project.description,
                 color_hex: project.color_hex,
-                current_version,
                 task_space_url,
             },
             cx,
@@ -1171,7 +1234,6 @@ impl WorkspaceView {
                 name: project.name,
                 description: project.description,
                 color_hex,
-                current_version: project.current_version,
                 task_space_url: project.task_space_url,
             },
             cx,
@@ -1189,7 +1251,6 @@ impl WorkspaceView {
             project.name.clone_from(&payload.name);
             project.description.clone_from(&payload.description);
             project.color_hex = payload.color_hex;
-            project.current_version.clone_from(&payload.current_version);
             project.task_space_url.clone_from(&payload.task_space_url);
             self.project_meta_version = self.project_meta_version.wrapping_add(1);
             self.bump_sidebar_version();
@@ -1336,8 +1397,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("成员姓名", cx);
+            let mut input = TextInput::new("成员姓名", cx).with_return_focus(return_focus);
             input.set_value(member.name.clone(), cx);
             input
         });
@@ -1588,8 +1650,9 @@ impl WorkspaceView {
             return;
         };
         self.inspector_release_notes_edit = None;
+        let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("版本号", cx);
+            let mut input = TextInput::new("里程碑名称", cx).with_return_focus(return_focus);
             input.set_value(&release.version, cx);
             input.select_all_text(cx);
             input
@@ -1637,7 +1700,7 @@ impl WorkspaceView {
             return;
         };
         if new_version.is_empty() {
-            self.inspector_error = Some("版本号不能为空".into());
+            self.inspector_error = Some("里程碑名称不能为空".into());
             cx.notify();
             return;
         }
@@ -1673,8 +1736,10 @@ impl WorkspaceView {
             return;
         };
         self.inspector_release_rename = None;
+        let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("版本说明（可选）", cx);
+            let mut input =
+                TextInput::new("里程碑说明（可选）", cx).with_return_focus(return_focus);
             input.set_value(&release.notes, cx);
             input
         });
@@ -1750,7 +1815,7 @@ impl WorkspaceView {
             .trim()
             .to_string();
         if version.is_empty() {
-            self.inspector_error = Some("版本号不能为空".into());
+            self.inspector_error = Some("里程碑名称不能为空".into());
             cx.notify();
             return;
         }
@@ -1778,16 +1843,18 @@ impl WorkspaceView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(created) => {
-                        let input = this.inspector_new_release_version_input.clone();
-                        input.update(cx, |input, cx| input.set_value("", cx));
-                        let notes_input = this.inspector_new_release_notes_input.clone();
-                        notes_input.update(cx, |input, cx| input.set_value("", cx));
-                        this.inspector_new_release_date = None;
-                        this.inspector_adding_release = false;
-                        this.inspector_highlighted_release_id = Some(created.id);
-                        this.inspector_error = None;
+                        if this.selected_project_id == Some(project_id) {
+                            let input = this.inspector_new_release_version_input.clone();
+                            input.update(cx, |input, cx| input.set_value("", cx));
+                            let notes_input = this.inspector_new_release_notes_input.clone();
+                            notes_input.update(cx, |input, cx| input.set_value("", cx));
+                            this.inspector_new_release_date = None;
+                            this.inspector_adding_release = false;
+                            this.inspector_highlighted_release_id = Some(created.id);
+                            this.inspector_error = None;
+                            this.trigger_inspector_save_feedback(cx);
+                        }
                         this.refresh_project_releases_for(project_id, cx);
-                        this.trigger_inspector_save_feedback(cx);
                     }
                     Err(err) => {
                         if this.selected_project_id == Some(project_id) {
@@ -1872,34 +1939,36 @@ impl WorkspaceView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(updated) => {
-                        if this
-                            .inspector_release_rename
-                            .as_ref()
-                            .is_some_and(|state| state.release_id == release_id)
-                        {
-                            this.inspector_release_rename = None;
+                        if this.selected_project_id == Some(project_id) {
+                            if this
+                                .inspector_release_rename
+                                .as_ref()
+                                .is_some_and(|state| state.release_id == release_id)
+                            {
+                                this.inspector_release_rename = None;
+                            }
+                            if this
+                                .inspector_release_notes_edit
+                                .as_ref()
+                                .is_some_and(|state| state.release_id == release_id)
+                            {
+                                this.inspector_release_notes_edit = None;
+                            }
+                            this.inspector_error = None;
+                            this.trigger_inspector_save_feedback(cx);
+                            if previous_date != updated.release_date
+                                && let Some(date) = updated.release_date
+                                && !this.is_date_visible_in_timeline(date)
+                            {
+                                this.status_message = Some(format!(
+                                    "已将 {} 调整至 {}月{}日",
+                                    updated.version,
+                                    date.month(),
+                                    date.day()
+                                ));
+                            }
                         }
-                        if this
-                            .inspector_release_notes_edit
-                            .as_ref()
-                            .is_some_and(|state| state.release_id == release_id)
-                        {
-                            this.inspector_release_notes_edit = None;
-                        }
-                        this.inspector_error = None;
                         this.refresh_project_releases_for(project_id, cx);
-                        this.trigger_inspector_save_feedback(cx);
-                        if previous_date != updated.release_date
-                            && let Some(date) = updated.release_date
-                            && !this.is_date_visible_in_timeline(date)
-                        {
-                            this.status_message = Some(format!(
-                                "已将 {} 调整至 {}月{}日",
-                                updated.version,
-                                date.month(),
-                                date.day()
-                            ));
-                        }
                     }
                     Err(err) => {
                         if this.selected_project_id == Some(project_id) {
@@ -1936,18 +2005,18 @@ impl WorkspaceView {
             .filter(|task| task.release_id == Some(release_id))
             .count();
         let message = if bound_count == 0 {
-            format!("确定删除版本「{}」？", release.version)
+            format!("确定删除里程碑「{}」？", release.version)
         } else {
             format!(
-                "该版本当前关联了 {bound_count} 个任务。删除版本不会删除这些任务，它们将转为「未分配版本」状态。"
+                "该里程碑当前关联了 {bound_count} 个任务。删除里程碑不会删除这些任务，它们将转为「未关联里程碑」状态。"
             )
         };
         self.clear_all_popovers();
         self.open_confirm_dialog(
             ConfirmDialog {
-                title: format!("删除版本 {}", release.version),
+                title: format!("删除里程碑 {}", release.version),
                 message,
-                confirm_label: "删除版本".into(),
+                confirm_label: "删除里程碑".into(),
                 destructive: true,
                 action: ConfirmAction::DeleteRelease {
                     project_id,
@@ -2013,7 +2082,20 @@ impl WorkspaceView {
                         if this.inspector_highlighted_release_id == Some(release_id) {
                             this.inspector_highlighted_release_id = None;
                         }
+                        if this
+                            .publish_release_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.release_id == release_id)
+                        {
+                            this.publish_release_dialog = None;
+                        }
                         if this.selected_project_id == Some(project_id) {
+                            if this.filter_release
+                                == Some(crate::workspace::ReleaseFilter::Release(release_id))
+                            {
+                                this.filter_release = None;
+                                this.bump_filter_version();
+                            }
                             let mut changed = false;
                             for task in &mut this.tasks {
                                 if task.release_id == Some(release_id) {
@@ -2024,10 +2106,10 @@ impl WorkspaceView {
                             if changed {
                                 this.bump_tasks_version();
                             }
+                            this.inspector_error = None;
+                            this.trigger_inspector_save_feedback(cx);
                         }
-                        this.inspector_error = None;
                         this.refresh_project_releases_for(project_id, cx);
-                        this.trigger_inspector_save_feedback(cx);
                     }
                     Err(err) => {
                         if this.selected_project_id == Some(project_id) {
@@ -2346,7 +2428,7 @@ impl WorkspaceView {
                 for name in &additions {
                     if !assignees
                         .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(name))
+                        .any(|existing| flux_core::member_name_eq(existing, name))
                     {
                         assignees.push(name.clone());
                     }
@@ -2355,9 +2437,10 @@ impl WorkspaceView {
                 slice
             })
             .collect();
-        self.inspector_batch_assignee_input
-            .update(cx, |input, cx| input.set_value("", cx));
-        self.apply_batch_slices(before, after, "批量追加负责人", cx);
+        if self.apply_batch_slices(before, after, "批量追加负责人", cx) {
+            self.inspector_batch_assignee_input
+                .update(cx, |input, cx| input.set_value("", cx));
+        }
     }
 
     pub(crate) fn batch_remove_common_assignee(&mut self, name: &str, cx: &mut Context<'_, Self>) {
@@ -2372,11 +2455,11 @@ impl WorkspaceView {
             .map(|mut slice| {
                 slice
                     .assignees
-                    .retain(|existing| !existing.eq_ignore_ascii_case(name));
+                    .retain(|existing| !flux_core::member_name_eq(existing, name));
                 slice
             })
             .collect();
-        self.apply_batch_slices(before, after, "批量移除负责人", cx);
+        let _ = self.apply_batch_slices(before, after, "批量移除负责人", cx);
     }
 
     pub(crate) fn batch_set_priority(
@@ -2417,9 +2500,6 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        self.inspector_error = None;
-        self.inspector_batch_shift_input
-            .update(cx, |input, cx| input.set_value("", cx));
         let ids = if let Some(group_id) = self.selected_group_id {
             self.tasks
                 .iter()
@@ -2432,7 +2512,11 @@ impl WorkspaceView {
         if ids.is_empty() || delta == 0 {
             return;
         }
-        self.shift_tasks_schedule(&ids, delta, self.inspector_shift_workdays, cx);
+        if self.shift_tasks_schedule(&ids, delta, self.inspector_shift_workdays, cx) {
+            self.inspector_error = None;
+            self.inspector_batch_shift_input
+                .update(cx, |input, cx| input.set_value("", cx));
+        }
     }
 
     pub(crate) fn shift_group_schedule(
@@ -2451,7 +2535,7 @@ impl WorkspaceView {
         if ids.is_empty() || delta == 0 {
             return;
         }
-        self.shift_tasks_schedule(&ids, delta, workdays, cx);
+        let _ = self.shift_tasks_schedule(&ids, delta, workdays, cx);
     }
 
     pub(crate) fn shift_tasks_schedule(
@@ -2460,7 +2544,7 @@ impl WorkspaceView {
         delta: i64,
         workdays: bool,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         let before = self.slices_for_tasks(ids);
         let mut after = Vec::with_capacity(before.len());
         for slice in &before {
@@ -2491,10 +2575,13 @@ impl WorkspaceView {
                             let shifted = stage
                                 .planned_end
                                 .map(|date| self.calendar.shift_workdays(date, delta, scope));
-                            let clamped = match (shifted, stage.started_date()) {
-                                (Some(date), Some(started)) => Some(date.max(started)),
-                                (date, _) => date,
-                            };
+                            let clamped = shifted.map(|date| {
+                                let floor =
+                                    stage.started_date().map_or(next.start_date, |started| {
+                                        started.max(next.start_date)
+                                    });
+                                date.clamp(floor, next.end_date.max(floor))
+                            });
                             (stage.id, clamped)
                         }
                     })
@@ -2510,10 +2597,13 @@ impl WorkspaceView {
                             (stage.id, stage.planned_end)
                         } else {
                             let shifted = stage.planned_end.map(|date| date.add_days(delta));
-                            let clamped = match (shifted, stage.started_date()) {
-                                (Some(date), Some(started)) => Some(date.max(started)),
-                                (date, _) => date,
-                            };
+                            let clamped = shifted.map(|date| {
+                                let floor =
+                                    stage.started_date().map_or(next.start_date, |started| {
+                                        started.max(next.start_date)
+                                    });
+                                date.clamp(floor, next.end_date.max(floor))
+                            });
                             (stage.id, clamped)
                         }
                     })
@@ -2521,7 +2611,7 @@ impl WorkspaceView {
             }
             after.push(next);
         }
-        self.apply_batch_slices(before, after, "平移排期", cx);
+        self.apply_batch_slices(before, after, "平移排期", cx)
     }
 
     pub(crate) fn slices_for_tasks(&self, ids: &[TaskId]) -> Vec<TaskFieldSlice> {
@@ -2537,15 +2627,17 @@ impl WorkspaceView {
         after: Vec<TaskFieldSlice>,
         label: &'static str,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         let Some(project_id) = self.selected_project_id else {
-            return;
+            return false;
         };
         if before.is_empty() || before == after {
-            return;
+            return false;
         }
         let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
+            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+            cx.notify();
+            return false;
         };
         self.apply_field_slices_locally(&after, cx);
         let task_repo = self.task_repo.clone();
@@ -2581,6 +2673,7 @@ impl WorkspaceView {
         })
         .detach();
         cx.notify();
+        true
     }
 
     pub(crate) fn apply_field_slices_locally(

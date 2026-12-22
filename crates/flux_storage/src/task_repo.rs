@@ -21,6 +21,7 @@ use crate::project_repo::upsert_members_active;
 use groups::prune_undersized_groups;
 use mapping::fetch_task_with_pipeline;
 use mapping::map_task_row;
+pub(crate) use mapping::parse_lenient_string_list;
 use mapping::query_milestones_for_project;
 use mapping::query_stages_for_project;
 use mapping::serialize_links;

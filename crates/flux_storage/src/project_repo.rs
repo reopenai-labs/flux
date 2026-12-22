@@ -127,11 +127,13 @@ impl ProjectRepository {
     }
 
     /// Updates an existing project's metadata (description is preserved verbatim).
+    ///
+    /// `current_version` is derived exclusively from `project_releases` and is not
+    /// modified here.
     pub fn update(&self, id: ProjectId, input: &UpdateProject) -> Result<Project, StorageError> {
         let name = input.name.trim();
         let description = &input.description;
         let color_hex = i64::from(input.color_hex);
-        let current_version = input.current_version.trim();
         let task_space_url = input.task_space_url.trim();
         if !task_space_url.is_empty()
             && let Err(err) = flux_core::validate_external_url(task_space_url)
@@ -147,18 +149,10 @@ impl ProjectRepository {
                  SET name = ?1,
                      description = ?2,
                      color_hex = ?3,
-                     current_version = ?4,
-                     task_space_url = ?5,
+                     task_space_url = ?4,
                      updated_at = unixepoch()
-                 WHERE id = ?6",
-                params![
-                    name,
-                    description,
-                    color_hex,
-                    current_version,
-                    task_space_url,
-                    id.as_i64()
-                ],
+                 WHERE id = ?5",
+                params![name, description, color_hex, task_space_url, id.as_i64()],
             )?;
 
             if affected == 0 {
@@ -576,24 +570,35 @@ impl ProjectRepository {
     }
 
     /// Reverts a published release back to unreleased without altering task statuses.
+    ///
+    /// Idempotent: if the release is already unreleased, returns it unchanged
+    /// without touching `updated_at`.
     pub fn unpublish_release(
         &self,
         project_id: ProjectId,
         release_id: ProjectReleaseId,
     ) -> Result<ProjectRelease, StorageError> {
         self.db.with_transaction(|tx| {
-            let affected = tx.execute(
+            let current = {
+                let mut stmt = tx.prepare_cached(RELEASE_BY_ID_SQL)?;
+                stmt.query_row(params![release_id.as_i64()], map_release_row)
+                    .optional()?
+            };
+            let Some(current) = current.filter(|release| release.project_id == project_id) else {
+                return Err(StorageError::NotFound(format!(
+                    "release {}",
+                    release_id.as_i64()
+                )));
+            };
+            if !current.released {
+                return Ok(current);
+            }
+            tx.execute(
                 "UPDATE project_releases
                  SET released = 0, updated_at = unixepoch()
                  WHERE id = ?1 AND project_id = ?2",
                 params![release_id.as_i64(), project_id.as_i64()],
             )?;
-            if affected == 0 {
-                return Err(StorageError::NotFound(format!(
-                    "release {}",
-                    release_id.as_i64()
-                )));
-            }
             recompute_current_version(tx, project_id)?;
             let mut stmt = tx.prepare_cached(RELEASE_BY_ID_SQL)?;
             stmt.query_row(params![release_id.as_i64()], map_release_row)
@@ -763,19 +768,17 @@ fn mark_release_tasks_shipped(
 
     for task_id in ready_task_ids {
         update_stage.execute(params![now, task_id])?;
-        let actual_at: i64 = query_stage_completed
+        let release_stage_completed: Option<i64> = query_stage_completed
             .query_row(params![task_id], |row| row.get::<_, Option<i64>>(0))
             .optional()?
-            .flatten()
-            .unwrap_or(now);
-        upsert_milestone.execute(params![task_id, actual_at])?;
-        let completed_iso = flux_core::date_from_unix(actual_at).format_iso();
-        let effective_iso = if completed_iso.as_str() < today_iso.as_str() {
-            &today_iso
+            .flatten();
+        if let Some(actual_at) = release_stage_completed {
+            upsert_milestone.execute(params![task_id, actual_at])?;
+            let completed_iso = flux_core::date_from_unix(actual_at).format_iso();
+            update_task.execute(params![completed_iso, now, task_id])?;
         } else {
-            &completed_iso
-        };
-        update_task.execute(params![effective_iso, now, task_id])?;
+            update_task.execute(params![today_iso, now, task_id])?;
+        }
     }
     Ok(())
 }
@@ -957,12 +960,11 @@ fn replace_assignee_json(
     old_name: &str,
     new_name: &str,
 ) -> Result<(String, bool), StorageError> {
-    let items: Vec<String> = serde_json::from_str(raw)
-        .map_err(|err| StorageError::InvalidData(format!("invalid assignees_json: {err}")))?;
+    let items = crate::task_repo::parse_lenient_string_list(raw, "assignees_json");
     let mut changed = false;
     let mut output: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
-        let value = if item.eq_ignore_ascii_case(old_name) {
+        let value = if flux_core::member_name_eq(&item, old_name) {
             changed = true;
             new_name.to_string()
         } else {
@@ -970,7 +972,7 @@ fn replace_assignee_json(
         };
         if !output
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&value))
+            .any(|existing| flux_core::member_name_eq(existing, &value))
         {
             output.push(value);
         }
@@ -1094,7 +1096,6 @@ mod tests {
                 name: "Beta v2".into(),
                 description: "Updated\n\n- item".into(),
                 color_hex: PROJECT_COLORS[3],
-                current_version: "v2.0.0".into(),
                 task_space_url: "https://jira.example.com/browse".into(),
             },
         )?;
@@ -1114,7 +1115,6 @@ mod tests {
                 name: "Beta v2".into(),
                 description: "Updated\n\n- item".into(),
                 color_hex: PROJECT_COLORS[3],
-                current_version: "v2.0.0".into(),
                 task_space_url: String::new(),
             },
         )?;
@@ -1125,7 +1125,6 @@ mod tests {
                 name: "Beta v2".into(),
                 description: "Updated\n\n- item".into(),
                 color_hex: PROJECT_COLORS[3],
-                current_version: "v2.0.0".into(),
                 task_space_url: "not a url".into(),
             },
         );

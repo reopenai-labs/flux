@@ -99,10 +99,13 @@ impl WorkspaceView {
             .as_deref()
             .map_or(TimelineScale::Day, TimelineScale::parse);
         let calendar_only = state.calendar_only.unwrap_or(false);
-        let calendar_name_input = cx.new(|cx| TextInput::new("日历名称", cx));
-        let calendar_url_input =
-            cx.new(|cx| TextInput::new("https://.../holidays.ics 或本地 .ics 文件", cx));
         let workspace_focus = cx.focus_handle();
+        let calendar_name_input =
+            cx.new(|cx| TextInput::new("日历名称", cx).with_return_focus(workspace_focus.clone()));
+        let calendar_url_input = cx.new(|cx| {
+            TextInput::new("https://.../holidays.ics 或本地 .ics 文件", cx)
+                .with_return_focus(workspace_focus.clone())
+        });
         let search_input =
             cx.new(|cx| TextInput::new("搜索任务…", cx).with_return_focus(workspace_focus.clone()));
         let mut search_subscriptions = Vec::new();
@@ -159,7 +162,7 @@ impl WorkspaceView {
             TextInput::new("如 v2.5 或 v2.4.1", cx).with_return_focus(workspace_focus.clone())
         });
         let inspector_new_release_notes_input = cx.new(|cx| {
-            TextInput::new("版本说明（可选）", cx).with_return_focus(workspace_focus.clone())
+            TextInput::new("里程碑说明（可选）", cx).with_return_focus(workspace_focus.clone())
         });
         let inspector_group_name_input = cx.new(|cx| {
             TextInput::new_title("分组名称", cx)
@@ -180,6 +183,7 @@ impl WorkspaceView {
         let inspector_tab = state.inspector_tab.as_deref().and_then(InspectorTab::parse);
         let inspector_tab_order =
             InspectorTab::sanitize_order(state.inspector_tab_order.as_deref());
+        let show_inspector_rail_labels = state.show_inspector_rail_labels.unwrap_or(false);
         let inspector_desc_resized = state.inspector_desc_height.is_some();
         let inspector_desc_height = state.inspector_desc_height.unwrap_or(136.0).clamp(
             crate::inspector::NOTES_HARD_MIN_H,
@@ -437,7 +441,6 @@ impl WorkspaceView {
             pending_stage_tasks: std::collections::HashSet::new(),
             task_write_queue: std::collections::VecDeque::new(),
             task_write_in_flight_project: None,
-            write_generation: 0,
             pending_data_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             undo_stack: super::undo::UndoStack::new(),
             undo_notice: None,
@@ -499,6 +502,8 @@ impl WorkspaceView {
             inspector_departed_expanded: false,
             inspector_color_picker_open: false,
             inspector_group_picker_open: false,
+            show_inspector_rail_labels,
+            hovered_rail_tab: None,
             _inspector_subscriptions: inspector_subscriptions,
             last_synced_theme_mode: None,
             sidebar_view,
@@ -508,6 +513,30 @@ impl WorkspaceView {
         view.clamp_layout_widths(saved_window_width);
         view.bootstrap_data(cx);
         view
+    }
+
+    /// Current width of the right-hand inspector tool rail (expands slightly when
+    /// persistent labels below icons are enabled).
+    pub(crate) fn inspector_rail_width(&self) -> f32 {
+        if self.show_inspector_rail_labels {
+            crate::gantt::INSPECTOR_RAIL_WIDTH_LABELED
+        } else {
+            INSPECTOR_RAIL_WIDTH
+        }
+    }
+
+    /// Toggles persistent labels below icons on the right-hand inspector tool rail.
+    pub(crate) fn toggle_inspector_rail_labels(&mut self, cx: &mut Context<'_, Self>) {
+        self.show_inspector_rail_labels = !self.show_inspector_rail_labels;
+        self.hovered_rail_tab = None;
+        self.state.show_inspector_rail_labels = Some(self.show_inspector_rail_labels);
+        self.persist_ui_state(cx);
+        crate::actions::register_app_menus(
+            cx,
+            Some(self.col_visible),
+            self.show_inspector_rail_labels,
+        );
+        cx.notify();
     }
 
     /// Clamps sidebar and table pane widths to fit the current window width.
@@ -523,7 +552,7 @@ impl WorkspaceView {
             0.0
         };
         let max_pane =
-            (viewport_width - reserved_sidebar - INSPECTOR_RAIL_WIDTH - MIN_TIMELINE_WIDTH)
+            (viewport_width - reserved_sidebar - self.inspector_rail_width() - MIN_TIMELINE_WIDTH)
                 .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         if self.table_pane_width > max_pane {
             self.table_pane_width = max_pane;
@@ -702,13 +731,13 @@ impl WorkspaceView {
             let matches_task = task
                 .assignees
                 .iter()
-                .any(|item| item.eq_ignore_ascii_case(assignee));
+                .any(|item| flux_core::member_name_eq(item, assignee));
             let matches_stage = task.stages.iter().any(|stage| {
                 !stage.skipped
                     && stage
                         .assignees
                         .iter()
-                        .any(|item| item.eq_ignore_ascii_case(assignee))
+                        .any(|item| flux_core::member_name_eq(item, assignee))
             });
             if !matches_task && !matches_stage {
                 return false;
@@ -771,14 +800,17 @@ impl WorkspaceView {
     }
 
     pub(super) fn bootstrap_data(&mut self, cx: &mut Context<'_, Self>) {
+        self.bootstrap_core_data(cx);
+        self.bootstrap_calendar_data(cx);
+    }
+
+    fn bootstrap_core_data(&mut self, cx: &mut Context<'_, Self>) {
         let epoch = self.next_tasks_epoch();
-        let cal_epoch = self.next_calendar_epoch();
         let project_repo = self.project_repo.clone();
         let task_repo = self.task_repo.clone();
-        let calendar_repo = self.calendar_repo.clone();
-        let calendar_config = self.config.clone();
         let preferred_id = self.state.last_project_id.map(ProjectId);
 
+        // Stream 1: Core first-paint data (projects, releases, active project's tasks & members).
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
@@ -790,19 +822,18 @@ impl WorkspaceView {
                         .filter(|id| projects.iter().any(|p| p.id == *id))
                         .or_else(|| projects.first().map(|p| p.id));
                     let (tasks, groups, members, releases) = match selected_id {
-                        Some(id) => (
-                            task_repo.list_by_project(id)?,
-                            task_repo.list_groups_by_project(id)?,
-                            project_repo.list_members(id)?,
-                            project_repo.list_releases(id)?,
-                        ),
+                        Some(id) => {
+                            let releases =
+                                releases_by_project.get(&id).cloned().unwrap_or_default();
+                            (
+                                task_repo.list_by_project(id)?,
+                                task_repo.list_groups_by_project(id)?,
+                                project_repo.list_members(id)?,
+                                releases,
+                            )
+                        }
                         None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
                     };
-                    let events = calendar_repo.load_events()?;
-                    let overrides = calendar_repo.load_overrides()?;
-                    let sync_states = calendar_repo.load_sync_states()?;
-                    let filtered = filter_calendar_events(events, &calendar_config);
-                    let calendar = WorkCalendar::new(filtered, overrides.clone());
                     Ok::<_, flux_storage::StorageError>((
                         projects,
                         summaries,
@@ -812,9 +843,6 @@ impl WorkspaceView {
                         groups,
                         members,
                         releases,
-                        calendar,
-                        overrides,
-                        sync_states,
                     ))
                 })
                 .await;
@@ -833,9 +861,6 @@ impl WorkspaceView {
                         groups,
                         members,
                         releases,
-                        calendar,
-                        overrides,
-                        sync_states,
                     )) => {
                         this.projects = projects;
                         this.project_summaries = summaries;
@@ -849,20 +874,54 @@ impl WorkspaceView {
                         this.task_groups = groups;
                         this.bump_tasks_version();
                         this.sync_inspector_inputs(cx);
-                        if this.calendar_epoch == cal_epoch {
-                            this.calendar = Arc::new(calendar);
-                            this.calendar_overrides = overrides;
-                            this.calendar_sync_states = sync_states;
-                            this.calendar_sync_version = this.calendar_sync_version.wrapping_add(1);
-                        }
                         this.set_single_selected_task(None);
                         this.scroll_timeline_for_loaded_project(cx);
                         this.scroll_releases_to_current_version(cx);
-                        this.sync_calendars(false, cx);
                     }
                     Err(err) => {
                         error!(error = %err, "failed to load projects from sqlite");
                         this.status_message = Some("加载数据失败，请重试".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn bootstrap_calendar_data(&mut self, cx: &mut Context<'_, Self>) {
+        let cal_epoch = self.next_calendar_epoch();
+        let calendar_repo = self.calendar_repo.clone();
+        let calendar_config = self.config.clone();
+
+        // Stream 2: Calendar events & overrides loaded asynchronously so they never block first paint.
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let events = calendar_repo.load_events()?;
+                    let overrides = calendar_repo.load_overrides()?;
+                    let sync_states = calendar_repo.load_sync_states()?;
+                    let filtered = filter_calendar_events(events, &calendar_config);
+                    let calendar = WorkCalendar::new(filtered, overrides.clone());
+                    Ok::<_, flux_storage::StorageError>((calendar, overrides, sync_states))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.calendar_epoch != cal_epoch {
+                    return;
+                }
+                match loaded {
+                    Ok((calendar, overrides, sync_states)) => {
+                        this.calendar = Arc::new(calendar);
+                        this.calendar_overrides = overrides;
+                        this.calendar_sync_states = sync_states;
+                        this.calendar_sync_version = this.calendar_sync_version.wrapping_add(1);
+                        this.sync_calendars(false, cx);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to load calendar cache from sqlite");
                     }
                 }
                 cx.notify();
@@ -1305,11 +1364,15 @@ impl WorkspaceView {
             .find(|&idx| self.col_visible[idx])
     }
 
-    /// Maximum width allowed for a column while dragging its divider: capped at
-    /// the widest cell (or header) in that column so columns cannot be dragged
-    /// into empty space beyond their longest content.
+    /// Maximum width allowed for a column while dragging its divider: reserves
+    /// 20% manual drag headroom beyond the auto-fitted width so every column can
+    /// always be widened smoothly without hitting a hard wall.
     pub(crate) fn max_col_width(&self, col_index: usize) -> f32 {
-        self.compute_fitted_column_width(col_index)
+        let min_w = MIN_COL_WIDTHS
+            .get(col_index)
+            .copied()
+            .unwrap_or(super::MAX_COL_WIDTH);
+        (self.compute_fitted_column_width(col_index) * 1.20).clamp(min_w, super::MAX_COL_WIDTH)
     }
 
     /// Ensures the derived Gantt cache matches the current workspace inputs.

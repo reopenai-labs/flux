@@ -9,7 +9,7 @@ use flux_core::{
 };
 use gpui::{
     Context, Div, FontWeight, Hsla, IntoElement, MouseButton, SharedString, Stateful, Window,
-    anchored, deferred, div, point, prelude::*, px, rgb,
+    anchored, deferred, div, prelude::*, px, rgb,
 };
 
 pub(super) fn render_header_context_menu(
@@ -301,13 +301,12 @@ pub(super) fn render_date_cell_menu(
     menu: DateCellMenu,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
-    let task = view.tasks.iter().find(|task| task.id == menu.task_id);
-    let stages = task.map_or_else(Vec::new, |task| task.stages.clone());
-    let project_id = task.map_or_else(
-        || view.selected_project_id.unwrap_or(ProjectId(0)),
-        |task| task.project_id,
-    );
+) -> gpui::AnyElement {
+    let Some(task) = view.tasks.iter().find(|task| task.id == menu.task_id) else {
+        return div().into_any_element();
+    };
+    let stages = task.stages.clone();
+    let project_id = task.project_id;
     let task_scope = WorkScope::task(project_id, menu.task_id);
     let planned_date = view
         .calendar
@@ -478,6 +477,7 @@ pub(super) fn render_date_cell_menu(
             ),
     )
     .with_priority(3)
+    .into_any_element()
 }
 
 pub(super) fn context_menu_action(
@@ -518,7 +518,7 @@ pub(super) fn render_task_context_menu(
     menu: TaskContextMenu,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
+) -> gpui::AnyElement {
     let task_id = menu.task_id;
     let date = menu.date;
     let position = menu.position;
@@ -661,8 +661,14 @@ pub(super) fn render_task_context_menu(
                 .snap_to_window_with_margin(px(8.0))
                 .child(panel),
         )
-        .with_priority(2);
+        .with_priority(2)
+        .into_any_element();
     }
+
+    let Some(task_ref) = task else {
+        return div().into_any_element();
+    };
+    let task = Some(task_ref);
 
     let task_group_id = task.and_then(|t| t.group_id);
     let task_links: Vec<flux_core::TaskLink> = task.map_or_default(|t| t.links.clone());
@@ -779,12 +785,7 @@ pub(super) fn render_task_context_menu(
                 theme,
                 cx,
                 move |this, _window, cx| {
-                    this.open_date_cell_menu(
-                        task_id,
-                        date,
-                        point(position.x + px(204.0), position.y),
-                        cx,
-                    );
+                    this.open_date_cell_menu(task_id, date, position, cx);
                 },
             ))
         })
@@ -904,6 +905,7 @@ pub(super) fn render_task_context_menu(
             .child(panel),
     )
     .with_priority(2)
+    .into_any_element()
 }
 
 fn render_context_link_row(
@@ -959,15 +961,21 @@ pub(super) fn render_group_context_menu(
     menu: GroupContextMenu,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
+) -> gpui::AnyElement {
     let group_id = menu.group_id;
     let position = menu.position;
-    let group = view.task_groups.iter().find(|g| g.id == group_id);
-    let title: SharedString = group
-        .map(|g| g.name.trim())
-        .filter(|name| !name.is_empty())
-        .map_or_else(|| "未命名分组".into(), |name| name.to_string().into());
-    let current_color = group.map_or(GROUP_COLORS[0], |g| g.color_hex);
+    let Some(group) = view.task_groups.iter().find(|g| g.id == group_id) else {
+        return div().into_any_element();
+    };
+    let title: SharedString = {
+        let name = group.name.trim();
+        if name.is_empty() {
+            "未命名分组".into()
+        } else {
+            name.to_string().into()
+        }
+    };
+    let current_color = group.color_hex;
 
     let panel = div()
         .w(px(208.0))
@@ -1074,6 +1082,7 @@ pub(super) fn render_group_context_menu(
             .child(panel),
     )
     .with_priority(2)
+    .into_any_element()
 }
 
 pub(super) fn filter_chip(
@@ -1347,7 +1356,7 @@ pub(super) fn render_filter_popover(
                                     div()
                                         .text_size(theme.font_px(11.0))
                                         .text_color(theme.text_muted)
-                                        .child("所属版本"),
+                                        .child("所属里程碑"),
                                 )
                                 .child(div().flex().flex_wrap().gap_1().children(release_chips)),
                         )

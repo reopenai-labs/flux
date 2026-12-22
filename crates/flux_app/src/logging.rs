@@ -28,26 +28,26 @@ pub fn init(paths: &AppPaths) -> Option<WorkerGuard> {
     if let Some(appender) = file_appender {
         let (non_blocking, guard) = tracing_appender::non_blocking(appender);
         if stdout_enabled {
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(env_filter)
                 .with(fmt::layer().with_ansi(false).with_writer(non_blocking))
                 .with(fmt::layer().compact())
-                .init();
+                .try_init();
         } else {
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(env_filter)
                 .with(fmt::layer().with_ansi(false).with_writer(non_blocking))
-                .init();
+                .try_init();
         }
         Some(guard)
     } else {
         if stdout_enabled {
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(env_filter)
                 .with(fmt::layer().compact())
-                .init();
+                .try_init();
         } else {
-            tracing_subscriber::registry().with(env_filter).init();
+            let _ = tracing_subscriber::registry().with(env_filter).try_init();
         }
         None
     }

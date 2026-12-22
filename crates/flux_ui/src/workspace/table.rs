@@ -59,7 +59,7 @@ impl WorkspaceView {
         self.table_h_scroll
             .set_offset(point(px(-cur_scroll), px(0.0)));
         self.persist_ui_state(cx);
-        register_app_menus(cx, Some(self.col_visible));
+        register_app_menus(cx, Some(self.col_visible), self.show_inspector_rail_labels);
         cx.notify();
     }
 
@@ -95,7 +95,8 @@ impl WorkspaceView {
         );
     }
 
-    /// Starts inline editing directly inside a clicked blank row's title cell.
+    /// Starts inline editing directly inside one of the two reserved blank rows
+    /// at the end of the active iteration section.
     pub(crate) fn begin_blank_row_edit(
         &mut self,
         blank_row_index: usize,
@@ -104,15 +105,7 @@ impl WorkspaceView {
     ) {
         if self.history_mode_active.get() {
             self.jump_timeline_to_today(cx);
-            let max_v = f32::from(self.task_v_scroll.max_offset().y).max(0.0);
-            self.task_v_scroll
-                .set_offset(gpui::point(gpui::px(0.0), gpui::px(-max_v)));
         }
-        let committing_new_row = self.active_cell_edit().is_some_and(|edit| {
-            matches!(edit.target, CellEditTarget::NewRowTitle(_))
-                && !edit.input.read(cx).value().trim().is_empty()
-        });
-
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -122,16 +115,8 @@ impl WorkspaceView {
         self.clear_all_popovers();
         self.clear_task_selection(cx);
 
-        // Committing a non-empty blank row inserts a task above the blank rows,
-        // shifting all subsequent blank row indices down by 1.
-        let target_index = if committing_new_row {
-            blank_row_index.saturating_sub(1)
-        } else {
-            blank_row_index
-        };
-
         self.activate_cell_input(
-            CellEditTarget::NewRowTitle(target_index),
+            CellEditTarget::NewRowTitle(blank_row_index.min(1)),
             "",
             "",
             window,
@@ -147,8 +132,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
-            let mut field = TextInput::new_in_cell(placeholder, cx);
+            let mut field = TextInput::new_in_cell(placeholder, cx).with_return_focus(return_focus);
             field.set_value(initial, cx);
             field
         });
@@ -160,6 +146,9 @@ impl WorkspaceView {
                     TextInputEvent::Submit => {
                         this.commit_cell_edit(cx);
                         window.focus(&this.focus_handle, cx);
+                    }
+                    TextInputEvent::Blur => {
+                        this.commit_cell_edit(cx);
                     }
                     TextInputEvent::Cancel => {
                         this.cancel_cell_edit(cx);
@@ -209,7 +198,7 @@ impl WorkspaceView {
                     self.set_active_cell_edit(None);
                     if forward {
                         let next_blank = blank_idx + 1;
-                        if next_blank < self.last_rendered_blank_rows.get() {
+                        if next_blank < 2 {
                             self.begin_blank_row_edit(next_blank, window, cx);
                         } else {
                             cx.notify();
@@ -231,7 +220,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                let payload = Self::build_default_new_task(project_id, raw_value.clone());
+                let payload = self.build_default_new_task(project_id, raw_value.clone());
 
                 if let Some((existing_task_id, existing_title)) = self
                     .tasks
@@ -290,14 +279,31 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn build_default_new_task(project_id: ProjectId, title: String) -> NewTask {
+    /// Resolves the default milestone to bind to a newly created task (UX-5):
+    /// 1. Currently active unreleased milestone filter (so the created task is not hidden).
+    /// 2. Nearest upcoming unreleased milestone of the active project.
+    /// 3. `None` when no unreleased milestone exists.
+    pub(crate) fn default_new_task_release(&self) -> Option<&flux_core::ProjectRelease> {
+        if let Some(super::ReleaseFilter::Release(rid)) = self.filter_release
+            && let Some(rel) = self
+                .project_releases
+                .iter()
+                .find(|r| r.id == rid && !r.released)
+        {
+            return Some(rel);
+        }
+        flux_core::upcoming_release(&self.project_releases, CivilDate::today())
+    }
+
+    pub(super) fn build_default_new_task(&self, project_id: ProjectId, title: String) -> NewTask {
         let today = CivilDate::today();
+        let release_id = self.default_new_task_release().map(|r| r.id);
         NewTask {
             project_id,
             title,
             priority: TaskPriority::P1,
             assignees: Vec::new(),
-            release_id: None,
+            release_id,
             start_date: today,
             end_date: today.add_days(3),
             status: TaskStatus::Pending,
@@ -365,7 +371,7 @@ impl WorkspaceView {
             "优先级",
             "负责人",
             "当前阶段",
-            "版本",
+            "里程碑",
             "开始日期",
             "结束日期",
             "",
@@ -378,12 +384,27 @@ impl WorkspaceView {
         }
         let scale = ((13.0 + self.config.font_size.delta_px()) / 13.0).max(0.8);
         let mut fitted =
-            (estimate_text_width(HEADERS[col_index]) * scale + 26.0).max(MIN_COL_WIDTHS[col_index]);
-        if col_index == 0 {
-            fitted = fitted.max(super::DEFAULT_COL_WIDTHS[0]);
-        }
+            (estimate_text_width(HEADERS[col_index]) * scale + 22.0).max(MIN_COL_WIDTHS[col_index]);
 
-        for task in &self.tasks {
+        // Fit against active/cooling-off visible tasks so long titles in hidden
+        // historical releases do not bloat the current workspace table.
+        let today = CivilDate::today();
+        let visible = self.visible_tasks();
+        let active_subset: Vec<&flux_core::Task> = visible
+            .iter()
+            .copied()
+            .filter(|task| {
+                task.lifecycle_tier(&self.project_releases, today)
+                    != flux_core::TaskLifecycleTier::Historical
+            })
+            .collect();
+        let sample: &[&flux_core::Task] = if active_subset.is_empty() {
+            &visible
+        } else {
+            &active_subset
+        };
+
+        for task in sample {
             let cell_w = match col_index {
                 0 => {
                     let link_width = match task.links.len() {
@@ -391,29 +412,32 @@ impl WorkspaceView {
                         1 => 24.0,
                         _ => 34.0,
                     };
-                    estimate_text_width(&task.title) * scale + 40.0 + link_width
+                    // Account for drag handle + horizontal padding + link badge, then
+                    // add ~1/3 breathing room so titles and link icons never clip.
+                    let content_w = estimate_text_width(&task.title) * scale + 52.0 + link_width;
+                    content_w * 1.33
                 }
-                1 => 68.0 * scale,
+                1 => 64.0 * scale,
                 2 => {
                     let assignees_str = format_assignees(&task.assignees);
                     estimate_text_width(&assignees_str) * scale + 28.0
                 }
-                3 => estimate_text_width(&task.stage_display_label()) * scale + 44.0,
+                3 => estimate_text_width(&task.stage_display_label()) * scale + 40.0,
                 4 => {
                     let label_w = task
                         .release_id
                         .and_then(|rid| self.project_releases.iter().find(|r| r.id == rid))
-                        .map_or(44.0, |rel| {
+                        .map_or(48.0, |rel| {
                             let extra = if task.is_release_overdue(rel.release_date) {
-                                42.0
+                                44.0
                             } else {
-                                18.0
+                                22.0
                             };
                             estimate_text_width(&rel.version) * scale + extra
                         });
-                    label_w.max(88.0 * scale)
+                    label_w.max(76.0 * scale)
                 }
-                5 | 6 => 104.0 * scale,
+                5 | 6 => 102.0 * scale,
                 _ => MIN_COL_WIDTHS[col_index],
             };
             fitted = fitted.max(cell_w);
@@ -457,6 +481,13 @@ impl WorkspaceView {
         self.table_pane_width = next_pane
             .min(total)
             .clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
+        let max_h = (total - self.table_pane_width).max(0.0);
+        let cur_x = f32::from(self.table_h_scroll.offset().x);
+        let clamped_x = cur_x.clamp(-max_h, 0.0);
+        if (clamped_x - cur_x).abs() > f32::EPSILON {
+            self.table_h_scroll
+                .set_offset(point(px(clamped_x), px(0.0)));
+        }
         self.persist_ui_state(cx);
         cx.notify();
     }
@@ -527,7 +558,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                let payload = Self::build_default_new_task(project_id, raw_value.clone());
+                let payload = self.build_default_new_task(project_id, raw_value.clone());
 
                 if let Some(existing) = self
                     .tasks
@@ -578,6 +609,10 @@ impl WorkspaceView {
         let Some(prompt) = self.take_duplicate_prompt() else {
             return;
         };
+        if self.selected_project_id != Some(prompt.project_id) {
+            cx.notify();
+            return;
+        }
         self.create_task_async(prompt.project_id, prompt.payload, "新建任务", cx);
     }
 

@@ -14,6 +14,7 @@ actions!(
         ToggleProjectInspector,
         ToggleReleasesInspector,
         ToggleTaskInspector,
+        ToggleInspectorRailLabels,
         ToggleCalendarOnly,
         AutoFitColumns,
         UndoAction,
@@ -144,7 +145,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: "toggle_releases_inspector",
         category: "视图",
-        label: "切换版本管理面板",
+        label: "切换里程碑面板",
         default_key: "cmd-shift-r",
         editable: true,
     },
@@ -295,8 +296,9 @@ pub fn register_keybindings(cx: &mut App, overrides: &BTreeMap<String, String>) 
 }
 
 /// Registers (or refreshes) the native macOS application menu bar, including
-/// live checkmarks for visible Gantt table columns under `视图 → 显示字段`.
-pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
+/// live checkmarks for visible Gantt table columns under `视图 → 显示字段`
+/// and the right-hand tool rail label toggle.
+pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>, show_rail_labels: bool) {
     let visible = col_visible.unwrap_or(crate::workspace::DEFAULT_COL_VISIBLE);
     let col_label = |idx: usize, name: &str| -> String {
         if visible[idx] {
@@ -304,6 +306,11 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
         } else {
             format!("    {name}")
         }
+    };
+    let rail_labels_item = if show_rail_labels {
+        "✓ 显示右侧栏名称"
+    } else {
+        "    显示右侧栏名称"
     };
 
     cx.set_menus(vec![
@@ -344,8 +351,9 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
             items: vec![
                 MenuItem::action("切换侧边栏", ToggleSidebar),
                 MenuItem::action("切换项目详情面板", ToggleProjectInspector),
-                MenuItem::action("切换版本管理面板", ToggleReleasesInspector),
+                MenuItem::action("切换里程碑面板", ToggleReleasesInspector),
                 MenuItem::action("切换任务详情面板", ToggleTaskInspector),
+                MenuItem::action(rail_labels_item, ToggleInspectorRailLabels),
                 MenuItem::action("仅日历视图", ToggleCalendarOnly),
                 MenuItem::action("自动适应列宽", AutoFitColumns),
                 MenuItem::action("跳到今天", JumpToToday),
@@ -360,7 +368,7 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>) {
                         MenuItem::action(col_label(1, "优先级"), ToggleColPriority),
                         MenuItem::action(col_label(2, "负责人"), ToggleColAssignee),
                         MenuItem::action(col_label(3, "当前阶段"), ToggleColStage),
-                        MenuItem::action(col_label(4, "版本"), ToggleColExpectedLaunch),
+                        MenuItem::action(col_label(4, "里程碑"), ToggleColExpectedLaunch),
                         MenuItem::action(col_label(5, "开始日期"), ToggleColStartDate),
                         MenuItem::action(col_label(6, "结束日期"), ToggleColEndDate),
                     ],

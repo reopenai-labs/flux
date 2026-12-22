@@ -123,6 +123,10 @@ pub struct TextInput {
     text_layout: Option<ShapedLine>,
     /// Cache key for `text_layout` so unchanged content skips reshaping.
     layout_cache: Option<LayoutCache>,
+    /// Cached shaped placeholder line so caret blinks do not reshape on empty inputs.
+    placeholder_layout: Option<ShapedLine>,
+    /// Cache key for `placeholder_layout` (`placeholder`, color, font size).
+    placeholder_cache: Option<(SharedString, Hsla, Pixels)>,
     /// Active font size derived from the theme on each render.
     font_size: Pixels,
     /// Tracks an in-progress mouse drag selection started inside this input.
@@ -182,6 +186,8 @@ impl TextInput {
             text_geometry: Rc::new(Cell::new(None)),
             text_layout: None,
             layout_cache: None,
+            placeholder_layout: None,
+            placeholder_cache: None,
             font_size: px(13.0),
             selection_drag: SelectionDrag::Idle,
             selection_granularity: SelectionGranularity::Character,
@@ -596,12 +602,28 @@ impl TextInput {
     fn on_mouse_down_out(
         &mut self,
         _event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.context_menu_position.take().is_some() {
             cx.notify();
         }
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        // Defer focus return until after the current click finishes dispatching so
+        // clicking directly from input A to input B does not steal focus back.
+        let focus_handle = self.focus_handle.clone();
+        let return_focus = self.return_focus.clone();
+        window.defer(cx, move |window, cx| {
+            if focus_handle.is_focused(window) {
+                if let Some(target) = &return_focus {
+                    window.focus(target, cx);
+                } else {
+                    window.blur(cx);
+                }
+            }
+        });
     }
 
     fn on_mouse_up(
@@ -670,7 +692,7 @@ impl TextInput {
         if max_scroll <= 0.0 {
             return;
         }
-        let next = (self.scroll_x + f32::from(delta.x)).clamp(0.0, max_scroll);
+        let next = (self.scroll_x - f32::from(delta.x)).clamp(0.0, max_scroll);
         if (next - self.scroll_x).abs() > f32::EPSILON {
             self.scroll_x = next;
             self.scroll_mode = ScrollMode::Manual;
@@ -901,7 +923,8 @@ impl TextInput {
             }
         }
 
-        // While an IME composition is active, let the platform input method own the keys.
+        // While an IME composition is active, let the platform input method own the keys
+        // and block Enter/Tab/Escape from propagating to parent shortcuts/dialogs.
         if self.marked_range.is_some() {
             if key == "escape" {
                 if let Some(range) = self.marked_range.take() {
@@ -918,6 +941,8 @@ impl TextInput {
                 window.notify_text_input_changed(&self.focus_handle);
                 window.notify_text_selection_changed(&self.focus_handle);
                 cx.notify();
+                cx.stop_propagation();
+            } else if matches!(key, "enter" | "tab") {
                 cx.stop_propagation();
             }
             return;
@@ -1541,7 +1566,19 @@ impl Render for TextInput {
             }
         }
         let placeholder_line = if is_empty && !self.placeholder.is_empty() {
-            Some(self.shape_placeholder(window, theme.text_muted))
+            let placeholder_matches = self.placeholder_cache.as_ref().is_some_and(
+                |(cached_text, cached_color, cached_size)| {
+                    cached_text == &self.placeholder
+                        && *cached_color == theme.text_muted
+                        && *cached_size == self.font_size
+                },
+            );
+            if !placeholder_matches || self.placeholder_layout.is_none() {
+                self.placeholder_layout = Some(self.shape_placeholder(window, theme.text_muted));
+                self.placeholder_cache =
+                    Some((self.placeholder.clone(), theme.text_muted, self.font_size));
+            }
+            self.placeholder_layout.clone()
         } else {
             None
         };
@@ -1584,6 +1621,9 @@ impl Render for TextInput {
             .on_scroll(cx.listener(Self::on_scroll))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(|this, _: &UndoAction, window, cx| {
+                if this.marked_range.is_some() {
+                    return;
+                }
                 if this.undo() {
                     window.notify_text_input_changed(&this.focus_handle);
                     window.notify_text_selection_changed(&this.focus_handle);
@@ -1591,6 +1631,9 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
+                if this.marked_range.is_some() {
+                    return;
+                }
                 if this.redo() {
                     window.notify_text_input_changed(&this.focus_handle);
                     window.notify_text_selection_changed(&this.focus_handle);
@@ -1598,9 +1641,15 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &CopyAction, _window, cx| {
+                if this.marked_range.is_some() {
+                    return;
+                }
                 let _ = this.copy_selection(cx);
             }))
             .on_action(cx.listener(|this, _: &CutAction, window, cx| {
+                if this.marked_range.is_some() {
+                    return;
+                }
                 if this.cut_selection(cx) {
                     window.notify_text_input_changed(&this.focus_handle);
                     window.notify_text_selection_changed(&this.focus_handle);
@@ -1608,6 +1657,9 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &PasteAction, window, cx| {
+                if this.marked_range.is_some() {
+                    this.marked_range = None;
+                }
                 if this.paste_clipboard(cx) {
                     window.notify_text_input_changed(&this.focus_handle);
                     window.notify_text_selection_changed(&this.focus_handle);
@@ -1615,6 +1667,9 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectAllAction, window, cx| {
+                if this.marked_range.is_some() {
+                    return;
+                }
                 this.select_all();
                 window.notify_text_selection_changed(&this.focus_handle);
                 cx.notify();

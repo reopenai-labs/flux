@@ -62,7 +62,7 @@ impl WorkspaceView {
         let mut names: Vec<String> = Vec::new();
         for task in &self.tasks {
             for assignee in &task.assignees {
-                if !names.iter().any(|n| n.eq_ignore_ascii_case(assignee)) {
+                if !names.iter().any(|n| flux_core::member_name_eq(n, assignee)) {
                     names.push(assignee.clone());
                 }
             }
@@ -71,7 +71,7 @@ impl WorkspaceView {
                     continue;
                 }
                 for assignee in &stage.assignees {
-                    if !names.iter().any(|n| n.eq_ignore_ascii_case(assignee)) {
+                    if !names.iter().any(|n| flux_core::member_name_eq(n, assignee)) {
                         names.push(assignee.clone());
                     }
                 }
@@ -856,6 +856,13 @@ impl WorkspaceView {
         } else {
             "删除任务"
         };
+        // Drop any queued writes targeting tasks being deleted so stale patches
+        // never execute against removed rows.
+        self.task_write_queue
+            .retain(|op| !task_ids.contains(&op.task_id()));
+        for id in &task_ids {
+            self.pending_stage_tasks.remove(id);
+        }
         self.clear_deleted_task_ui_state(&task_ids, project_id, cx);
         let task_repo = self.task_repo.clone();
         let epoch = self.next_tasks_epoch();

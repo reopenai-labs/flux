@@ -19,6 +19,7 @@ use crate::actions::ToggleColExpectedLaunch;
 use crate::actions::ToggleColPriority;
 use crate::actions::ToggleColStage;
 use crate::actions::ToggleColStartDate;
+use crate::actions::ToggleInspectorRailLabels;
 use crate::actions::ToggleProjectInspector;
 use crate::actions::ToggleReleasesInspector;
 use crate::actions::ToggleSidebar;
@@ -123,6 +124,11 @@ impl Render for WorkspaceView {
                 this.toggle_inspector_tab(super::InspectorTab::Task, cx);
                 window.focus(&this.focus_handle, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &ToggleInspectorRailLabels, _window, cx| {
+                    this.toggle_inspector_rail_labels(cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleCalendarOnly, _window, cx| {
                 if !this.can_handle_workspace_action() {
                     return;
@@ -242,10 +248,12 @@ impl Render for WorkspaceView {
                                     MouseButton::Left,
                                     cx.listener(|this, _event, window, cx| {
                                         cx.stop_propagation();
-                                        this.clear_all_popovers();
-                                        this.inspector_color_picker_open = false;
-                                        this.inspector_group_picker_open = false;
-                                        window.focus(&this.focus_handle, cx);
+                                        if !this.close_nested_date_picker_only() {
+                                            this.clear_all_popovers();
+                                            this.inspector_color_picker_open = false;
+                                            this.inspector_group_picker_open = false;
+                                            window.focus(&this.focus_handle, cx);
+                                        }
                                         cx.notify();
                                     }),
                                 )
@@ -253,10 +261,12 @@ impl Render for WorkspaceView {
                                     MouseButton::Right,
                                     cx.listener(|this, _event, window, cx| {
                                         cx.stop_propagation();
-                                        this.clear_all_popovers();
-                                        this.inspector_color_picker_open = false;
-                                        this.inspector_group_picker_open = false;
-                                        window.focus(&this.focus_handle, cx);
+                                        if !this.close_nested_date_picker_only() {
+                                            this.clear_all_popovers();
+                                            this.inspector_color_picker_open = false;
+                                            this.inspector_group_picker_open = false;
+                                            window.focus(&this.focus_handle, cx);
+                                        }
                                         cx.notify();
                                     }),
                                 ),
@@ -811,7 +821,7 @@ mod tests {
                     .as_ref()
                     .expect("reset inline confirm");
                 assert_eq!(confirm.title, "重置「方案设计」为未开始？");
-                assert_eq!(confirm.message, "当前进度将丢失，此操作无法撤销。");
+                assert_eq!(confirm.message, "当前进度将被清空。");
                 assert_eq!(confirm.confirm_label, "重置为未开始");
                 assert!(!confirm.confirm_focused);
                 view.cancel_stage_popover_confirm(cx);
@@ -838,10 +848,7 @@ mod tests {
                     .as_ref()
                     .expect("withdraw inline confirm");
                 assert_eq!(confirm.title, "撤回「开发」开始？");
-                assert_eq!(
-                    confirm.message,
-                    "将清空开始日期并恢复为等待中，此操作无法撤销。"
-                );
+                assert_eq!(confirm.message, "将清空开始日期并恢复为等待中。");
                 assert_eq!(confirm.confirm_label, "撤回开始");
                 view.cancel_stage_popover_confirm(cx);
                 view.close_stage_popover(window, cx);
@@ -867,10 +874,7 @@ mod tests {
                     .as_ref()
                     .expect("rollback inline confirm");
                 assert_eq!(confirm.title, "回退到「方案设计」？");
-                assert_eq!(
-                    confirm.message,
-                    "将清空后续阶段「开发」的进度，此操作无法撤销。"
-                );
+                assert_eq!(confirm.message, "将清空后续阶段「开发」的进度");
                 assert_eq!(confirm.confirm_label, "回退阶段");
                 view.cancel_stage_popover_confirm(cx);
                 view.close_stage_popover(window, cx);

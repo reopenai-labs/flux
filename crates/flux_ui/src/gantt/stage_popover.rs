@@ -101,9 +101,10 @@ fn render_stage_confirm_card(
                         .when(cancel_focused, |el| el.shadow(confirm_focus_ring(theme)))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
+                            cx.listener(|this, _event, window, cx| {
                                 cx.stop_propagation();
                                 this.cancel_stage_popover_confirm(cx);
+                                window.focus(&this.focus_handle, cx);
                             }),
                         )
                         .child("取消"),
@@ -207,7 +208,7 @@ fn action_button(
             MouseButton::Left,
             cx.listener(move |this, _event, window, cx| {
                 cx.stop_propagation();
-                if !pending {
+                if !this.pending_stage_tasks.contains(&task_id) {
                     this.trigger_stage_popover_action(task_id, action, window, cx);
                 }
             }),
@@ -261,7 +262,7 @@ fn tail_action_button(
             MouseButton::Left,
             cx.listener(move |this, _event, window, cx| {
                 cx.stop_propagation();
-                if !pending {
+                if !this.pending_stage_tasks.contains(&task_id) {
                     this.trigger_stage_popover_action(task_id, action, window, cx);
                 }
             }),
@@ -317,7 +318,7 @@ fn bottom_action_button(
             MouseButton::Left,
             cx.listener(move |this, _event, window, cx| {
                 cx.stop_propagation();
-                if !pending {
+                if !this.pending_stage_tasks.contains(&task_id) {
                     this.trigger_stage_popover_action(task_id, action, window, cx);
                 }
             }),

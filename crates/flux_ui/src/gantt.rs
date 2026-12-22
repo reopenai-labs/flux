@@ -37,8 +37,9 @@ use layout::{
     header_height_with_track, partition_viewport_blocks,
 };
 pub(crate) use layout::{
-    CachedViewportPartition, INSPECTOR_DRAWER_WIDTH, INSPECTOR_RAIL_WIDTH, MIN_TIMELINE_WIDTH,
-    clamp_inspector_width, compute_effective_pane_width,
+    CachedViewportPartition, INSPECTOR_DRAWER_WIDTH, INSPECTOR_RAIL_WIDTH,
+    INSPECTOR_RAIL_WIDTH_LABELED, MIN_TIMELINE_WIDTH, clamp_inspector_width,
+    compute_effective_pane_width,
 };
 pub(crate) use layout::{
     blocks_total_height_for_workspace, build_visual_blocks as build_visual_blocks_for_workspace,
@@ -170,7 +171,8 @@ pub(crate) fn render_gantt(
     };
     let traffic_lights_pad = if reserve_traffic_lights { 64.0 } else { 0.0 };
     let toolbar_width = (window_width - reserved_sidebar - traffic_lights_pad).max(320.0);
-    let main_area_width = (window_width - reserved_sidebar - INSPECTOR_RAIL_WIDTH).max(320.0);
+    let rail_width = view.inspector_rail_width();
+    let main_area_width = (window_width - reserved_sidebar - rail_width).max(320.0);
     let effective_pane_w = compute_effective_pane_width(view);
     let inspector_width = view.inspector_width;
     let docked_available = main_area_width - effective_pane_w;
@@ -243,7 +245,7 @@ pub(crate) fn render_gantt(
         .derived_gantt_cache
         .as_ref()
         .map_or(&empty_overrides, |cache| &cache.task_override_indices);
-    let timeline_viewport_width = (body_gantt_width - effective_pane_w).max(120.0);
+    let timeline_viewport_width = (body_gantt_width - effective_pane_w).max(day_width);
     let timeline_ctx = TimelineRenderCtx {
         view,
         timeline_start,
@@ -314,9 +316,8 @@ pub(crate) fn render_gantt(
                     ),
                     crate::inspector::InspectorMode::Overlay => el.child(
                         div()
-                            .relative()
                             .absolute()
-                            .right(px(INSPECTOR_RAIL_WIDTH))
+                            .right(px(rail_width))
                             .top_0()
                             .bottom_0()
                             .w(px(inspector_width))
@@ -1116,23 +1117,32 @@ fn render_gantt_body(
                                                                 )
                                                                 .into_any_element()
                                                             }
-                                                            VisualBlock::HistoryDivider { count } => {
+                                                            VisualBlock::HistoryDivider { .. } => {
                                                                 div()
                                                                     .w_full()
                                                                     .h(px(HISTORY_DIVIDER_HEIGHT))
                                                                     .px_3()
                                                                     .flex_shrink_0()
-                                                                    .bg(theme.sidebar.opacity(0.75))
+                                                                    .bg(theme.sidebar.opacity(0.65))
                                                                     .border_y_1()
                                                                     .border_color(theme.grid_line)
                                                                     .flex()
                                                                     .items_center()
-                                                                    .text_size(theme.font_px(11.0))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(theme.text_muted)
-                                                                    .child(format!(
-                                                                        "当前时段已上线 · {count} 项"
-                                                                    ))
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_size(theme.font_px(10.5))
+                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                            .text_color(theme.text_muted)
+                                                                            .child("已上线"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .h(px(1.0))
+                                                                            .bg(theme.grid_line),
+                                                                    )
                                                                     .into_any_element()
                                                             }
                                                             VisualBlock::HistoryReleaseHeader {
@@ -1167,6 +1177,10 @@ fn render_gantt_body(
                                                                     } else {
                                                                         theme.sidebar.opacity(0.45)
                                                                     })
+                                                                    .hover(move |s| {
+                                                                        s.bg(theme.surface_hover
+                                                                            .opacity(0.65))
+                                                                    })
                                                                     .border_y_1()
                                                                     .border_color(theme.grid_line)
                                                                     .flex()
@@ -1174,19 +1188,6 @@ fn render_gantt_body(
                                                                     .gap_2()
                                                                     .when(rid.is_some(), |el| {
                                                                         el.cursor_pointer()
-                                                                            .on_hover(cx.listener(
-                                                                                move |this,
-                                                                                      hovered: &bool,
-                                                                                      _window,
-                                                                                      cx| {
-                                                                                    this.set_hovered_release(
-                                                                                        rid,
-                                                                                        rdate,
-                                                                                        *hovered,
-                                                                                        cx,
-                                                                                    );
-                                                                                },
-                                                                            ))
                                                                             .on_mouse_down(
                                                                                 MouseButton::Left,
                                                                                 cx.listener(
@@ -1258,6 +1259,15 @@ fn render_gantt_body(
                                                                             )),
                                                                     )
                                                                     .into_any_element()
+                                                            }
+                                                            VisualBlock::ActiveQuickAddRow(
+                                                                row_idx,
+                                                            ) => {
+                                                                table::render_active_quick_add_row(
+                                                                    view, *row_idx, widths,
+                                                                    visible, theme, cx,
+                                                                )
+                                                                .into_any_element()
                                                             }
                                                         }
                                                     }))
@@ -1378,6 +1388,13 @@ fn render_gantt_body(
                                                                 .border_color(theme.grid_line)
                                                                 .into_any_element()
                                                         }
+                                                        VisualBlock::ActiveQuickAddRow(_) => div()
+                                                            .w(px(total_timeline_width))
+                                                            .h(px(ROW_HEIGHT))
+                                                            .flex_shrink_0()
+                                                            .border_b_1()
+                                                            .border_color(theme.grid_line)
+                                                            .into_any_element(),
                                                     }
                                                 }))
                                                 .when(visible_blocks.bottom_spacer > 0.0, |el| {
@@ -1631,11 +1648,7 @@ fn vertical_scroll_metrics(
     filters_active: bool,
 ) -> (usize, f32) {
     if content_height - available_body_h > 0.5 {
-        let blank_rows = if filters_active { 0 } else { 4 };
-        return (
-            blank_rows,
-            content_height + f32_from_usize(blank_rows) * ROW_HEIGHT,
-        );
+        return (0, content_height);
     }
     if filters_active {
         return (0, available_body_h);
@@ -2443,8 +2456,8 @@ mod tests {
         assert_eq!(vertical_scroll_metrics(400.0, 400.0, false), (0, 400.0));
         assert_eq!(vertical_scroll_metrics(160.0, 400.0, true), (0, 400.0));
 
-        // Overflowing content keeps scrolling so the obscured last row can be revealed.
-        assert_eq!(vertical_scroll_metrics(440.0, 400.0, false), (4, 600.0));
+        // Overflowing content keeps scrolling without extra trailing blank rows (UX-5).
+        assert_eq!(vertical_scroll_metrics(440.0, 400.0, false), (0, 440.0));
         assert_eq!(vertical_scroll_metrics(440.0, 400.0, true), (0, 440.0));
     }
 

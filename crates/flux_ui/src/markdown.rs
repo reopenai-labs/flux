@@ -345,6 +345,7 @@ impl<'a> BlockBuilder<'a> {
                 }
             }
             Tag::Heading { level, .. } => {
+                self.finish_current();
                 self.current = Some(CurrentBlock::Heading {
                     level: heading_level_number(level),
                     inlines: InlineCollector::new(),
@@ -352,6 +353,7 @@ impl<'a> BlockBuilder<'a> {
             }
             Tag::BlockQuote(_) => self.quote_depth += 1,
             Tag::CodeBlock(kind) => {
+                self.finish_current();
                 let language = match kind {
                     CodeBlockKind::Fenced(lang) => {
                         let trimmed = lang.trim();
@@ -512,11 +514,13 @@ fn heading_level_number(level: HeadingLevel) -> u8 {
 
 fn find_marker_range(source: &str, range: Range<usize>) -> Option<Range<usize>> {
     let slice = source.get(range.clone())?;
-    for pattern in ["[ ]", "[x]", "[X]"] {
-        if let Some(offset) = slice.find(pattern) {
-            let start = range.start + offset;
-            return Some(start..start + 3);
-        }
+    if let Some(offset) = ["[ ]", "[x]", "[X]"]
+        .into_iter()
+        .filter_map(|pattern| slice.find(pattern))
+        .min()
+    {
+        let start = range.start + offset;
+        return Some(start..start + 3);
     }
     if slice.len() == 3 && matches!(slice.as_bytes(), b"[ ]" | b"[x]" | b"[X]") {
         return Some(range);
@@ -526,11 +530,13 @@ fn find_marker_range(source: &str, range: Range<usize>) -> Option<Range<usize>> 
     let tail = source.get(range.start..)?;
     let line_len = tail.find('\n').unwrap_or(tail.len());
     let line = &tail[..line_len];
-    for pattern in ["[ ]", "[x]", "[X]"] {
-        if let Some(offset) = line.find(pattern) {
-            let start = range.start + offset;
-            return Some(start..start + 3);
-        }
+    if let Some(offset) = ["[ ]", "[x]", "[X]"]
+        .into_iter()
+        .filter_map(|pattern| line.find(pattern))
+        .min()
+    {
+        let start = range.start + offset;
+        return Some(start..start + 3);
     }
     None
 }

@@ -33,38 +33,45 @@ fn render_release_cell(
         .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid));
 
     let badge: gpui::AnyElement = if let Some(rel) = release {
-        if rel.released {
+        if rel.released || task.status == flux_core::TaskStatus::Done {
+            let rel_tokens = theme.release_flag_released;
+            let text_label = if rel.released {
+                format!("{} ✓", rel.version)
+            } else {
+                rel.version.clone()
+            };
             div()
                 .max_w_full()
                 .h(px(21.0))
                 .px_1p5()
                 .rounded(px(4.0))
-                .bg(theme.success.opacity(0.12))
+                .bg(rel_tokens.bg)
+                .border_1()
+                .border_color(rel_tokens.pole.opacity(0.32))
                 .flex()
                 .items_center()
                 .gap_0p5()
                 .text_size(theme.font_px(11.0))
-                .text_color(theme.stage_release.text)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{} ✓", rel.version)),
-                )
+                .text_color(rel_tokens.text)
+                .child(div().min_w_0().truncate().child(text_label))
                 .into_any_element()
         } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
+            // Distinct outlined magenta/violet-rose style so overdue milestones never
+            // visually collide with the solid red P0 priority pill.
             div()
                 .max_w_full()
                 .h(px(21.0))
                 .px_1p5()
                 .rounded(px(4.0))
-                .bg(theme.danger.opacity(0.12))
+                .bg(theme.stage_test.fill.opacity(0.12))
+                .border_1()
+                .border_color(theme.danger.opacity(0.55))
                 .flex()
                 .items_center()
                 .gap_0p5()
                 .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.priority_p0.text)
+                .text_color(theme.danger)
                 .child(div().min_w_0().truncate().child(rel.version.clone()))
                 .child(div().flex_shrink_0().child(format!("(+{overdue}d)")))
                 .into_any_element()
@@ -74,30 +81,37 @@ fn render_release_cell(
                 (0..=super::layout::EXPECTED_NEAR_DAYS).contains(&days)
             })
         {
+            // Cool cyan/teal badge for near-due milestones so they stand apart from
+            // the amber P1 priority pill right beside them.
             div()
                 .max_w_full()
                 .h(px(21.0))
                 .px_1p5()
                 .rounded(px(4.0))
-                .bg(theme.warning.fill.opacity(0.16))
+                .bg(theme.stage_integration.fill.opacity(0.16))
+                .border_1()
+                .border_color(theme.stage_integration.text.opacity(0.40))
                 .flex()
                 .items_center()
                 .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.warning.text)
+                .text_color(theme.stage_integration.text)
                 .child(div().min_w_0().truncate().child(rel.version.clone()))
                 .into_any_element()
         } else {
+            let up_tokens = theme.release_flag_upcoming;
             div()
                 .max_w_full()
                 .h(px(21.0))
                 .px_1p5()
                 .rounded(px(4.0))
-                .bg(theme.accent.opacity(0.10))
+                .bg(up_tokens.bg)
+                .border_1()
+                .border_color(up_tokens.pole.opacity(0.32))
                 .flex()
                 .items_center()
                 .text_size(theme.font_px(11.0))
-                .text_color(theme.accent_text)
+                .text_color(up_tokens.text)
                 .child(div().min_w_0().truncate().child(rel.version.clone()))
                 .into_any_element()
         }
@@ -1572,16 +1586,17 @@ pub(super) fn render_stage_dropdown_cell(
         })
 }
 
-pub(super) fn render_blank_table_row(
+/// Renders a clean blank quick-add row anchored at the end of the active iteration section.
+pub(super) fn render_active_quick_add_row(
     view: &WorkspaceView,
-    blank_idx: usize,
+    row_idx: usize,
     widths: [f32; 8],
     visible: [bool; 8],
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
     let active_input = view.active_cell_edit().and_then(|edit| {
-        if edit.target == CellEditTarget::NewRowTitle(blank_idx) {
+        if edit.target == CellEditTarget::NewRowTitle(row_idx) {
             Some(edit.input.clone())
         } else {
             None
@@ -1589,7 +1604,7 @@ pub(super) fn render_blank_table_row(
     });
 
     let title_cell = div()
-        .id(("blank-title-cell", blank_idx))
+        .id(("active-quick-add-title-cell", row_idx))
         .w(px(widths[0]))
         .h_full()
         .px_1p5()
@@ -1616,14 +1631,14 @@ pub(super) fn render_blank_table_row(
                 MouseButton::Left,
                 cx.listener(move |this, _event, window, cx| {
                     cx.stop_propagation();
-                    this.begin_blank_row_edit(blank_idx, window, cx);
+                    this.begin_blank_row_edit(row_idx, window, cx);
                 }),
             )
     };
 
     let mut title_cell_opt = Some(title_cell);
     div()
-        .id(("blank-row", blank_idx))
+        .id(("active-quick-add-row", row_idx))
         .h(px(ROW_HEIGHT))
         .flex_shrink_0()
         .flex()
@@ -1650,7 +1665,7 @@ pub(super) fn render_blank_table_row(
             MouseButton::Left,
             cx.listener(move |this, _event, window, cx| {
                 cx.stop_propagation();
-                this.begin_blank_row_edit(blank_idx, window, cx);
+                this.begin_blank_row_edit(row_idx, window, cx);
             }),
         )
         .children(
@@ -1667,6 +1682,31 @@ pub(super) fn render_blank_table_row(
                         empty_cell(widths[col_idx], theme).into_any_element()
                     }
                 }),
+        )
+}
+
+/// Renders a non-interactive static filler row used only to pad the table viewport height.
+pub(super) fn render_blank_table_row(
+    view: &WorkspaceView,
+    blank_idx: usize,
+    widths: [f32; 8],
+    visible: [bool; 8],
+    theme: Theme,
+    _cx: &mut Context<'_, WorkspaceView>,
+) -> Stateful<Div> {
+    div()
+        .id(("blank-row", blank_idx))
+        .h(px(ROW_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .border_b_1()
+        .border_color(theme.grid_line)
+        .children(
+            view.col_order
+                .into_iter()
+                .filter(|&col_idx| visible[col_idx])
+                .map(|col_idx| empty_cell(widths[col_idx], theme)),
         )
 }
 

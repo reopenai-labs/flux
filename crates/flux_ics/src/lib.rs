@@ -1,6 +1,7 @@
 mod ics;
 
 use std::io::Read;
+use std::net::ToSocketAddrs as _;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -61,16 +62,237 @@ impl CalendarError {
 }
 
 const MAX_ICS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 5;
 
 fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .user_agent("Flux Calendar/0.1")
             .build()
     })
+}
+
+/// Validates a user-entered calendar subscription source (HTTP(S)/webcal URL,
+/// `file://` URI, or local `.ics` file path).
+pub fn validate_subscription_url(source: &str) -> Result<(), String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("请填写日历订阅地址".into());
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err("日历地址包含非法控制字符".into());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("http://")
+        || lowered.starts_with("https://")
+        || lowered.starts_with("webcal://")
+    {
+        let normalized = if lowered.starts_with("webcal://") {
+            format!("https://{}", trimmed.get(9..).unwrap_or(""))
+        } else {
+            trimmed.to_string()
+        };
+        flux_core::validate_external_url(&normalized).map_err(|err| err.to_string())?;
+        return Ok(());
+    }
+    if lowered.starts_with("file://") {
+        let decoded =
+            decode_file_uri(trimmed.get(7..).unwrap_or("")).map_err(|err| err.user_message())?;
+        validate_local_ics_extension(&decoded).map_err(|err| err.user_message())?;
+        return Ok(());
+    }
+    if trimmed.contains("://") {
+        return Err("仅支持 https://、http://、webcal:// 或本地 .ics 文件".into());
+    }
+    validate_local_ics_extension(trimmed).map_err(|err| err.user_message())?;
+    Ok(())
+}
+
+fn validate_local_ics_extension(path: &str) -> Result<(), CalendarError> {
+    if path.contains('\0') {
+        return Err(CalendarError::InvalidFormat(
+            "local calendar path contains NUL byte".into(),
+        ));
+    }
+    let is_ics = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ics"));
+    if !is_ics {
+        return Err(CalendarError::InvalidFormat(format!(
+            "{path}: local calendar source must be a .ics file"
+        )));
+    }
+    Ok(())
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64 // CGNAT 100.64.0.0/10
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (segments[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn extract_host_and_port(url: &str) -> Result<(String, u16), CalendarError> {
+    let lower = url.to_ascii_lowercase();
+    let (rest, default_port) = if lower.starts_with("https://") {
+        (&url[8..], 443_u16)
+    } else if lower.starts_with("http://") {
+        (&url[7..], 80_u16)
+    } else {
+        return Err(CalendarError::InvalidFormat(
+            "only http:// and https:// URLs are allowed".into(),
+        ));
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(CalendarError::InvalidFormat("invalid URL authority".into()));
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err(CalendarError::InvalidFormat("unclosed IPv6 host".into()));
+        };
+        let host = &bracketed[..end];
+        let after = &bracketed[end + 1..];
+        let port = if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| CalendarError::InvalidFormat("invalid port".into()))?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return Err(CalendarError::InvalidFormat("invalid authority".into()));
+        };
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| CalendarError::InvalidFormat("invalid port".into()))?;
+        Ok((host.to_string(), port))
+    } else {
+        Ok((authority.to_string(), default_port))
+    }
+}
+
+fn validate_remote_hop(url: &str) -> Result<(), CalendarError> {
+    flux_core::validate_external_url(url)
+        .map_err(|err| CalendarError::InvalidFormat(err.to_string()))?;
+    let (host, port) = extract_host_and_port(url)?;
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.eq_ignore_ascii_case("local"))
+    {
+        return Err(CalendarError::Network(
+            "refusing to fetch calendar from local/loopback host".into(),
+        ));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err(CalendarError::Network(
+                "refusing to fetch calendar from private or loopback IP".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|err| CalendarError::Network(err.to_string()))?;
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        if is_disallowed_ip(addr.ip()) {
+            return Err(CalendarError::Network(
+                "refusing to fetch calendar resolving to private or loopback IP".into(),
+            ));
+        }
+    }
+    if !resolved_any {
+        return Err(CalendarError::Network(
+            "failed to resolve calendar host".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_redirect_url(base: &str, location: &str) -> Result<String, CalendarError> {
+    let trimmed = location.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    if lower.starts_with("webcal://") {
+        return Ok(format!("https://{}", trimmed.get(9..).unwrap_or("")));
+    }
+    let Some(scheme_end) = base.find("://") else {
+        return Err(CalendarError::InvalidFormat("invalid base URL".into()));
+    };
+    let scheme = &base[..scheme_end];
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        return Ok(format!("{scheme}://{rest}"));
+    }
+    let after_scheme = &base[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let origin = &base[..scheme_end + 3 + authority_end];
+    if trimmed.starts_with('/') {
+        return Ok(format!("{origin}{trimmed}"));
+    }
+    let base_path = &after_scheme[authority_end..];
+    let dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    Ok(format!("{origin}{dir}{trimmed}"))
+}
+
+fn fetch_http_with_safe_redirects(initial_url: &str) -> Result<Vec<u8>, CalendarError> {
+    let mut current = initial_url.to_string();
+    for _ in 0..=MAX_HTTP_REDIRECTS {
+        validate_remote_hop(&current)?;
+        let response = http_agent()
+            .get(&current)
+            .call()
+            .map_err(|err| classify_ureq_error(&err))?;
+        let status = response.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = response.header("location") else {
+                return Err(CalendarError::HttpStatus { status });
+            };
+            current = resolve_redirect_url(&current, location)?;
+            continue;
+        }
+        return read_limited(response.into_reader(), false);
+    }
+    Err(CalendarError::Network("too many HTTP redirects".into()))
 }
 
 fn read_limited(reader: impl Read, is_local: bool) -> Result<Vec<u8>, CalendarError> {
@@ -116,13 +338,27 @@ fn percent_decode(input: &str) -> Result<String, CalendarError> {
 }
 
 fn decode_file_uri(rest: &str) -> Result<String, CalendarError> {
-    let path_part = rest
+    let path_part = if rest.starts_with('/') {
+        rest
+    } else if let Some(after_host) = rest
         .get(..9)
         .filter(|prefix| prefix.eq_ignore_ascii_case("localhost"))
         .and_then(|_| rest.get(9..))
         .filter(|path| path.starts_with('/'))
-        .unwrap_or(rest);
-    percent_decode(path_part)
+    {
+        after_host
+    } else {
+        return Err(CalendarError::InvalidFormat(
+            "file:// URI must target localhost or an absolute local path".into(),
+        ));
+    };
+    let decoded = percent_decode(path_part)?;
+    if decoded.contains('\0') {
+        return Err(CalendarError::InvalidFormat(
+            "file:// URI contains NUL byte".into(),
+        ));
+    }
+    Ok(decoded)
 }
 
 /// Fetches an `.ics` document from an HTTP(S)/webcal URL or a local file path.
@@ -139,11 +375,7 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
     };
     let normalized_lower = normalized.to_ascii_lowercase();
     if normalized_lower.starts_with("http://") || normalized_lower.starts_with("https://") {
-        let response = http_agent()
-            .get(&normalized)
-            .call()
-            .map_err(|err| classify_ureq_error(&err))?;
-        let bytes = read_limited(response.into_reader(), false)?;
+        let bytes = fetch_http_with_safe_redirects(&normalized)?;
         return String::from_utf8(bytes).map_err(|err| {
             CalendarError::InvalidFormat(format!("invalid UTF-8 calendar body: {err}"))
         });
@@ -159,6 +391,7 @@ pub(crate) fn fetch_ics_text(source: &str) -> Result<String, CalendarError> {
         trimmed.to_string()
     };
     let file = open_regular_file(&path)?;
+    validate_local_ics_extension(&path)?;
     let bytes = read_limited(file, true)?;
     String::from_utf8(bytes)
         .map_err(|err| CalendarError::InvalidFormat(format!("{path}: invalid UTF-8: {err}")))

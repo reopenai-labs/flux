@@ -53,6 +53,11 @@ impl TaskRepository {
             ));
         }
         let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(StorageError::InvalidData(
+                "task group name cannot be empty".into(),
+            ));
+        }
         self.db.with_transaction(|tx| {
             tx.execute(
                 "INSERT INTO task_groups (project_id, name, color_hex)
@@ -100,6 +105,11 @@ impl TaskRepository {
         name: &str,
     ) -> Result<TaskGroup, StorageError> {
         let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidData(
+                "task group name cannot be empty".into(),
+            ));
+        }
         self.db.with_transaction(|tx| {
             let affected = tx.execute(
                 "UPDATE task_groups

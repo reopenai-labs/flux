@@ -171,7 +171,6 @@ pub(super) fn build_pipeline_fills(
                 } else {
                     (None, true)
                 };
-                let stick_right = clipped_right > 0.0 && clipped_left == 0.0;
                 let stage_id = stage.id;
                 let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
                 let origin_cell = Rc::clone(origin_x);
@@ -246,8 +245,6 @@ pub(super) fn build_pipeline_fills(
                                 .items_center();
                             label_wrap = if is_compact_wait {
                                 label_wrap.justify_center().px_1()
-                            } else if stick_right {
-                                label_wrap.justify_end().pl_1().pr(px(6.0))
                             } else {
                                 label_wrap.justify_start().pl(px(6.0)).pr_1()
                             };
@@ -269,11 +266,22 @@ pub(super) fn build_pipeline_fills(
         }
 
         if let Some(span) = active_spans.get(stage_index).copied().flatten() {
+            let min_seg_w = day_width.clamp(1.0, 4.0);
             let left = span.start_day * day_width + GANTT_BAR_PADDING_X + SEGMENT_INSET_X;
             let width = ((span.end_day_exclusive - span.start_day) * day_width
                 - SEGMENT_INSET_X * 2.0)
-                .max(4.0);
+                .max(min_seg_w);
             let stage_color: Hsla = theme.stage_pair(stage.stage_key).fill;
+            let done_stage_color: Hsla = Hsla {
+                h: stage_color.h,
+                s: (stage_color.s * 0.72).clamp(0.0, 1.0),
+                l: if theme.is_dark {
+                    (stage_color.l * 0.86).clamp(0.18, 0.42)
+                } else {
+                    (stage_color.l * 0.94).clamp(0.22, 0.42)
+                },
+                a: 1.0,
+            };
             let is_active = stage.state() == StageState::InProgress;
             let stage_id = stage.id;
             let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
@@ -289,7 +297,7 @@ pub(super) fn build_pipeline_fills(
                 .bg(if is_active {
                     stage_color
                 } else {
-                    stage_color.opacity(0.76)
+                    done_stage_color
                 })
                 .border_1()
                 .border_color(if is_active {
@@ -312,6 +320,8 @@ pub(super) fn build_pipeline_fills(
                             this.open_stage_editor(task_id, stage_id, window, cx);
                         } else if is_active {
                             cx.stop_propagation();
+                            this.dismiss_overlays(cx);
+                            window.focus(&this.focus_handle, cx);
                             this.start_stage_drag(
                                 task_id,
                                 stage_id,
@@ -351,8 +361,7 @@ pub(super) fn build_pipeline_fills(
                 } else {
                     stage.stage_key.label().to_string().into()
                 };
-                let stick_right = clipped_right > 0.0 && clipped_left == 0.0;
-                let mut label_wrap = div()
+                let label_wrap = div()
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -360,12 +369,10 @@ pub(super) fn build_pipeline_fills(
                     .w(px(visible_width))
                     .overflow_hidden()
                     .flex()
-                    .items_center();
-                label_wrap = if stick_right {
-                    label_wrap.justify_end().pl_1().pr(px(6.0))
-                } else {
-                    label_wrap.justify_start().pl(px(6.0)).pr_1()
-                };
+                    .items_center()
+                    .justify_start()
+                    .pl(px(6.0))
+                    .pr_1();
                 block = block.child(
                     label_wrap.child(
                         div()

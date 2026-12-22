@@ -278,7 +278,7 @@ fn render_project_header(
 #[allow(clippy::too_many_lines)]
 fn render_basic_properties(
     view: &WorkspaceView,
-    _project: &flux_core::Project,
+    project: &flux_core::Project,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
@@ -347,13 +347,43 @@ fn render_basic_properties(
                         .flex_shrink_0()
                         .text_size(theme.font_px(12.0))
                         .text_color(theme.text_muted)
-                        .child("当前版本"),
+                        .child("当前里程碑"),
                 )
                 .child(
                     div()
+                        .id("project-current-milestone-readonly")
                         .flex_1()
                         .min_w_0()
-                        .child(view.inspector_project_version_input.clone()),
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_releases_drawer(None, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme.font_px(12.5))
+                                .text_color(if project.current_version.trim().is_empty() {
+                                    theme.text_muted
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(if project.current_version.trim().is_empty() {
+                                    "自动跟随已上线里程碑".to_string()
+                                } else {
+                                    project.current_version.clone()
+                                }),
+                        ),
                 ),
         )
         .child(
@@ -764,9 +794,10 @@ fn render_member_row(
         .map_or_else(|| "?".into(), |ch| ch.to_uppercase().to_string());
     let member_clone = member.clone();
 
+    let group_name: gpui::SharedString = format!("member-row-{raw_id}").into();
     div()
         .id(("member-row", raw_id))
-        .group("member-row-group")
+        .group(group_name.clone())
         .w_full()
         .h(px(29.0))
         .flex_shrink_0()
@@ -826,7 +857,7 @@ fn render_member_row(
                 .items_center()
                 .gap_1()
                 .opacity(0.0)
-                .group_hover("member-row-group", |s| s.opacity(1.0))
+                .group_hover(group_name, |s| s.opacity(1.0))
                 .when(!departed, |el| {
                     el.child(
                         div()

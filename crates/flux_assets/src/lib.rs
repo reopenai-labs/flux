@@ -19,8 +19,14 @@ impl AssetSource for FluxAssets {
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let normalized = path.trim_start_matches('/');
+        let prefix = if normalized.is_empty() || normalized.ends_with('/') {
+            Cow::Borrowed(normalized)
+        } else {
+            Cow::Owned(format!("{normalized}/"))
+        };
         Ok(Self::iter()
-            .filter(|entry| entry.starts_with(path))
+            .filter(|entry| entry.starts_with(prefix.as_ref()))
             .map(SharedString::from)
             .collect())
     }

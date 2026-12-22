@@ -114,12 +114,8 @@ pub(super) fn render_active_task_date_picker(
             }
         }
         DatePickerTarget::ProjectRelease { release_id, .. } => {
-            let selected = view
-                .project_releases
-                .iter()
-                .find(|r| r.id == release_id)
-                .and_then(|r| r.release_date);
-            (selected, None)
+            let release = view.project_releases.iter().find(|r| r.id == release_id)?;
+            (release.release_date, None)
         }
         DatePickerTarget::ProjectReleaseDraft { .. } => (view.inspector_new_release_date, None),
         DatePickerTarget::ReleasePickerDraft => {

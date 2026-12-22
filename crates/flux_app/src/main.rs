@@ -75,17 +75,16 @@ fn main() -> Result<()> {
         }
         Err(err) => return Err(err).context("failed to load state.json"),
     };
-    let db = Database::open_with_backup_dir(&paths.database_file(), Some(&paths.backups_dir()))
-        .context("failed to open SQLite database")?;
-
-    let db_for_quit = db.clone();
+    let db_slot: Rc<RefCell<Option<Database>>> = Rc::new(RefCell::new(None));
+    let is_opening: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
     let workspace_weak_slot: Rc<RefCell<Option<WeakEntity<WorkspaceView>>>> =
         Rc::new(RefCell::new(None));
     let main_window_slot: Rc<RefCell<Option<WindowHandle<WorkspaceView>>>> =
         Rc::new(RefCell::new(None));
     let app = gpui_platform::application().with_assets(FluxAssets);
 
-    let db_reopen = db.clone();
+    let db_reopen = Rc::clone(&db_slot);
+    let opening_reopen = Rc::clone(&is_opening);
     let paths_reopen = paths.clone();
     let weak_reopen = Rc::clone(&workspace_weak_slot);
     let window_reopen = Rc::clone(&main_window_slot);
@@ -100,28 +99,43 @@ fn main() -> Result<()> {
             cx.activate(true);
             return;
         }
+        if opening_reopen.get() {
+            cx.activate(true);
+            return;
+        }
+        let Some(db) = db_reopen.borrow().clone() else {
+            return;
+        };
         let next_config =
             AppConfig::load_or_default(&paths_reopen.config_file()).unwrap_or_default();
         let next_state = AppState::load_or_default(&paths_reopen.state_file()).unwrap_or_default();
-        register_app_menus(cx, next_state.col_visible);
+        register_keybindings(cx, &next_config.keybindings);
+        register_app_menus(
+            cx,
+            next_state.col_visible,
+            next_state.show_inspector_rail_labels.unwrap_or(false),
+        );
         open_main_window(
-            db_reopen.clone(),
+            db,
             paths_reopen.clone(),
             next_config,
             next_state,
             None,
             &weak_reopen,
             Rc::clone(&window_reopen),
+            Rc::clone(&opening_reopen),
             false,
             cx,
         );
         cx.activate(true);
     });
 
+    let db_for_run = Rc::clone(&db_slot);
+    let opening_for_run = Rc::clone(&is_opening);
     app.run(move |cx: &mut App| {
         register_keybindings(cx, &config.keybindings);
 
-        let db_quit = db_for_quit.clone();
+        let db_quit_slot = Rc::clone(&db_for_run);
         let weak_for_quit = Rc::clone(&workspace_weak_slot);
         cx.on_app_quit(move |cx| {
             if let Some(weak) = weak_for_quit.borrow().as_ref() {
@@ -129,12 +143,14 @@ fn main() -> Result<()> {
                     view.flush_pending_persistence();
                 });
             }
-            let db = db_quit.clone();
+            let db = db_quit_slot.borrow().clone();
             let executor = cx.background_executor().clone();
             async move {
-                let result = executor.spawn(async move { db.optimize() }).await;
-                if let Err(err) = result {
-                    error!(error = %err, "failed to run PRAGMA optimize on shutdown");
+                if let Some(db) = db {
+                    let result = executor.spawn(async move { db.optimize() }).await;
+                    if let Err(err) = result {
+                        error!(error = %err, "failed to run PRAGMA optimize on shutdown");
+                    }
                 }
             }
         })
@@ -151,21 +167,50 @@ fn main() -> Result<()> {
             }
         });
 
-        register_app_menus(cx, state.col_visible);
-
-        open_main_window(
-            db,
-            paths,
-            config,
-            state,
-            config_notice,
-            &workspace_weak_slot,
-            main_window_slot,
-            true,
+        register_app_menus(
             cx,
+            state.col_visible,
+            state.show_inspector_rail_labels.unwrap_or(false),
         );
 
-        cx.activate(true);
+        // Open SQLite and run migrations on a background thread so the macOS
+        // application event loop and menu bar become responsive immediately.
+        opening_for_run.set(true);
+        let db_file = paths.database_file();
+        let backups_dir = paths.backups_dir();
+        let db_slot_async = Rc::clone(&db_for_run);
+        let opening_async = Rc::clone(&opening_for_run);
+        cx.spawn(async move |cx| {
+            let db_result = cx
+                .background_executor()
+                .spawn(async move { Database::open_with_backup_dir(&db_file, Some(&backups_dir)) })
+                .await;
+            cx.update(|cx| match db_result {
+                Ok(db) => {
+                    *db_slot_async.borrow_mut() = Some(db.clone());
+                    opening_async.set(false);
+                    open_main_window(
+                        db,
+                        paths,
+                        config,
+                        state,
+                        config_notice,
+                        &workspace_weak_slot,
+                        main_window_slot,
+                        opening_async,
+                        true,
+                        cx,
+                    );
+                    cx.activate(true);
+                }
+                Err(err) => {
+                    opening_async.set(false);
+                    error!(error = %err, "failed to open SQLite database");
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     });
 
     Ok(())
@@ -180,9 +225,11 @@ fn open_main_window(
     config_notice: Option<String>,
     workspace_weak_slot: &Rc<RefCell<Option<WeakEntity<WorkspaceView>>>>,
     main_window_slot: Rc<RefCell<Option<WindowHandle<WorkspaceView>>>>,
+    is_opening: Rc<std::cell::Cell<bool>>,
     quit_on_error: bool,
     cx: &mut App,
 ) {
+    is_opening.set(true);
     let saved_width = state.window.width.clamp(800.0, 4000.0);
     let saved_height = state.window.height.clamp(560.0, 3000.0);
     let bounds = Bounds::centered(None, size(px(saved_width), px(saved_height)), cx);
@@ -249,14 +296,18 @@ fn open_main_window(
             view
         },
     );
-    cx.spawn(async move |cx| match open_task.await {
-        Ok(window_handle) => {
-            *main_window_slot.borrow_mut() = Some(window_handle);
-        }
-        Err(err) => {
-            error!(error = %err, "failed to open main Flux window");
-            if quit_on_error {
-                cx.update(|cx| cx.quit());
+    cx.spawn(async move |cx| {
+        let res = open_task.await;
+        is_opening.set(false);
+        match res {
+            Ok(window_handle) => {
+                *main_window_slot.borrow_mut() = Some(window_handle);
+            }
+            Err(err) => {
+                error!(error = %err, "failed to open main Flux window");
+                if quit_on_error {
+                    cx.update(|cx| cx.quit());
+                }
             }
         }
     })

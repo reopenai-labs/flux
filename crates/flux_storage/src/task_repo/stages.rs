@@ -260,52 +260,7 @@ fn validate_stage_update(
     stage: &TaskStage,
     input: &UpdateStage,
 ) -> Result<(), StorageError> {
-    if stage.skipped {
-        return Err(StorageError::InvalidData(format!(
-            "stage {} is skipped",
-            stage.id.as_i64()
-        )));
-    }
-    if input.completed_at.is_some() && input.started_at.is_none() {
-        return Err(StorageError::InvalidData(
-            "a completed stage requires a start time".into(),
-        ));
-    }
-    if let (Some(start), Some(end)) = (input.started_at, input.completed_at)
-        && end < start
-    {
-        return Err(StorageError::InvalidData(
-            "completion time cannot be earlier than start time".into(),
-        ));
-    }
-    let stage_key = (stage.sort_order, stage.id.as_i64());
-    if input.started_at.is_some() || input.completed_at.is_some() {
-        let has_unfinished_predecessor = stages.iter().any(|candidate| {
-            let candidate_key = (candidate.sort_order, candidate.id.as_i64());
-            candidate_key < stage_key && !candidate.skipped && candidate.completed_at.is_none()
-        });
-        if has_unfinished_predecessor {
-            return Err(StorageError::InvalidData(format!(
-                "stage {} has unfinished preceding stages",
-                stage.id.as_i64()
-            )));
-        }
-    }
-    if stage.completed_at.is_some() && input.completed_at.is_none() {
-        let has_later_progress = stages.iter().any(|candidate| {
-            let candidate_key = (candidate.sort_order, candidate.id.as_i64());
-            candidate_key > stage_key
-                && !candidate.skipped
-                && (candidate.started_at.is_some() || candidate.completed_at.is_some())
-        });
-        if has_later_progress {
-            return Err(StorageError::InvalidData(format!(
-                "stage {} cannot be reopened while later stages have progress; use rollback",
-                stage.id.as_i64()
-            )));
-        }
-    }
-    Ok(())
+    flux_core::validate_stage_timeline(stages, stage, input).map_err(StorageError::InvalidData)
 }
 
 /// Ensures any assignee added on a stage is also present in the task's assignee list,
@@ -326,15 +281,15 @@ fn merge_stage_assignees_into_task(
     )?;
     let project_id = flux_core::ProjectId(project_id_raw);
     upsert_members_active(conn, project_id, assignees)?;
-    let mut task_assignees: Vec<String> = serde_json::from_str(&task_assignees_raw)
-        .map_err(|err| StorageError::InvalidData(format!("invalid task assignees_json: {err}")))?;
+    let mut task_assignees =
+        super::mapping::parse_lenient_string_list(&task_assignees_raw, "task.assignees_json");
     let mut changed = false;
     for name in assignees {
         let trimmed = name.trim();
         if !trimmed.is_empty()
             && !task_assignees
                 .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                .any(|existing| flux_core::member_name_eq(existing, trimmed))
         {
             task_assignees.push(trimmed.to_string());
             changed = true;
@@ -456,7 +411,9 @@ fn apply_complete(
         .min_by_key(|candidate| candidate.order_key())
         .cloned();
     conn.execute(
-        "UPDATE task_stages SET completed_at = ?1 WHERE id = ?2 AND task_id = ?3",
+        "UPDATE task_stages
+         SET completed_at = MAX(COALESCE(started_at, ?1), ?1)
+         WHERE id = ?2 AND task_id = ?3",
         params![now, stage.id.as_i64(), task_id.as_i64()],
     )?;
     if let Some(reason) = next_wait_reason
@@ -502,15 +459,18 @@ fn apply_complete_and_start(
             next_stage_id.as_i64()
         )));
     }
+    let effective_completed = stage.started_at.map_or(now, |started| started.max(now));
     conn.execute(
-        "UPDATE task_stages SET completed_at = ?1 WHERE id = ?2 AND task_id = ?3",
+        "UPDATE task_stages
+         SET completed_at = MAX(COALESCE(started_at, ?1), ?1)
+         WHERE id = ?2 AND task_id = ?3",
         params![now, stage.id.as_i64(), task_id.as_i64()],
     )?;
     conn.execute(
         "UPDATE task_stages
          SET started_at = ?1, wait_reason = NULL
          WHERE id = ?2 AND task_id = ?3",
-        params![now, next.id.as_i64(), task_id.as_i64()],
+        params![effective_completed, next.id.as_i64(), task_id.as_i64()],
     )?;
     Ok(())
 }
@@ -539,14 +499,18 @@ fn apply_jump_to(
             target_stage_id.as_i64()
         )));
     }
-    if current.state() == StageState::InProgress {
+    let effective_start = if current.state() == StageState::InProgress {
         conn.execute(
-            "UPDATE task_stages SET completed_at = ?1 WHERE id = ?2 AND task_id = ?3",
+            "UPDATE task_stages
+             SET completed_at = MAX(COALESCE(started_at, ?1), ?1)
+             WHERE id = ?2 AND task_id = ?3",
             params![now, current.id.as_i64(), task_id.as_i64()],
         )?;
+        current.started_at.map_or(now, |started| started.max(now))
     } else {
         mark_stage_skipped(conn, task_id, current.id)?;
-    }
+        now
+    };
     for stage in &stages {
         let key = stage.order_key();
         if key > current_key
@@ -559,7 +523,7 @@ fn apply_jump_to(
     if start_immediately {
         conn.execute(
             "UPDATE task_stages SET started_at = ?1 WHERE id = ?2 AND task_id = ?3",
-            params![now, target.id.as_i64(), task_id.as_i64()],
+            params![effective_start, target.id.as_i64(), task_id.as_i64()],
         )?;
     }
     Ok(())
@@ -791,14 +755,23 @@ fn finalize_stage_transaction(
 /// Preserves `gantt_tasks.updated_at` and performs no writes when data is already
 /// consistent. `Database::open` guards this with a one-time marker in `app_meta`.
 pub(crate) fn backfill_stage_invariants(conn: &Connection) -> Result<(), StorageError> {
-    let task_ids = {
-        let mut stmt = conn.prepare_cached("SELECT id FROM gantt_tasks ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-        rows.collect::<Result<Vec<i64>, rusqlite::Error>>()?
-    };
-    for raw_id in task_ids {
-        let task_id = TaskId(raw_id);
-        let mut stages = query_stages_for_task(conn, task_id)?;
+    let mut stages_by_task: std::collections::BTreeMap<TaskId, Vec<TaskStage>> =
+        std::collections::BTreeMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, task_id, stage_key, sort_order, planned_end,
+                    ready_at, started_at, completed_at, skipped,
+                    wait_reason, note, assignees_json
+             FROM task_stages
+             ORDER BY task_id ASC, sort_order ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], super::mapping::map_stage_row)?;
+        for row in rows {
+            let stage = row?;
+            stages_by_task.entry(stage.task_id).or_default().push(stage);
+        }
+    }
+    for (task_id, mut stages) in stages_by_task {
         if stages.is_empty() {
             continue;
         }
@@ -806,12 +779,8 @@ pub(crate) fn backfill_stage_invariants(conn: &Connection) -> Result<(), Storage
         sync_milestones(conn, task_id, &stages)?;
         let status = derive_status(&stages);
         if status == TaskStatus::Done {
-            let completed_date = stages
-                .iter()
-                .filter(|stage| !stage.skipped)
-                .filter_map(|stage| stage.completed_at)
-                .max()
-                .map(|ts| flux_core::date_from_unix(ts).format_iso());
+            let completed_date =
+                flux_core::derive_completed_date(&stages).map(CivilDate::format_iso);
             conn.execute(
                 "UPDATE gantt_tasks
                  SET status = ?1,
@@ -950,12 +919,8 @@ pub(super) fn sync_task_status_with_stages(
 ) -> Result<(), StorageError> {
     let status = derive_status(stages);
     if status == TaskStatus::Done {
-        let completed_date = stages
-            .iter()
-            .filter(|stage| !stage.skipped)
-            .filter_map(|stage| stage.completed_at)
-            .max()
-            .map_or_else(|| flux_core::date_from_unix(now), flux_core::date_from_unix)
+        let completed_date = flux_core::derive_completed_date(stages)
+            .unwrap_or_else(|| flux_core::date_from_unix(now))
             .format_iso();
         conn.execute(
             "UPDATE gantt_tasks

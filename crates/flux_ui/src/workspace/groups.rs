@@ -66,6 +66,7 @@ impl WorkspaceView {
             return;
         };
         self.clear_all_popovers();
+        self.commit_or_cancel_inspector_inline_edits(cx);
 
         let color_hex = self.next_group_color();
         let insert_at = self
@@ -90,6 +91,9 @@ impl WorkspaceView {
         new_tasks.extend(grouped);
         new_tasks.extend(remaining);
         self.tasks = new_tasks;
+        self.reindex_task_sort_orders();
+        self.bump_filter_version();
+        self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
         let epoch = self.next_tasks_epoch();
@@ -105,7 +109,7 @@ impl WorkspaceView {
                 .spawn(async move {
                     let created = task_repo.create_group(
                         project_id,
-                        "",
+                        "未命名分组",
                         color_hex,
                         &member_ids_bg,
                         &ordered_ids,
@@ -158,8 +162,9 @@ impl WorkspaceView {
             .iter()
             .find(|g| g.id == group_id)
             .map_or_default(|g| g.name.clone());
+        let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
-            let mut ti = TextInput::new("输入分组名称…", cx);
+            let mut ti = TextInput::new("输入分组名称…", cx).with_return_focus(return_focus);
             ti.set_value(&current_name, cx);
             ti
         });
@@ -167,7 +172,12 @@ impl WorkspaceView {
         let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             TextInputEvent::Submit | TextInputEvent::NextField | TextInputEvent::PrevField => {
                 this.commit_group_name_edit(cx);
-                window.focus(&this.focus_handle, cx);
+                if this.group_name_edit().is_none() {
+                    window.focus(&this.focus_handle, cx);
+                }
+            }
+            TextInputEvent::Blur => {
+                this.commit_group_name_edit(cx);
             }
             TextInputEvent::Cancel => {
                 this.cancel_group_name_edit(cx);
@@ -304,7 +314,7 @@ impl WorkspaceView {
             match result {
                 Ok(updated) => {
                     let _ = this.update(cx, |this, cx| {
-                        if this.tasks_epoch != epoch {
+                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
                             return;
                         }
                         if let Some(previous) = previous
@@ -327,7 +337,7 @@ impl WorkspaceView {
                 Err(err) => {
                     error!(error = %err, "failed to update task group color");
                     let _ = this.update(cx, |this, cx| {
-                        if this.tasks_epoch != epoch {
+                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
                             return;
                         }
                         this.status_message = Some("更新分组颜色失败，请重试".into());
@@ -379,7 +389,7 @@ impl WorkspaceView {
             match result {
                 Ok(()) => {
                     let _ = this.update(cx, |this, cx| {
-                        if this.tasks_epoch != epoch {
+                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
                             return;
                         }
                         this.push_organization_undo("解散分组", before_organization);
@@ -389,7 +399,7 @@ impl WorkspaceView {
                 Err(err) => {
                     error!(error = %err, "failed to dissolve task group");
                     let _ = this.update(cx, |this, cx| {
-                        if this.tasks_epoch != epoch {
+                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
                             return;
                         }
                         this.status_message = Some("解散分组失败，请重试".into());
@@ -478,10 +488,12 @@ impl WorkspaceView {
         rebuilt.extend(removed);
         rebuilt.extend(remaining);
         self.tasks = rebuilt;
+        self.reindex_task_sort_orders();
 
         self.prune_small_groups_in_memory();
         self.selected_task_ids.clear();
         self.selected_task_id = None;
+        self.sync_inspector_inputs(cx);
         self.bump_filter_version();
         self.bump_tasks_version();
 
@@ -543,6 +555,7 @@ impl WorkspaceView {
             .rposition(|t| t.group_id == Some(old_group_id))
             .map_or(idx.min(self.tasks.len()), |last| last + 1);
         self.tasks.insert(insert_pos, task);
+        self.reindex_task_sort_orders();
         self.prune_small_groups_in_memory();
         self.bump_filter_version();
         self.bump_tasks_version();
@@ -637,6 +650,7 @@ impl WorkspaceView {
         rebuilt.extend(moved);
         rebuilt.extend(remaining);
         self.tasks = rebuilt;
+        self.reindex_task_sort_orders();
         self.prune_small_groups_in_memory();
         self.bump_filter_version();
         self.bump_tasks_version();
@@ -715,6 +729,7 @@ impl WorkspaceView {
         let moved_ids: Vec<TaskId> = moved.iter().map(|t| t.id).collect();
         remaining.extend(moved);
         self.tasks = remaining;
+        self.reindex_task_sort_orders();
         self.prune_small_groups_in_memory();
         self.bump_filter_version();
         self.bump_tasks_version();
@@ -781,6 +796,7 @@ impl WorkspaceView {
         }
         others.extend(group_tasks);
         self.tasks = others;
+        self.reindex_task_sort_orders();
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
@@ -879,6 +895,7 @@ impl WorkspaceView {
         rebuilt.extend(group_tasks);
         rebuilt.extend(others);
         self.tasks = rebuilt;
+        self.reindex_task_sort_orders();
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
@@ -910,5 +927,13 @@ impl WorkspaceView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Re-synchronizes in-memory `task.sort_order` with the current `self.tasks`
+    /// ordering so organization undo/redo snapshots always capture consistent orders.
+    pub(crate) fn reindex_task_sort_orders(&mut self) {
+        for (idx, task) in self.tasks.iter_mut().enumerate() {
+            task.sort_order = i64::try_from(idx).unwrap_or(i64::MAX);
+        }
     }
 }

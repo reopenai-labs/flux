@@ -45,7 +45,7 @@ pub(crate) fn render_releases_panel(
                     div()
                         .text_size(theme.font_px(12.5))
                         .text_color(theme.text_muted)
-                        .child("选择项目查看版本管理"),
+                        .child("选择项目查看里程碑"),
                 ),
             None,
             false,
@@ -91,7 +91,7 @@ pub(crate) fn render_releases_panel(
                         .text_size(theme.font_px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
-                        .child("版本管理"),
+                        .child("里程碑"),
                 )
                 .child(
                     div()
@@ -137,6 +137,7 @@ pub(crate) fn render_releases_panel(
                                 if this.inspector_adding_release {
                                     this.cancel_new_release_draft(cx);
                                 } else {
+                                    this.dismiss_inspector_transient_state(cx);
                                     this.inspector_adding_release = true;
                                     this.inspector_error = None;
                                     let handle = this
@@ -148,7 +149,7 @@ pub(crate) fn render_releases_panel(
                                 }
                             }),
                         )
-                        .child("+ 新建版本"),
+                        .child("+ 新建里程碑"),
                 )
                 .child(render_inspector_close_button(theme, cx)),
         );
@@ -289,7 +290,7 @@ pub(crate) fn render_releases_panel(
     }
 
     // Upcoming section
-    panel = panel.child(render_section_label("待发布", upcoming.len(), theme));
+    panel = panel.child(render_section_label("待上线", upcoming.len(), theme));
     if upcoming.is_empty() {
         panel = panel.child(
             div()
@@ -301,7 +302,7 @@ pub(crate) fn render_releases_panel(
                 .border_color(theme.grid_line)
                 .text_size(theme.font_px(12.0))
                 .text_color(theme.text_muted)
-                .child("暂无待发布版本，点击右上角「+ 新建版本」规划发版节奏"),
+                .child("暂无待上线里程碑，点击右上角「+ 新建里程碑」规划上线节奏"),
         );
     } else {
         let mut list = div().flex().flex_col().gap_1p5();
@@ -324,7 +325,7 @@ pub(crate) fn render_releases_panel(
         let hidden_count = shipped.len().saturating_sub(DEFAULT_RELEASED_LIMIT);
 
         panel = panel.child(div().pt_2().child(render_section_label(
-            "已发布",
+            "已上线",
             shipped.len(),
             theme,
         )));
@@ -334,9 +335,9 @@ pub(crate) fn render_releases_panel(
         }
         if hidden_count > 0 {
             let toggle_label = if expanded {
-                "收起早期已发布版本".to_string()
+                "收起早期已上线里程碑".to_string()
             } else {
-                format!("展开其余 {hidden_count} 个已发布版本")
+                format!("展开其余 {hidden_count} 个已上线里程碑")
             };
             list = list.child(
                 div()
@@ -374,7 +375,7 @@ pub(crate) fn render_releases_panel(
             div()
                 .text_size(theme.font_px(11.0))
                 .text_color(theme.text_muted)
-                .child("点击版本进度可定位时间轴"),
+                .child("点击里程碑进度可定位时间轴"),
         );
 
     (panel, Some(footer), true)
@@ -582,7 +583,7 @@ fn render_release_card(
                     this.unpublish_project_release(release_id, cx);
                 }),
             )
-            .child("已发布")
+            .child("已上线")
     } else {
         div()
             .id(("release-publish", raw_id))
@@ -742,7 +743,7 @@ fn render_release_card(
                         this.start_release_notes_edit(release_id, window, cx);
                     }),
                 )
-                .child("+ 添加版本说明")
+                .child("+ 添加里程碑说明")
                 .into_any_element(),
         )
     };

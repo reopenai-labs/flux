@@ -167,6 +167,17 @@ impl TaskStatus {
     }
 }
 
+/// Unicode case-insensitive member name comparison after trimming surrounding whitespace.
+pub fn member_name_eq(left: &str, right: &str) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left.to_lowercase() == right.to_lowercase()
+    }
+}
+
 /// Parses a comma/ideographic-comma/semicolon-separated assignee string into a clean, deduplicated list.
 pub fn parse_assignees(raw: &str) -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
@@ -175,7 +186,7 @@ pub fn parse_assignees(raw: &str) -> Vec<String> {
         if !trimmed.is_empty()
             && !result
                 .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                .any(|existing| member_name_eq(existing, trimmed))
         {
             result.push(trimmed.to_string());
         }
@@ -196,7 +207,7 @@ pub fn normalize_assignees(items: &[String]) -> Vec<String> {
         if !trimmed.is_empty()
             && !result
                 .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                .any(|existing| member_name_eq(existing, trimmed))
         {
             result.push(trimmed.to_string());
         }
@@ -317,14 +328,21 @@ fn validate_url_port(port: &str) -> Result<(), UrlError> {
     Ok(())
 }
 
-/// Deterministic 64-bit FNV-1a hash used for optimistic checklist CAS checks.
-pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
+/// Initial offset basis for streaming 64-bit FNV-1a hashing.
+pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Feeds additional bytes into an in-progress 64-bit FNV-1a hash.
+pub fn fnv1a_64_feed(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// Deterministic 64-bit FNV-1a hash used for optimistic checklist CAS checks.
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_feed(FNV1A_64_OFFSET_BASIS, bytes)
 }
 
 /// An external document link attached to a task (Jira, PRD, etc.).

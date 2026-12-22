@@ -390,12 +390,9 @@ fn render_project_row(
                 this.reorder_project(dragged.project_id, project_id, cx);
             }),
         )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _event, _window, cx| {
-                this.select_project(project_id, cx);
-            }),
-        )
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.select_project(project_id, cx);
+        }))
         .child(
             div()
                 .flex()

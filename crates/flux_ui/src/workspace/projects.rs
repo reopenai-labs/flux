@@ -61,13 +61,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let return_focus = self.focus_handle.clone();
         let name_input = cx.new(|cx| {
-            let mut input = TextInput::new("输入项目名称…", cx);
+            let mut input =
+                TextInput::new("输入项目名称…", cx).with_return_focus(return_focus.clone());
             input.set_value(name, cx);
             input
         });
         let desc_input = cx.new(|cx| {
-            let mut input = TextInput::new("项目简介（可选）", cx);
+            let mut input = TextInput::new("项目简介（可选）", cx).with_return_focus(return_focus);
             input.set_value(description, cx);
             input
         });
@@ -78,7 +80,9 @@ impl WorkspaceView {
                 |this, _, event, window, cx| match event {
                     TextInputEvent::Submit => {
                         this.submit_project_form(cx);
-                        window.focus(&this.focus_handle, cx);
+                        if this.project_form.is_none() {
+                            window.focus(&this.focus_handle, cx);
+                        }
                     }
                     TextInputEvent::Cancel => {
                         this.close_project_form(cx);
@@ -96,7 +100,9 @@ impl WorkspaceView {
                 |this, _, event, window, cx| match event {
                     TextInputEvent::Submit => {
                         this.submit_project_form(cx);
-                        window.focus(&this.focus_handle, cx);
+                        if this.project_form.is_none() {
+                            window.focus(&this.focus_handle, cx);
+                        }
                     }
                     TextInputEvent::Cancel => {
                         this.close_project_form(cx);
@@ -202,6 +208,7 @@ impl WorkspaceView {
                         this.projects = list;
                         this.project_summaries = summaries;
                         this.bump_sidebar_version();
+                        let _ = this.next_tasks_epoch();
                         this.selected_project_id = Some(created.id);
                         this.set_project_form(None);
                         this.reset_project_view_state();
@@ -231,7 +238,6 @@ impl WorkspaceView {
         let Some(write_guard) = self.acquire_data_write_token() else {
             return;
         };
-        let was_selected = self.selected_project_id == Some(project_id);
         let project_repo = self.project_repo.clone();
         let task_repo = self.task_repo.clone();
 
@@ -244,12 +250,8 @@ impl WorkspaceView {
                     let list = project_repo.list()?;
                     let summaries = project_repo.list_task_summaries()?;
                     let all_releases = project_repo.list_all_releases()?;
-                    let next_id = if was_selected {
-                        list.first().map(|p| p.id)
-                    } else {
-                        None
-                    };
-                    let (tasks, groups, members, releases) = match next_id {
+                    let fallback_id = list.first().map(|p| p.id);
+                    let (tasks, groups, members, releases) = match fallback_id {
                         Some(id) => (
                             task_repo.list_by_project(id)?,
                             task_repo.list_groups_by_project(id)?,
@@ -262,7 +264,7 @@ impl WorkspaceView {
                         list,
                         summaries,
                         all_releases,
-                        next_id,
+                        fallback_id,
                         tasks,
                         groups,
                         members,
@@ -277,20 +279,22 @@ impl WorkspaceView {
                         list,
                         summaries,
                         all_releases,
-                        next_id,
+                        fallback_id,
                         tasks,
                         groups,
                         members,
                         releases,
                     )) => {
+                        let currently_selected = this.selected_project_id == Some(project_id);
                         this.projects = list;
                         this.project_summaries = summaries;
                         this.releases_by_project = all_releases;
                         this.project_meta_version = this.project_meta_version.wrapping_add(1);
                         this.bump_sidebar_version();
                         this.set_project_form(None);
-                        if was_selected {
-                            this.selected_project_id = next_id;
+                        if currently_selected {
+                            let _ = this.next_tasks_epoch();
+                            this.selected_project_id = fallback_id;
                             this.reset_project_view_state();
                             this.project_members = members;
                             this.project_releases = releases;
@@ -300,7 +304,7 @@ impl WorkspaceView {
                             this.sync_inspector_inputs(cx);
                             this.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
                             this.scroll_releases_to_current_version(cx);
-                            if let Some(id) = next_id {
+                            if let Some(id) = fallback_id {
                                 this.persist_selected_project(id, cx);
                             } else {
                                 this.state.last_project_id = None;

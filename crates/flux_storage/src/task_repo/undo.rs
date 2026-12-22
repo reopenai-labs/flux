@@ -254,6 +254,8 @@ fn write_batch_task_fields(
         let mut stage_stmt = tx.prepare_cached(
             "UPDATE task_stages SET planned_end = ?1 WHERE id = ?2 AND task_id = ?3",
         )?;
+        let mut stage_key_stmt =
+            tx.prepare_cached("SELECT stage_key FROM task_stages WHERE id = ?1 AND task_id = ?2")?;
         for (stage_id, planned_end) in &slice.stage_planned_ends {
             let affected = stage_stmt.execute(params![
                 planned_end.map(CivilDate::format_iso),
@@ -265,6 +267,18 @@ fn write_batch_task_fields(
                     "stage {}",
                     stage_id.as_i64()
                 )));
+            }
+            let stage_key_raw: String = stage_key_stmt
+                .query_row(params![stage_id.as_i64(), slice.task_id.as_i64()], |row| {
+                    row.get(0)
+                })?;
+            if flux_core::StageKey::parse(&stage_key_raw) == Some(flux_core::StageKey::Release) {
+                super::stages::upsert_milestone_planned(
+                    tx,
+                    slice.task_id,
+                    flux_core::MilestoneKey::Release,
+                    *planned_end,
+                )?;
             }
         }
     }

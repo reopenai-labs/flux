@@ -41,6 +41,7 @@ pub struct AppState {
     pub inspector_tab_order: Option<Vec<String>>,
     pub inspector_width: Option<f32>,
     pub inspector_desc_height: Option<f32>,
+    pub show_inspector_rail_labels: Option<bool>,
 }
 
 impl AppState {

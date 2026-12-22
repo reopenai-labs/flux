@@ -37,8 +37,10 @@ impl WorkspaceView {
         self.dismiss_inspector_transient_state(cx);
         self.set_single_selected_task(Some(task_id));
         self.sync_inspector_inputs(cx);
+        let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("搜索或输入成员姓名…", cx);
+            let mut input =
+                TextInput::new("搜索或输入成员姓名…", cx).with_return_focus(return_focus);
             input.set_list_navigation(true);
             input
         });

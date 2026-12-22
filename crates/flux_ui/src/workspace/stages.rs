@@ -127,18 +127,21 @@ impl WorkspaceView {
             .first_of_month();
         let note_value = stage.note.clone().unwrap_or_default();
         let assignees_value = format_assignees(&stage.assignees);
+        let return_focus = self.focus_handle.clone();
         let assignees_input = cx.new(|cx| {
-            let mut input = TextInput::new("留空则沿用任务负责人，多人用逗号分隔", cx);
+            let mut input = TextInput::new("留空则沿用任务负责人，多人用逗号分隔", cx)
+                .with_return_focus(return_focus.clone());
             input.set_value(&assignees_value, cx);
             input
         });
         let note_input = cx.new(|cx| {
-            let mut input = TextInput::new("备注（可选）", cx);
+            let mut input =
+                TextInput::new("备注（可选）", cx).with_return_focus(return_focus.clone());
             input.set_value(&note_value, cx);
             input
         });
         let wait_input = cx.new(|cx| {
-            let mut input = TextInput::new("等待原因（可选）", cx);
+            let mut input = TextInput::new("等待原因（可选）", cx).with_return_focus(return_focus);
             input.set_value(&wait_text, cx);
             input
         });
@@ -325,6 +328,8 @@ impl WorkspaceView {
             StageEditorDateField::End => match chosen {
                 Some(date) => {
                     if editor.start_date.is_some_and(|start| date < start) {
+                        editor.error = Some("结束日期不能早于开始日期".into());
+                        cx.notify();
                         return;
                     }
                     editor.end_date = Some(date);
@@ -427,8 +432,9 @@ impl WorkspaceView {
             },
             assignees,
         };
-        self.set_stage_editor(None);
-        self.update_stage_async(task_id, stage_id, payload, wait_update, cx);
+        if self.update_stage_async(task_id, stage_id, payload, wait_update, cx) {
+            self.set_stage_editor(None);
+        }
     }
 
     fn stage_editor_order_error(
@@ -497,8 +503,9 @@ impl WorkspaceView {
         };
         let today = CivilDate::today();
         let wait_text = stage.wait_reason.clone().unwrap_or_default();
+        let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("等待原因（可选）", cx);
+            let mut input = TextInput::new("等待原因（可选）", cx).with_return_focus(return_focus);
             input.set_value(&wait_text, cx);
             input
         });
@@ -537,18 +544,25 @@ impl WorkspaceView {
     }
 
     pub(crate) fn submit_stage_wait_editor(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(editor) = self.take_stage_wait_editor() else {
+        let Some((task_id, stage_id, text)) = self.stage_wait_editor().map(|editor| {
+            (
+                editor.task_id,
+                editor.stage_id,
+                editor.input.read(cx).value().trim().to_string(),
+            )
+        }) else {
             return;
         };
-        let text = editor.input.read(cx).value().trim().to_string();
-        self.update_stage_wait_async(
-            editor.task_id,
-            editor.stage_id,
+        if self.update_stage_wait_async(
+            task_id,
+            stage_id,
             UpdateStageWait {
                 reason: (!text.is_empty()).then_some(text),
             },
             cx,
-        );
+        ) {
+            self.set_stage_wait_editor(None);
+        }
     }
 
     pub(super) fn set_stage_editor_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
@@ -559,16 +573,15 @@ impl WorkspaceView {
     }
 
     pub(crate) fn delete_stage_from_editor(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(editor) = self.take_stage_editor() else {
+        let Some((task_id, stage_id)) = self
+            .stage_editor()
+            .map(|editor| (editor.task_id, editor.stage_id))
+        else {
             return;
         };
-        self.apply_stage_action_async(
-            editor.task_id,
-            StageAction::Delete {
-                stage_id: editor.stage_id,
-            },
-            cx,
-        );
+        if self.apply_stage_action_async(task_id, StageAction::Delete { stage_id }, cx) {
+            self.set_stage_editor(None);
+        }
     }
 
     pub(super) fn update_stage_async(
@@ -578,9 +591,9 @@ impl WorkspaceView {
         payload: UpdateStage,
         wait_update: Option<UpdateStageWait>,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         let Some(project_id) = self.selected_project_id else {
-            return;
+            return false;
         };
         let job = StageWriteJob {
             project_id,
@@ -593,7 +606,7 @@ impl WorkspaceView {
             now: now_unix_seconds(),
             before: None,
         };
-        self.enqueue_stage_write(job, cx);
+        self.enqueue_stage_write(job, cx)
     }
 
     pub(super) fn update_stage_plan_async(
@@ -625,9 +638,9 @@ impl WorkspaceView {
         stage_id: StageId,
         payload: UpdateStageWait,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         let Some(project_id) = self.selected_project_id else {
-            return;
+            return false;
         };
         let job = StageWriteJob {
             project_id,
@@ -636,19 +649,19 @@ impl WorkspaceView {
             now: now_unix_seconds(),
             before: None,
         };
-        self.enqueue_stage_write(job, cx);
+        self.enqueue_stage_write(job, cx)
     }
 
-    fn enqueue_stage_write(&mut self, mut job: StageWriteJob, cx: &mut Context<'_, Self>) {
+    fn enqueue_stage_write(&mut self, mut job: StageWriteJob, cx: &mut Context<'_, Self>) -> bool {
         if self.undo_stack.is_in_flight() {
             self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
             cx.notify();
-            return;
+            return false;
         }
         if self.pending_stage_tasks.contains(&job.task_id) {
             self.status_message = Some("该任务阶段正在保存，请稍后重试".into());
             cx.notify();
-            return;
+            return false;
         }
         job.before = self
             .tasks
@@ -661,6 +674,7 @@ impl WorkspaceView {
             .push_back(TaskWriteOp::Stage(Box::new(job)));
         cx.notify();
         self.pump_write_queue(cx);
+        true
     }
 
     fn begin_stage_popover_rollback_confirm(
@@ -713,9 +727,11 @@ impl WorkspaceView {
             .map(flux_core::MilestoneKey::label)
             .collect();
         if !cleared_milestones.is_empty() {
-            details.push(format!("并重置里程碑「{}」", cleared_milestones.join("、")));
+            details.push(format!(
+                "并重置关键节点「{}」",
+                cleared_milestones.join("、")
+            ));
         }
-        details.push("此操作无法撤销。".into());
         let title = if is_restore {
             format!("恢复「{target_label}」？")
         } else {
@@ -754,13 +770,13 @@ impl WorkspaceView {
         let (title, message, confirm_label) = if has_previous_done {
             (
                 format!("撤回「{label}」开始？"),
-                "将清空开始日期并恢复为等待中，此操作无法撤销。",
+                "将清空开始日期并恢复为等待中。",
                 "撤回开始",
             )
         } else {
             (
                 format!("重置「{label}」为未开始？"),
-                "当前进度将丢失，此操作无法撤销。",
+                "当前进度将被清空。",
                 "重置为未开始",
             )
         };
@@ -1145,7 +1161,8 @@ impl WorkspaceView {
             return;
         };
         let placeholder = format!("等待「{}」的原因（可选）", next.stage_key.label());
-        let input = cx.new(|cx| TextInput::new(placeholder, cx));
+        let return_focus = self.focus_handle.clone();
+        let input = cx.new(|cx| TextInput::new(placeholder, cx).with_return_focus(return_focus));
         let subscription =
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 TextInputEvent::Submit => this.submit_stage_reason_inline(window, cx),
@@ -1165,21 +1182,31 @@ impl WorkspaceView {
     }
 
     fn submit_stage_reason_inline(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(inline) = self.stage_popover_state.inline_reason.take() else {
+        let Some((task_id, stage_id, text)) =
+            self.stage_popover_state
+                .inline_reason
+                .as_ref()
+                .map(|inline| {
+                    (
+                        inline.task_id,
+                        inline.stage_id,
+                        inline.input.read(cx).value().trim().to_string(),
+                    )
+                })
+        else {
             return;
         };
-        let text = inline.input.read(cx).value().trim().to_string();
-        let task_id = inline.task_id;
-        let stage_id = inline.stage_id;
-        self.close_stage_popover(window, cx);
-        self.apply_stage_action_async(
+        if self.apply_stage_action_async(
             task_id,
             StageAction::Complete {
                 stage_id,
                 next_wait_reason: (!text.is_empty()).then_some(text),
             },
             cx,
-        );
+        ) {
+            self.stage_popover_state.inline_reason = None;
+            self.close_stage_popover(window, cx);
+        }
     }
 
     fn cancel_stage_reason_inline(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -1236,9 +1263,9 @@ impl WorkspaceView {
         task_id: TaskId,
         action: StageAction,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         let Some(project_id) = self.selected_project_id else {
-            return;
+            return false;
         };
         let job = StageWriteJob {
             project_id,
@@ -1247,7 +1274,7 @@ impl WorkspaceView {
             now: now_unix_seconds(),
             before: None,
         };
-        self.enqueue_stage_write(job, cx);
+        self.enqueue_stage_write(job, cx)
     }
 }
 

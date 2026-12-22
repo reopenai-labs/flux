@@ -130,34 +130,75 @@ impl WorkspaceView {
                     subscriptions
                         .into_iter()
                         .map(|subscription| {
+                            let snapshot = (
+                                subscription.id.clone(),
+                                subscription.url.trim().to_string(),
+                                subscription.role,
+                                subscription.work_keywords.clone(),
+                            );
                             let result = sync_subscription(&subscription, window_start, window_end);
-                            (subscription.id, result)
+                            (snapshot, result)
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
 
-            let Ok(active_ids) = this.update(cx, |this, _| {
-                this.config
+            let Ok((configured_ids, current_snapshots)) = this.update(cx, |this, _| {
+                let configured: HashSet<String> = this
+                    .config
                     .calendar_subscriptions
                     .iter()
-                    .filter(|subscription| subscription.enabled)
                     .map(|subscription| subscription.id.clone())
-                    .collect::<HashSet<String>>()
+                    .collect();
+                let snapshots: std::collections::HashMap<
+                    String,
+                    (bool, String, CalendarSubscriptionRole, Vec<String>),
+                > = this
+                    .config
+                    .calendar_subscriptions
+                    .iter()
+                    .map(|subscription| {
+                        (
+                            subscription.id.clone(),
+                            (
+                                subscription.enabled,
+                                subscription.url.trim().to_string(),
+                                subscription.role,
+                                subscription.work_keywords.clone(),
+                            ),
+                        )
+                    })
+                    .collect();
+                (configured, snapshots)
             }) else {
                 return;
             };
 
+            let mut needs_resync = false;
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    for (subscription_id, outcome) in fetched {
-                        if !active_ids.contains(&subscription_id) {
-                            // Subscription was removed while syncing; discard results
-                            // and clean up any cached rows for it.
+                    for ((subscription_id, url, role, work_keywords), outcome) in fetched {
+                        if !configured_ids.contains(&subscription_id) {
+                            // Subscription was deleted while syncing; clean up cached rows.
                             if let Err(err) = repo.remove_subscription_events(&subscription_id) {
                                 error!(error = %err, subscription = %subscription_id, "failed to clean removed calendar subscription");
                             }
+                            continue;
+                        }
+                        let Some((enabled, cur_url, cur_role, cur_keywords)) =
+                            current_snapshots.get(&subscription_id)
+                        else {
+                            continue;
+                        };
+                        if !*enabled {
+                            // Subscription was disabled while syncing; preserve its cached rows.
+                            continue;
+                        }
+                        if cur_url != &url || *cur_role != role || cur_keywords != &work_keywords {
+                            // Subscription configuration changed mid-flight; discard stale result
+                            // and schedule a fresh sync so the new URL is not suppressed for 24h.
+                            needs_resync = true;
                             continue;
                         }
                         match outcome {
@@ -186,15 +227,23 @@ impl WorkspaceView {
                     let events = repo.load_events()?;
                     let overrides = repo.load_overrides()?;
                     let sync_states = repo.load_sync_states()?;
-                    Ok::<_, flux_storage::StorageError>((events, overrides, sync_states))
+                    Ok::<_, flux_storage::StorageError>((
+                        events,
+                        overrides,
+                        sync_states,
+                        needs_resync,
+                    ))
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.calendar_syncing = false;
+                if let Ok((_, _, _, true)) = &result {
+                    this.calendar_resync_pending = true;
+                }
                 if this.calendar_epoch == cal_epoch {
                     match result {
-                        Ok((events, overrides, sync_states)) => {
+                        Ok((events, overrides, sync_states, _)) => {
                             let filtered = filter_calendar_events(events, &this.config);
                             let filtered_states =
                                 filter_calendar_sync_states(sync_states, &this.config);
@@ -281,8 +330,8 @@ impl WorkspaceView {
     pub(crate) fn submit_calendar_form(&mut self, cx: &mut Context<'_, Self>) {
         let name = self.calendar_name_input.read(cx).value().trim().to_string();
         let url = self.calendar_url_input.read(cx).value().trim().to_string();
-        if url.is_empty() {
-            self.calendar_form_error = Some("请填写日历地址".into());
+        if let Err(err) = flux_ics::validate_subscription_url(&url) {
+            self.calendar_form_error = Some(err);
             cx.notify();
             return;
         }
@@ -550,22 +599,26 @@ impl WorkspaceView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(id) => {
-                        let item = WorkdayOverride {
-                            id,
-                            project_id: Some(project_id),
-                            task_id: Some(task_id),
-                            start,
-                            end,
-                            effect,
-                            note: note.trim().to_string(),
-                        };
-                        this.push_undo("添加工作日覆盖", UndoOp::AddWorkdayOverride { item });
-                        this.status_message = None;
+                        if this.selected_project_id == Some(project_id) {
+                            let item = WorkdayOverride {
+                                id,
+                                project_id: Some(project_id),
+                                task_id: Some(task_id),
+                                start,
+                                end,
+                                effect,
+                                note: note.trim().to_string(),
+                            };
+                            this.push_undo("添加工作日覆盖", UndoOp::AddWorkdayOverride { item });
+                            this.status_message = None;
+                        }
                         this.reload_calendar(cx);
                     }
                     Err(err) => {
                         error!(error = %err, "failed to add workday override");
-                        this.status_message = Some("保存工作日覆盖失败，请重试".into());
+                        if this.selected_project_id == Some(project_id) {
+                            this.status_message = Some("保存工作日覆盖失败，请重试".into());
+                        }
                     }
                 }
                 cx.notify();
@@ -580,6 +633,7 @@ impl WorkspaceView {
         let Some(write_guard) = self.acquire_data_write_token() else {
             return;
         };
+        let origin_project_id = self.selected_project_id;
         let item = self
             .calendar_overrides
             .iter()
@@ -595,7 +649,9 @@ impl WorkspaceView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        if let Some(item) = item {
+                        if this.selected_project_id == origin_project_id
+                            && let Some(item) = item
+                        {
                             this.push_undo(
                                 "删除工作日覆盖",
                                 UndoOp::DeleteWorkdayOverride { item },
@@ -605,7 +661,9 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to delete workday override");
-                        this.status_message = Some("删除工作日覆盖失败，请重试".into());
+                        if this.selected_project_id == origin_project_id {
+                            this.status_message = Some("删除工作日覆盖失败，请重试".into());
+                        }
                     }
                 }
                 cx.notify();

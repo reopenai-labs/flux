@@ -213,13 +213,14 @@ pub(crate) struct ReleaseNotesEditState {
     pub _subscription: Subscription,
 }
 
-/// Floating release picker shared by the table "版本" column and task inspector.
+/// Floating release picker shared by the table "里程碑" column and task inspector.
 pub(crate) struct ReleasePickerState {
     pub task_id: TaskId,
     pub anchor: Point<Pixels>,
     pub filter_input: Entity<TextInput>,
     pub active_index: usize,
     pub last_query: String,
+    pub show_all: bool,
     pub creating: bool,
     pub new_version_input: Entity<TextInput>,
     pub new_release_date: Option<CivilDate>,
@@ -252,6 +253,7 @@ pub(crate) struct PublishReleaseDialogState {
     pub done_count: usize,
     pub unfinished_titles: Vec<String>,
     pub choice: PublishUnfinishedChoice,
+    pub last_selected_existing_id: Option<ProjectReleaseId>,
     pub new_version_input: Entity<TextInput>,
     pub new_release_date: Option<CivilDate>,
     pub error: Option<String>,
@@ -903,7 +905,6 @@ pub struct WorkspaceView {
     pub(crate) pending_stage_tasks: HashSet<TaskId>,
     pub(crate) task_write_queue: VecDeque<task_queue::TaskWriteOp>,
     pub(crate) task_write_in_flight_project: Option<ProjectId>,
-    pub(crate) write_generation: u64,
     pending_data_writes: Arc<AtomicUsize>,
     undo_stack: undo::UndoStack,
     pub(crate) undo_notice: Option<SharedString>,
@@ -971,6 +972,8 @@ pub struct WorkspaceView {
     pub(crate) inspector_departed_expanded: bool,
     pub(crate) inspector_color_picker_open: bool,
     pub(crate) inspector_group_picker_open: bool,
+    pub(crate) show_inspector_rail_labels: bool,
+    pub(crate) hovered_rail_tab: Option<InspectorTab>,
     _inspector_subscriptions: Vec<Subscription>,
     last_synced_theme_mode: Option<flux_config::ThemeMode>,
     pub(crate) sidebar_view: Entity<SidebarView>,

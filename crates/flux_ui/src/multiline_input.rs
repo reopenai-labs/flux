@@ -56,10 +56,18 @@ struct LayoutKey {
     marked_range: Option<Range<usize>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Typing,
+    Delete,
+    Other,
+}
+
 /// Multi-line plain-text input with soft wrapping, vertical scrolling, selection,
 /// IME composition, local undo/redo, and `Cmd+Enter` submit support.
 pub struct MultilineInput {
     focus_handle: FocusHandle,
+    return_focus: Option<FocusHandle>,
     value: String,
     placeholder: SharedString,
     selected_range: Range<usize>,
@@ -67,6 +75,8 @@ pub struct MultilineInput {
     marked_range: Option<Range<usize>>,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
+    last_edit_kind: Option<EditKind>,
+    preferred_x: Option<f32>,
     scroll_y: f32,
     needs_follow_cursor: bool,
     viewport_width: Rc<Cell<f32>>,
@@ -85,6 +95,7 @@ impl MultilineInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<'_, Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            return_focus: None,
             value: String::new(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -92,6 +103,8 @@ impl MultilineInput {
             marked_range: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_edit_kind: None,
+            preferred_x: None,
             scroll_y: 0.0,
             needs_follow_cursor: false,
             viewport_width: Rc::new(Cell::new(0.0)),
@@ -105,6 +118,13 @@ impl MultilineInput {
             selection_drag: SelectionDrag::Idle,
             font_size: px(13.0),
         }
+    }
+
+    /// Configures a focus handle to receive focus when the user clicks outside
+    /// this input or presses Escape.
+    pub fn with_return_focus(mut self, handle: FocusHandle) -> Self {
+        self.return_focus = Some(handle);
+        self
     }
 
     pub fn value(&self) -> &str {
@@ -139,10 +159,20 @@ impl MultilineInput {
     }
 
     fn record_undo(&mut self) {
-        self.undo_stack.push(self.snapshot());
-        if self.undo_stack.len() > 200 {
-            self.undo_stack.remove(0);
+        self.record_undo_kind(EditKind::Other);
+    }
+
+    fn record_undo_kind(&mut self, kind: EditKind) {
+        let should_coalesce = matches!(kind, EditKind::Typing | EditKind::Delete)
+            && self.last_edit_kind == Some(kind)
+            && !self.undo_stack.is_empty();
+        if !should_coalesce {
+            self.undo_stack.push(self.snapshot());
+            if self.undo_stack.len() > 200 {
+                self.undo_stack.remove(0);
+            }
         }
+        self.last_edit_kind = Some(kind);
         self.redo_stack.clear();
     }
 
@@ -257,8 +287,63 @@ impl MultilineInput {
         self.move_to(next, extend);
     }
 
+    fn move_word_left(&mut self, extend: bool) {
+        let cursor = self.cursor_offset();
+        let target = prev_word_boundary(&self.value, cursor);
+        self.preferred_x = None;
+        self.move_to(target, extend);
+    }
+
+    fn move_word_right(&mut self, extend: bool) {
+        let cursor = self.cursor_offset();
+        let target = next_word_boundary(&self.value, cursor);
+        self.preferred_x = None;
+        self.move_to(target, extend);
+    }
+
+    fn select_word_at(&mut self, offset: usize) {
+        let range = word_range_at(&self.value, offset);
+        self.selected_range = range;
+        self.selection_reversed = false;
+        self.preferred_x = None;
+        self.last_edit_kind = None;
+    }
+
     fn move_vertical(&mut self, down: bool, extend: bool) {
         let cursor = self.cursor_offset();
+        if !self.lines.is_empty() {
+            let line_index = self
+                .lines
+                .iter()
+                .position(|line| cursor >= line.start && cursor <= line.end)
+                .unwrap_or_else(|| self.lines.len().saturating_sub(1));
+            let current_line = &self.lines[line_index];
+            let local_offset = cursor
+                .saturating_sub(current_line.start)
+                .min(current_line.end.saturating_sub(current_line.start));
+            let target_x = self
+                .preferred_x
+                .unwrap_or_else(|| f32::from(current_line.shaped.x_for_index(local_offset)));
+            self.preferred_x = Some(target_x);
+            let target_line_index = if down {
+                if line_index + 1 >= self.lines.len() {
+                    self.move_to(self.value.len(), extend);
+                    return;
+                }
+                line_index + 1
+            } else {
+                if line_index == 0 {
+                    self.move_to(0, extend);
+                    return;
+                }
+                line_index - 1
+            };
+            let target_line = &self.lines[target_line_index];
+            let relative = target_line.shaped.closest_index_for_x(px(target_x));
+            let target_offset = (target_line.start + relative).min(target_line.end);
+            self.move_to(target_offset, extend);
+            return;
+        }
         let line_start = self.value[..cursor]
             .rfind('\n')
             .map_or(0, |index| index + 1);
@@ -345,7 +430,7 @@ impl MultilineInput {
         } else {
             prev_char_boundary(&self.value, cursor)
         };
-        self.record_undo();
+        self.record_undo_kind(EditKind::Delete);
         self.replace_utf8_range(start..cursor, "");
     }
 
@@ -358,7 +443,7 @@ impl MultilineInput {
             return;
         }
         let end = next_char_boundary(&self.value, cursor);
-        self.record_undo();
+        self.record_undo_kind(EditKind::Delete);
         self.replace_utf8_range(cursor..end, "");
     }
 
@@ -385,7 +470,10 @@ impl MultilineInput {
             return false;
         };
         self.record_undo();
-        let range = self.selected_range.clone();
+        let range = self
+            .marked_range
+            .take()
+            .unwrap_or_else(|| self.selected_range.clone());
         self.replace_utf8_range(range, &text);
         true
     }
@@ -432,7 +520,10 @@ impl MultilineInput {
                 self.layout_key = None;
             }
             window.notify_text_input_changed(&self.focus_handle);
+            window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
+            cx.stop_propagation();
+        } else if matches!(key, "enter" | "tab") {
             cx.stop_propagation();
         }
     }
@@ -456,27 +547,36 @@ impl MultilineInput {
                 } else {
                     self.line_end(cursor)
                 };
+                self.preferred_x = None;
                 self.move_to(target, extend);
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.notify();
                 cx.stop_propagation();
             }
             "up" => {
+                self.preferred_x = None;
                 self.move_to(0, extend);
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.notify();
                 cx.stop_propagation();
             }
             "down" => {
+                self.preferred_x = None;
                 self.move_to(self.value.len(), extend);
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.notify();
                 cx.stop_propagation();
             }
             "backspace" => {
                 let cursor = self.cursor_offset();
                 let start = self.line_start(cursor);
-                self.record_undo();
-                self.replace_utf8_range(start..cursor, "");
-                window.notify_text_input_changed(&self.focus_handle);
-                self.record_change(cx);
+                if cursor > start {
+                    self.record_undo_kind(EditKind::Delete);
+                    self.replace_utf8_range(start..cursor, "");
+                    window.notify_text_input_changed(&self.focus_handle);
+                    window.notify_text_selection_changed(&self.focus_handle);
+                    self.record_change(cx);
+                }
                 cx.stop_propagation();
             }
             _ => return false,
@@ -511,6 +611,9 @@ impl MultilineInput {
             }
             "escape" => {
                 cx.emit(MultilineInputEvent::Cancel);
+                if let Some(handle) = &self.return_focus {
+                    window.focus(handle, cx);
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -525,29 +628,47 @@ impl MultilineInput {
                 cx.stop_propagation();
             }
             "left" => {
-                self.move_left(extend);
+                if word {
+                    self.move_word_left(extend);
+                } else {
+                    self.preferred_x = None;
+                    self.move_left(extend);
+                }
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.stop_propagation();
             }
             "right" => {
-                self.move_right(extend);
+                if word {
+                    self.move_word_right(extend);
+                } else {
+                    self.preferred_x = None;
+                    self.move_right(extend);
+                }
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.stop_propagation();
             }
             "up" => {
                 self.move_vertical(false, extend);
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.stop_propagation();
             }
             "down" => {
                 self.move_vertical(true, extend);
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.stop_propagation();
             }
             "home" => {
                 let cursor = self.cursor_offset();
+                self.preferred_x = None;
                 self.move_to(self.line_start(cursor), extend);
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.stop_propagation();
             }
             "end" => {
                 let cursor = self.cursor_offset();
+                self.preferred_x = None;
                 self.move_to(self.line_end(cursor), extend);
+                window.notify_text_selection_changed(&self.focus_handle);
                 cx.stop_propagation();
             }
             _ => {}
@@ -700,14 +821,41 @@ impl MultilineInput {
         window.focus(&self.focus_handle, cx);
         if event.click_count >= 3 {
             self.select_all_text(cx);
+        } else if event.click_count == 2 {
+            self.move_to_position(event.position, false);
+            let offset = self.cursor_offset();
+            self.select_word_at(offset);
         } else if event.modifiers.shift {
             self.move_to_position(event.position, true);
         } else {
+            self.preferred_x = None;
             self.move_to_position(event.position, false);
         }
         self.selection_drag = SelectionDrag::Active;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    fn on_mouse_down_out(
+        &mut self,
+        _event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        let focus_handle = self.focus_handle.clone();
+        let return_focus = self.return_focus.clone();
+        window.defer(cx, move |window, cx| {
+            if focus_handle.is_focused(window) {
+                if let Some(target) = &return_focus {
+                    window.focus(target, cx);
+                } else {
+                    window.blur(cx);
+                }
+            }
+        });
     }
 
     fn on_mouse_move(
@@ -716,10 +864,16 @@ impl MultilineInput {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.selection_drag == SelectionDrag::Active && event.dragging() {
-            self.move_to_position(event.position, true);
-            cx.notify();
+        if self.selection_drag != SelectionDrag::Active {
+            return;
         }
+        if !event.dragging() {
+            self.selection_drag = SelectionDrag::Idle;
+            cx.notify();
+            return;
+        }
+        self.move_to_position(event.position, true);
+        cx.notify();
     }
 
     fn on_mouse_up(
@@ -796,7 +950,7 @@ impl EntityInputHandler for MultilineInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
         if self.marked_range.is_none() && !text.is_empty() {
-            self.record_undo();
+            self.record_undo_kind(EditKind::Typing);
         }
         self.replace_utf8_range(range, text);
         window.notify_text_input_changed(&self.focus_handle);
@@ -850,27 +1004,38 @@ impl EntityInputHandler for MultilineInput {
         _cx: &mut Context<'_, Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = utf16_range_to_utf8(&self.value, range_utf16);
-        let offset = clamp_boundary(&self.value, range.start);
+        let start_offset = clamp_boundary(&self.value, range.start);
+        let end_offset = clamp_boundary(&self.value, range.end.max(start_offset));
         let line_index = self
             .lines
             .iter()
-            .position(|line| offset >= line.start && offset <= line.end)
+            .position(|line| start_offset >= line.start && start_offset <= line.end)
             .unwrap_or_else(|| self.lines.len().saturating_sub(1));
         let line_height = self.line_height();
-        let x = self.lines.get(line_index).map_or_else(
-            || element_bounds.left() + px(PADDING_X),
+        let (x_start, x_end) = self.lines.get(line_index).map_or_else(
+            || {
+                let left = element_bounds.left() + px(PADDING_X);
+                (left, left + px(2.0))
+            },
             |line| {
-                let local = offset
-                    .saturating_sub(line.start)
-                    .min(line.end.saturating_sub(line.start));
-                element_bounds.left() + px(PADDING_X) + line.shaped.x_for_index(local)
+                let line_len = line.end.saturating_sub(line.start);
+                let local_start = start_offset.saturating_sub(line.start).min(line_len);
+                let local_end = end_offset.saturating_sub(line.start).min(line_len);
+                let base = element_bounds.left() + px(PADDING_X);
+                let x0 = base + line.shaped.x_for_index(local_start);
+                let x1 = if local_end > local_start {
+                    base + line.shaped.x_for_index(local_end)
+                } else {
+                    x0 + px(2.0)
+                };
+                (x0, x1.max(x0 + px(2.0)))
             },
         );
         let y = element_bounds.top() + px(PADDING_Y) + px(f32_from_usize(line_index) * line_height)
             - px(self.scroll_y);
         Some(Bounds::from_corners(
-            point(x, y),
-            point(x + px(2.0), y + px(line_height)),
+            point(x_start, y),
+            point(x_end, y + px(line_height)),
         ))
     }
 
@@ -917,6 +1082,7 @@ fn bind_input_actions(input: Div, cx: &mut Context<'_, MultilineInput>) -> Div {
             MouseButton::Left,
             cx.listener(MultilineInput::on_mouse_down),
         )
+        .on_mouse_down_out(cx.listener(MultilineInput::on_mouse_down_out))
         .on_key_down(cx.listener(MultilineInput::on_key_down))
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
             let delta = event.delta.pixel_delta(px(20.0));
@@ -929,34 +1095,54 @@ fn bind_input_actions(input: Div, cx: &mut Context<'_, MultilineInput>) -> Div {
             cx.stop_propagation();
         }))
         .on_action(cx.listener(|this, _: &UndoAction, window, cx| {
+            if this.marked_range.is_some() {
+                return;
+            }
             if this.undo() {
                 window.notify_text_input_changed(&this.focus_handle);
+                window.notify_text_selection_changed(&this.focus_handle);
                 this.record_change(cx);
             }
         }))
         .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
+            if this.marked_range.is_some() {
+                return;
+            }
             if this.redo() {
                 window.notify_text_input_changed(&this.focus_handle);
+                window.notify_text_selection_changed(&this.focus_handle);
                 this.record_change(cx);
             }
         }))
         .on_action(cx.listener(|this, _: &CopyAction, _window, cx| {
+            if this.marked_range.is_some() {
+                return;
+            }
             let _ = this.copy_selection(cx);
         }))
         .on_action(cx.listener(|this, _: &CutAction, window, cx| {
+            if this.marked_range.is_some() {
+                return;
+            }
             if this.cut_selection(cx) {
                 window.notify_text_input_changed(&this.focus_handle);
+                window.notify_text_selection_changed(&this.focus_handle);
                 this.record_change(cx);
             }
         }))
         .on_action(cx.listener(|this, _: &PasteAction, window, cx| {
             if this.paste_clipboard(cx) {
                 window.notify_text_input_changed(&this.focus_handle);
+                window.notify_text_selection_changed(&this.focus_handle);
                 this.record_change(cx);
             }
         }))
-        .on_action(cx.listener(|this, _: &SelectAllAction, _window, cx| {
+        .on_action(cx.listener(|this, _: &SelectAllAction, window, cx| {
+            if this.marked_range.is_some() {
+                return;
+            }
             this.select_all_text(cx);
+            window.notify_text_selection_changed(&this.focus_handle);
         }))
 }
 
@@ -1254,6 +1440,107 @@ fn wrap_split_by_width(
             .next()
             .map_or(remaining.len(), str::len)
     })
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn prev_word_boundary(text: &str, offset: usize) -> usize {
+    let offset = clamp_boundary(text, offset);
+    if offset == 0 {
+        return 0;
+    }
+    let mut iter = text[..offset].char_indices().rev().peekable();
+    while let Some(&(_, ch)) = iter.peek() {
+        if ch.is_whitespace() {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(last_idx, first_ch)) = iter.peek() else {
+        return 0;
+    };
+    let target_is_word = is_word_char(first_ch);
+    let mut boundary = last_idx;
+    for (idx, ch) in iter {
+        if is_word_char(ch) == target_is_word && !ch.is_whitespace() {
+            boundary = idx;
+        } else {
+            break;
+        }
+    }
+    boundary
+}
+
+fn next_word_boundary(text: &str, offset: usize) -> usize {
+    let offset = clamp_boundary(text, offset);
+    if offset >= text.len() {
+        return text.len();
+    }
+    let mut iter = text[offset..].char_indices().peekable();
+    while let Some(&(_, ch)) = iter.peek() {
+        if ch.is_whitespace() {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first_ch)) = iter.peek() else {
+        return text.len();
+    };
+    let target_is_word = is_word_char(first_ch);
+    for (rel, ch) in iter {
+        if is_word_char(ch) != target_is_word || ch.is_whitespace() {
+            return offset + rel;
+        }
+    }
+    text.len()
+}
+
+fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    let offset = clamp_boundary(text, offset);
+    if text.is_empty() {
+        return 0..0;
+    }
+    let probe = if offset < text.len() {
+        offset
+    } else {
+        prev_char_boundary(text, offset)
+    };
+    let Some(ch) = text[probe..].chars().next() else {
+        return offset..offset;
+    };
+    let kind = if ch.is_whitespace() {
+        0
+    } else if is_word_char(ch) {
+        1
+    } else {
+        2
+    };
+    let matches_kind = |c: char| match kind {
+        0 => c.is_whitespace(),
+        1 => is_word_char(c),
+        _ => !c.is_whitespace() && !is_word_char(c),
+    };
+    let mut start = probe;
+    for (idx, c) in text[..probe].char_indices().rev() {
+        if matches_kind(c) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let mut end = probe + ch.len_utf8();
+    for (rel, c) in text[end..].char_indices() {
+        if matches_kind(c) {
+            end = probe + ch.len_utf8() + rel + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    start..end
 }
 
 fn layout_visual_lines(

@@ -173,9 +173,10 @@ pub(crate) fn render_confirm_dialog(
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
+                                        cx.listener(|this, _event, window, cx| {
                                             cx.stop_propagation();
                                             this.cancel_confirm_dialog(cx);
+                                            window.focus(&this.focus_handle, cx);
                                         }),
                                     )
                                     .child("取消"),
@@ -200,9 +201,10 @@ pub(crate) fn render_confirm_dialog(
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
+                                        cx.listener(|this, _event, window, cx| {
                                             cx.stop_propagation();
                                             this.accept_confirm_dialog(cx);
+                                            window.focus(&this.focus_handle, cx);
                                         }),
                                     )
                                     .child(confirm_label),
@@ -247,9 +249,10 @@ pub(super) fn render_stage_editor(
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
+                cx.listener(|this, _event, window, cx| {
                     cx.stop_propagation();
-                    this.submit_stage_editor(cx);
+                    this.close_stage_editor(cx);
+                    window.focus(&this.focus_handle, cx);
                 }),
             )
             .child(
@@ -378,9 +381,10 @@ pub(super) fn render_stage_editor(
                                             .active(move |s| s.bg(theme.surface_active))
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _event, _window, cx| {
+                                                cx.listener(|this, _event, window, cx| {
                                                     cx.stop_propagation();
                                                     this.close_stage_editor(cx);
+                                                    window.focus(&this.focus_handle, cx);
                                                 }),
                                             )
                                             .child("取消"),
@@ -402,9 +406,12 @@ pub(super) fn render_stage_editor(
                                             .active(move |s| s.bg(theme.accent_fill_active))
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _event, _window, cx| {
+                                                cx.listener(|this, _event, window, cx| {
                                                     cx.stop_propagation();
                                                     this.submit_stage_editor(cx);
+                                                    if this.stage_editor().is_none() {
+                                                        window.focus(&this.focus_handle, cx);
+                                                    }
                                                 }),
                                             )
                                             .child("保存"),
@@ -776,7 +783,7 @@ pub(super) fn render_stage_wait_editor(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {
                     cx.stop_propagation();
-                    this.submit_stage_wait_editor(cx);
+                    this.close_stage_wait_editor(cx);
                     window.focus(&this.focus_handle, cx);
                 }),
             )
@@ -819,9 +826,11 @@ pub(super) fn render_duplicate_task_dialog(
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
+                cx.listener(|this, _event, window, cx| {
                     cx.stop_propagation();
-                    this.cancel_duplicate_and_locate(cx);
+                    this.set_duplicate_prompt(None);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
                 }),
             )
             .child(
@@ -882,9 +891,10 @@ pub(super) fn render_duplicate_task_dialog(
                                     .active(move |s| s.bg(theme.surface_active))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
+                                        cx.listener(|this, _event, window, cx| {
                                             cx.stop_propagation();
                                             this.cancel_duplicate_and_locate(cx);
+                                            window.focus(&this.focus_handle, cx);
                                         }),
                                     )
                                     .child("取消并定位"),
@@ -906,9 +916,10 @@ pub(super) fn render_duplicate_task_dialog(
                                     .active(move |s| s.bg(theme.accent_fill_active))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
+                                        cx.listener(|this, _event, window, cx| {
                                             cx.stop_propagation();
                                             this.confirm_duplicate_task(cx);
+                                            window.focus(&this.focus_handle, cx);
                                         }),
                                     )
                                     .child("继续添加"),

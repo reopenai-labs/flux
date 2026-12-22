@@ -35,7 +35,7 @@ impl TaskWriteOp {
         }
     }
 
-    fn task_id(&self) -> TaskId {
+    pub(super) fn task_id(&self) -> TaskId {
         match self {
             Self::Patch { task_id, .. } | Self::ToggleChecklist { task_id, .. } => *task_id,
             Self::Stage(job) => job.task_id,
@@ -236,7 +236,6 @@ impl WorkspaceView {
             return;
         };
         self.task_write_in_flight_project = Some(op.project_id());
-        let generation = self.write_generation;
         let task_repo = self.task_repo.clone();
         cx.spawn(async move |this, cx| {
             let finished = cx
@@ -307,9 +306,6 @@ impl WorkspaceView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.write_generation != generation {
-                    return;
-                }
                 this.task_write_in_flight_project = None;
                 this.finish_write(finished, cx);
                 this.pump_write_queue(cx);

@@ -117,14 +117,15 @@ impl UndoStack {
         self.generation = self.generation.wrapping_add(1);
         self.undo.clear();
         self.redo.clear();
-        self.in_flight = false;
+        // Do NOT clear `in_flight` here: the physical SQLite undo transaction may
+        // still be running on a background thread and will release `in_flight`
+        // once it finishes.
     }
 
     pub(crate) fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.undo.clear();
         self.redo.clear();
-        self.in_flight = false;
     }
 
     pub(super) fn push(&mut self, entry: UndoEntry) {
@@ -332,6 +333,11 @@ impl WorkspaceView {
             && self.release_picker.is_none()
             && self.timeline_release_editor.is_none()
             && self.publish_release_dialog.is_none()
+            && self.active_date_picker().is_none()
+            && self.markdown_edit.is_none()
+            && !self.inspector_adding_member
+            && !self.inspector_adding_release
+            && !self.inspector_adding_link
             && self.inspector_release_rename.is_none()
             && self.inspector_release_notes_edit.is_none()
             && self.inspector_member_rename.is_none()
@@ -454,7 +460,7 @@ impl WorkspaceView {
                     self.reload_calendar(cx);
                 }
                 self.status_message = if outcome.release_fallback_used {
-                    Some("原版本已删除，已恢复为未分配".into())
+                    Some("原里程碑已删除，已恢复为未关联".into())
                 } else {
                     None
                 };
@@ -795,6 +801,10 @@ mod tests {
         stack.reset_for_project(Some(flux_core::ProjectId(2)));
         assert!(stack.undo.is_empty());
         assert!(stack.redo.is_empty());
+        // Physical SQLite write lock stays in_flight across project switches until
+        // the background transaction actually finishes (P1-14).
+        assert!(stack.is_in_flight());
+        stack.finish_failure(UndoDirection::Undo, entry(1));
         assert!(!stack.is_in_flight());
     }
 

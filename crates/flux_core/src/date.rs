@@ -35,7 +35,10 @@ impl CivilDate {
 
     /// Returns today's date in the system's local timezone.
     pub fn today() -> Self {
-        civil_from_jiff(jiff::Zoned::now().date())
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(0));
+        local_date_from_timestamp(now)
     }
 
     /// Year component (e.g. `2026`).

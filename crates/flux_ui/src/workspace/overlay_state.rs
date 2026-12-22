@@ -125,17 +125,6 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn take_stage_editor(&mut self) -> Option<StageEditState> {
-        if matches!(self.active_overlay, Some(ActiveOverlay::StageEditor(_))) {
-            match self.active_overlay.take() {
-                Some(ActiveOverlay::StageEditor(value)) => Some(value),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn set_stage_editor(&mut self, value: Option<StageEditState>) {
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::StageEditor(value));
@@ -148,17 +137,6 @@ impl WorkspaceView {
         match &self.active_overlay {
             Some(ActiveOverlay::StageWaitEditor(value)) => Some(value),
             _ => None,
-        }
-    }
-
-    pub(crate) fn take_stage_wait_editor(&mut self) -> Option<StageWaitEditState> {
-        if matches!(self.active_overlay, Some(ActiveOverlay::StageWaitEditor(_))) {
-            match self.active_overlay.take() {
-                Some(ActiveOverlay::StageWaitEditor(value)) => Some(value),
-                _ => None,
-            }
-        } else {
-            None
         }
     }
 
@@ -714,6 +692,38 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Closes only a nested `DatePicker` (anchored inside release picker, timeline
+    /// release editor, or publish dialog) without discarding the parent overlay's
+    /// draft. Returns `true` if a nested `DatePicker` was closed.
+    pub(crate) fn close_nested_date_picker_only(&mut self) -> bool {
+        if let Some(picker) = self.active_date_picker()
+            && matches!(
+                picker.target,
+                super::DatePickerTarget::ReleasePickerDraft
+                    | super::DatePickerTarget::TimelineReleaseEditorDraft
+                    | super::DatePickerTarget::PublishDialogDraft
+            )
+        {
+            self.set_active_date_picker(None);
+            return true;
+        }
+        false
+    }
+
+    /// Single source of truth for whether the floating task hover card must be
+    /// suppressed because an overlay, popover, dialog, or drag is active.
+    pub(crate) fn should_hide_hover_card(&self) -> bool {
+        self.settings_open
+            || self.active_drag.is_some()
+            || self.confirm_dialog().is_some()
+            || self.project_form().is_some()
+            || self.stage_editor().is_some()
+            || self.stage_wait_editor().is_some()
+            || self.duplicate_prompt().is_some()
+            || self.publish_release_dialog.is_some()
+            || self.has_dismissible_popover()
+    }
+
     /// Returns whether any floating popover or context menu is currently open
     /// and should capture the next outside click without passing through.
     pub(crate) fn has_dismissible_popover(&self) -> bool {
@@ -890,18 +900,6 @@ impl WorkspaceView {
         }
         if self.group_name_edit().is_some() {
             self.commit_group_name_edit(cx);
-            changed = true;
-        }
-        if self.project_form().is_some() {
-            self.submit_project_form(cx);
-            changed = true;
-        }
-        if self.stage_editor().is_some() {
-            self.submit_stage_editor(cx);
-            changed = true;
-        }
-        if self.stage_wait_editor().is_some() {
-            self.submit_stage_wait_editor(cx);
             changed = true;
         }
         if self.selected_task_id.take().is_some() || !self.selected_task_ids.is_empty() {
