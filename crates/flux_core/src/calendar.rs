@@ -616,7 +616,7 @@ impl WorkCalendar {
         let lo = start.to_epoch_days();
         let hi = end.to_epoch_days();
         let mut spans: Vec<CalendarSpan> = Vec::new();
-        let mut span_index: HashMap<(String, String), usize> = HashMap::new();
+        let mut span_index: HashMap<(&str, &str), usize> = HashMap::new();
         for (&epoch_day, entries) in self.days.range(lo..=hi) {
             let day = CivilDate::from_epoch_days(epoch_day);
             // Skip display events on days where a manual/holiday kind wins
@@ -636,7 +636,7 @@ impl WorkCalendar {
                 if event.role != CalendarEventRole::Display {
                     continue;
                 }
-                let key = (event.summary.clone(), event.subscription_id.clone());
+                let key = (event.summary.as_str(), event.subscription_id.as_str());
                 if let Some(&index) = span_index.get(&key) {
                     let span = &mut spans[index];
                     if span.end.add_days(1) == day {

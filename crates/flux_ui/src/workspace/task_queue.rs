@@ -127,14 +127,42 @@ pub(crate) fn apply_patch_to_task(task: &Task, patch: &TaskPatch) -> Task {
     if let Some(release_id) = patch.release_id {
         next.release_id = release_id;
     }
-    if let Some(start) = patch.start_date {
-        next.start_date = start;
-    }
-    if let Some(end) = patch.end_date {
-        next.end_date = end;
-    }
-    if next.end_date < next.start_date {
-        next.end_date = next.start_date;
+    if let Some(explicit) = patch.schedule {
+        next.schedule = match explicit {
+            flux_core::TaskSchedule::Backlog => flux_core::TaskSchedule::Backlog,
+            flux_core::TaskSchedule::Scheduled {
+                start_date,
+                end_date,
+            } => flux_core::TaskSchedule::Scheduled {
+                start_date,
+                end_date: end_date.max(start_date),
+            },
+        };
+    } else if patch.start_date.is_some() || patch.end_date.is_some() {
+        next.schedule = match next.schedule {
+            flux_core::TaskSchedule::Scheduled {
+                start_date: cur_start,
+                end_date: cur_end,
+            } => {
+                let start_date = patch.start_date.unwrap_or(cur_start);
+                let end_date = patch.end_date.unwrap_or(cur_end).max(start_date);
+                flux_core::TaskSchedule::Scheduled {
+                    start_date,
+                    end_date,
+                }
+            }
+            flux_core::TaskSchedule::Backlog => {
+                if let Some(start_date) = patch.start_date.or(patch.end_date) {
+                    let end_date = patch.end_date.unwrap_or(start_date).max(start_date);
+                    flux_core::TaskSchedule::Scheduled {
+                        start_date,
+                        end_date,
+                    }
+                } else {
+                    flux_core::TaskSchedule::Backlog
+                }
+            }
+        };
     }
     if let Some(description) = &patch.description {
         next.description.clone_from(description);
@@ -440,6 +468,14 @@ impl WorkspaceView {
                 if !same_project || task_tombstoned {
                     return;
                 }
+                let assignees_changed = before.as_ref().is_none_or(|prev| {
+                    prev.stages.len() != task.stages.len()
+                        || prev
+                            .stages
+                            .iter()
+                            .zip(task.stages.iter())
+                            .any(|(a, b)| a.assignees != b.assignees)
+                });
                 if let Some(before) = before
                     && before.as_ref() != &task
                 {
@@ -455,7 +491,9 @@ impl WorkspaceView {
                 self.apply_task_update_and_adapt_timeline(merged);
                 self.status_message = None;
                 self.sync_inspector_inputs(cx);
-                self.refresh_project_members_for(project_id, cx);
+                if assignees_changed {
+                    self.refresh_project_members_for(project_id, cx);
+                }
             }
             Err(err) => {
                 error!(error = %err, "failed to update task stage");
@@ -503,8 +541,7 @@ impl WorkspaceView {
                         task.priority = slice.priority;
                         task.assignees.clone_from(&slice.assignees);
                         task.release_id = slice.release_id;
-                        task.start_date = slice.start_date;
-                        task.end_date = slice.end_date;
+                        task.schedule = slice.schedule;
                         for (stage_id, planned_end) in &slice.stage_planned_ends {
                             if let Some(stage) =
                                 task.stages.iter_mut().find(|stage| stage.id == *stage_id)
@@ -514,6 +551,42 @@ impl WorkspaceView {
                         }
                     }
                 }
+                TaskWriteOp::Stage(job) if job.task_id == task.id => match &job.kind {
+                    super::StageWriteKind::UpdatePlan { stage_id, payload } => {
+                        if let Some(stage) =
+                            task.stages.iter_mut().find(|stage| stage.id == *stage_id)
+                        {
+                            stage.planned_end = payload.planned_end;
+                        }
+                    }
+                    super::StageWriteKind::UpdateWait { stage_id, payload } => {
+                        if let Some(stage) =
+                            task.stages.iter_mut().find(|stage| stage.id == *stage_id)
+                        {
+                            stage.wait_reason.clone_from(&payload.reason);
+                        }
+                    }
+                    super::StageWriteKind::Update {
+                        stage_id,
+                        payload,
+                        wait_update,
+                    } => {
+                        if let Some(stage) =
+                            task.stages.iter_mut().find(|stage| stage.id == *stage_id)
+                        {
+                            if payload.started_at.is_some() {
+                                stage.started_at = payload.started_at;
+                            }
+                            stage.completed_at = payload.completed_at;
+                            stage.note.clone_from(&payload.note);
+                            stage.assignees.clone_from(&payload.assignees);
+                            if let Some(wait) = wait_update {
+                                stage.wait_reason.clone_from(&wait.reason);
+                            }
+                        }
+                    }
+                    super::StageWriteKind::Initialize | super::StageWriteKind::Action(_) => {}
+                },
                 TaskWriteOp::Patch { .. }
                 | TaskWriteOp::ToggleChecklist { .. }
                 | TaskWriteOp::Stage(_) => {}

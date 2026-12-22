@@ -850,7 +850,34 @@ pub(super) fn render_task_context_menu(
             el
         })
         .when(!menu.from_timeline, |el| {
-            el.child(context_menu_action(
+            let is_backlog = task.is_some_and(flux_core::Task::is_in_backlog);
+            let can_return_backlog =
+                task.is_some_and(|t| !t.is_in_backlog() && t.status != flux_core::TaskStatus::Done);
+            el.when(is_backlog, |el| {
+                el.child(context_menu_action(
+                    "ctx-schedule-backlog-task",
+                    "关联里程碑…".into(),
+                    theme.accent_text,
+                    theme,
+                    cx,
+                    move |this, window, cx| {
+                        this.open_release_picker(task_id, position, window, cx);
+                    },
+                ))
+            })
+            .when(can_return_backlog, |el| {
+                el.child(context_menu_action(
+                    "ctx-return-to-backlog",
+                    "退回需求池".into(),
+                    theme.text_primary,
+                    theme,
+                    cx,
+                    move |this, _window, cx| {
+                        this.move_task_to_backlog(task_id, cx);
+                    },
+                ))
+            })
+            .child(context_menu_action(
                 "ctx-duplicate-task",
                 "复制任务".into(),
                 theme.text_primary,

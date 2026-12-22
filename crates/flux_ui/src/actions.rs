@@ -245,12 +245,23 @@ fn intern_keystroke(spec: &str) -> Option<&'static str> {
 pub fn register_keybindings(cx: &mut App, overrides: &BTreeMap<String, String>) {
     cx.clear_key_bindings();
     let key = |id: &str, default: &'static str| -> &'static str {
-        overrides
+        let Some(raw) = overrides
             .get(id)
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .and_then(intern_keystroke)
-            .unwrap_or(default)
+        else {
+            return default;
+        };
+        if let Some(interned) = intern_keystroke(raw) {
+            interned
+        } else {
+            tracing::warn!(
+                shortcut_id = id,
+                key = raw,
+                "ignoring invalid custom keybinding"
+            );
+            default
+        }
     };
 
     cx.bind_keys([

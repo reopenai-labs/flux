@@ -293,7 +293,7 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
     let dev = stage_id(StageKey::Dev)?;
     let integration = stage_id(StageKey::Integration)?;
 
-    assert_eq!(task.stage_display_label(), "待方案设计");
+    assert_eq!(task.stage_display_label(), "未开始");
 
     // Start design, complete and immediately start dev.
     let started = start_stage(&task_repo, task.id, design, 100)?;
@@ -349,14 +349,36 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
         2
     );
 
-    // Complete the remaining stages through release.
+    // Complete the remaining pre-release stages; Release is milestone-gated (ReadyToShip).
     let test = stage_id(StageKey::Test)?;
     let uat = stage_id(StageKey::Uat)?;
     let release = stage_id(StageKey::Release)?;
     complete_and_start_stage(&task_repo, task.id, integration, test, day_ts(8))?;
     complete_and_start_stage(&task_repo, task.id, test, uat, day_ts(10))?;
-    complete_and_start_stage(&task_repo, task.id, uat, release, day_ts(11))?;
-    let done = complete_stage(&task_repo, task.id, release, day_ts(12))?;
+    let ready_to_ship = complete_and_start_stage(&task_repo, task.id, uat, release, day_ts(11))?;
+    assert_eq!(ready_to_ship.stage_display_label(), "待上线");
+    assert!(ready_to_ship.is_ready_for_release());
+    assert!(start_stage(&task_repo, task.id, release, day_ts(12)).is_err());
+
+    // Publishing the bound milestone atomically ships the task as 已上线.
+    let v1 = project_repo.create_release(project.id, "v1.0", Some(day(12)), "")?;
+    task_repo.patch_task(
+        task.id,
+        &flux_core::TaskPatch {
+            release_id: Some(Some(v1.id)),
+            ..flux_core::TaskPatch::default()
+        },
+    )?;
+    project_repo.publish_release(
+        project.id,
+        v1.id,
+        &crate::UnfinishedReleasePolicy::KeepBound,
+    )?;
+    let done = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|t| t.id == task.id)
+        .ok_or("shipped task")?;
     assert!(done.is_pipeline_done());
     assert_eq!(done.stage_display_label(), "已上线");
     assert_eq!(done.status, TaskStatus::Done);
@@ -365,10 +387,10 @@ fn pipeline_actions_record_waits_events_and_milestones() -> Result<(), Box<dyn s
             .and_then(flux_core::TaskMilestone::actual_date),
         Some(day(10))
     );
-    assert_eq!(
+    assert!(
         done.milestone(MilestoneKey::Release)
-            .and_then(|m| m.actual_at),
-        Some(day_ts(12))
+            .and_then(|m| m.actual_at)
+            .is_some()
     );
 
     // List reload keeps stages and milestones wired up.
@@ -440,23 +462,23 @@ fn skip_and_jump_to_later_stages() -> Result<(), Box<dyn std::error::Error>> {
 
     // Skip an in-progress stage without completing it.
     let skipped = delete_stage_action(&task_repo, task.id, test, day_ts(2))?;
-    assert_eq!(skipped.stage_display_label(), "待UAT");
+    assert_eq!(skipped.stage_display_label(), "未开始");
     assert_eq!(
         by_key(&skipped, StageKey::Test).map(|s| s.state()),
         Some(StageState::Skipped)
     );
 
-    // Jump from a later stage completes current in-progress stages when needed and starts target.
+    // Jumping to release completes UAT and enters ReadyToShip (never Release InProgress).
     start_stage(&task_repo, task.id, uat, day_ts(2))?;
     let jumped_release = jump_to_stage(&task_repo, task.id, release, day_ts(3))?;
-    assert_eq!(jumped_release.stage_display_label(), "上线中");
+    assert_eq!(jumped_release.stage_display_label(), "待上线");
     assert_eq!(
         by_key(&jumped_release, StageKey::Uat).map(|s| s.state()),
         Some(StageState::Done)
     );
     assert_eq!(
         by_key(&jumped_release, StageKey::Release).map(|s| s.state()),
-        Some(StageState::InProgress)
+        Some(StageState::Waiting)
     );
 
     // Skipping the final release stage finishes the pipeline as 已完成 (not 已上线).
@@ -588,7 +610,6 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
     let integration = id_of(StageKey::Integration)?;
     let test = id_of(StageKey::Test)?;
     let uat = id_of(StageKey::Uat)?;
-    let release = id_of(StageKey::Release)?;
     let by_key = |task: &flux_core::Task, key: StageKey| {
         task.stages
             .iter()
@@ -679,10 +700,22 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
             .is_none()
     );
 
-    // Complete everything, then roll back from 已上线 to test.
+    // Ship via milestone, then roll back from 已上线 to test.
     complete_and_start_stage(&task_repo, task.id, test, uat, day_ts(10))?;
-    complete_and_start_stage(&task_repo, task.id, uat, release, day_ts(11))?;
-    complete_stage(&task_repo, task.id, release, day_ts(12))?;
+    complete_stage(&task_repo, task.id, uat, day_ts(11))?;
+    let v_ship = project_repo.create_release(project.id, "v1.0-ship", Some(day(12)), "")?;
+    task_repo.patch_task(
+        task.id,
+        &flux_core::TaskPatch {
+            release_id: Some(Some(v_ship.id)),
+            ..flux_core::TaskPatch::default()
+        },
+    )?;
+    project_repo.publish_release(
+        project.id,
+        v_ship.id,
+        &crate::UnfinishedReleasePolicy::KeepBound,
+    )?;
     let rolled_from_done = task_repo.apply_stage_action(
         task.id,
         &StageAction::RollbackTo {
@@ -1411,16 +1444,36 @@ fn explicit_stage_actions_transition_stages() -> Result<(), Box<dyn std::error::
         .ok_or("release stage")?;
     assert_eq!(release_stage.state(), StageState::Waiting);
     assert_eq!(release_stage.ready_at, Some(400));
+    assert_eq!(task.stage_display_label(), "待上线");
 
-    let task = start_stage(&task_repo, task.id, release, 500)?;
-    let task = complete_stage(&task_repo, task.id, release, 600)?;
+    // Direct Start/Complete on Release is rejected; shipping happens via milestone publication.
+    assert!(start_stage(&task_repo, task.id, release, 500).is_err());
+    assert!(complete_stage(&task_repo, task.id, release, 600).is_err());
+    let rel = project_repo.create_release(project.id, "v1.0-exp", Some(day(2)), "")?;
+    task_repo.patch_task(
+        task.id,
+        &flux_core::TaskPatch {
+            release_id: Some(Some(rel.id)),
+            ..flux_core::TaskPatch::default()
+        },
+    )?;
+    project_repo.publish_release(
+        project.id,
+        rel.id,
+        &crate::UnfinishedReleasePolicy::KeepBound,
+    )?;
+    let task = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|t| t.id == task.id)
+        .ok_or("shipped task")?;
     assert!(task.is_pipeline_done());
     assert_eq!(task.status, TaskStatus::Done);
     assert_eq!(task.stage_display_label(), "已上线");
-    assert_eq!(
+    assert!(
         task.milestone(MilestoneKey::Release)
-            .and_then(|milestone| milestone.actual_at),
-        Some(600)
+            .and_then(|milestone| milestone.actual_at)
+            .is_some()
     );
     assert!(start_stage(&task_repo, task.id, release, 700).is_err());
     assert!(complete_stage(&task_repo, task.id, release, 700).is_err());
@@ -2389,8 +2442,8 @@ fn starting_stage_earlier_extends_task_start_date_without_shrinking()
     })?;
     let design = task.stages.first().ok_or("stage")?.id;
     let moved = start_stage(&task_repo, task.id, design, day_ts(1))?;
-    assert_eq!(moved.start_date, day(1));
-    assert_eq!(moved.end_date, day(8));
+    assert_eq!(moved.start_date(), Some(day(1)));
+    assert_eq!(moved.end_date(), Some(day(8)));
 
     let later_task = task_repo.create(&NewTask {
         project_id: project.id,
@@ -2404,7 +2457,7 @@ fn starting_stage_earlier_extends_task_start_date_without_shrinking()
     })?;
     let later_design = later_task.stages.first().ok_or("stage")?.id;
     let unchanged = start_stage(&task_repo, later_task.id, later_design, day_ts(4))?;
-    assert_eq!(unchanged.start_date, day(1));
+    assert_eq!(unchanged.start_date(), Some(day(1)));
     Ok(())
 }
 
@@ -2435,8 +2488,10 @@ fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std
     let mut after = before.clone();
     after.priority = TaskPriority::P0;
     after.assignees = vec!["Bob".into()];
-    after.start_date = day(0);
-    after.end_date = day(4);
+    after.schedule = flux_core::TaskSchedule::Scheduled {
+        start_date: day(0),
+        end_date: day(4),
+    };
     after.release_id = None;
     after.stage_planned_ends = vec![(design, Some(day(1)))];
 
@@ -2448,8 +2503,8 @@ fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std
         .ok_or("updated task")?;
     assert_eq!(updated.priority, TaskPriority::P0);
     assert_eq!(updated.assignees, vec!["Bob"]);
-    assert_eq!(updated.start_date, day(0));
-    assert_eq!(updated.end_date, day(4));
+    assert_eq!(updated.start_date(), Some(day(0)));
+    assert_eq!(updated.end_date(), Some(day(4)));
     assert_eq!(updated.release_id, None);
     assert_eq!(
         updated
@@ -2493,5 +2548,94 @@ fn batch_task_fields_round_trip_and_validate_project() -> Result<(), Box<dyn std
     let wrong_project =
         task_repo.apply_batch_task_fields(ProjectId(999), std::slice::from_ref(&after));
     assert!(matches!(wrong_project, Err(StorageError::InvalidData(_))));
+    Ok(())
+}
+
+#[test]
+fn backlog_task_crud_schedule_transitions_and_check_constraint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+    let project = project_repo.create(&NewProject {
+        name: "需求池测试".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+
+    let backlog = task_repo.create_backlog(&flux_core::NewBacklogTask {
+        project_id: project.id,
+        title: "待排期需求".into(),
+        priority: TaskPriority::P0,
+        assignees: vec!["张三".into()],
+        release_id: None,
+    })?;
+    assert!(backlog.is_backlog());
+    assert_eq!(backlog.scheduled_dates(), None);
+
+    // Scheduling transitions Backlog -> Scheduled atomically.
+    let scheduled = task_repo.patch_task(
+        backlog.id,
+        &TaskPatch {
+            schedule: Some(flux_core::TaskSchedule::Scheduled {
+                start_date: day(1),
+                end_date: day(5),
+            }),
+            ..TaskPatch::default()
+        },
+    )?;
+    assert!(scheduled.is_scheduled());
+    assert_eq!(scheduled.scheduled_dates(), Some((day(1), day(5))));
+
+    // Returning to Backlog clears both start_date and end_date atomically.
+    let back_again = task_repo.patch_task(
+        backlog.id,
+        &TaskPatch {
+            schedule: Some(flux_core::TaskSchedule::Backlog),
+            ..TaskPatch::default()
+        },
+    )?;
+    assert!(back_again.is_backlog());
+
+    // Direct SQL attempting half-scheduled NULL/non-NULL is rejected by CHECK constraint.
+    let half_res = db.with_transaction(|tx| {
+        tx.execute(
+            "UPDATE gantt_tasks SET start_date = '2026-05-01', end_date = NULL WHERE id = ?1",
+            rusqlite::params![backlog.id.as_i64()],
+        )?;
+        Ok(())
+    });
+    assert!(half_res.is_err());
+
+    // Binding a milestone automatically releases a Backlog task into Scheduled;
+    // unbinding the milestone automatically returns it to Backlog.
+    let release = project_repo.create_release(
+        project.id,
+        "v1.0",
+        Some(flux_core::CivilDate::today().add_days(7)),
+        "",
+    )?;
+    let released_from_backlog = task_repo.patch_task(
+        backlog.id,
+        &TaskPatch {
+            release_id: Some(Some(release.id)),
+            ..TaskPatch::default()
+        },
+    )?;
+    assert!(!released_from_backlog.is_in_backlog());
+    assert!(released_from_backlog.is_scheduled());
+    assert_eq!(released_from_backlog.release_id, Some(release.id));
+
+    let returned_to_backlog = task_repo.patch_task(
+        backlog.id,
+        &TaskPatch {
+            release_id: Some(None),
+            ..TaskPatch::default()
+        },
+    )?;
+    assert!(returned_to_backlog.is_in_backlog());
+    assert!(returned_to_backlog.is_backlog());
+    assert_eq!(returned_to_backlog.release_id, None);
     Ok(())
 }

@@ -375,8 +375,11 @@ impl WorkspaceView {
             return;
         };
         let initial_date = match field {
-            DateField::StartDate => task.start_date,
-            DateField::EndDate => task.end_date,
+            DateField::StartDate => task.start_date().unwrap_or_else(CivilDate::today),
+            DateField::EndDate => task
+                .end_date()
+                .or_else(|| task.start_date())
+                .unwrap_or_else(CivilDate::today),
         };
 
         self.set_active_date_picker(Some(ActiveDatePicker {
@@ -618,12 +621,19 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                let snapped = self
-                    .calendar
-                    .snap_near_reference(date, existing.start_date, scope);
-                patch.start_date = Some(snapped);
-                if existing.end_date < snapped {
-                    patch.end_date = Some(snapped);
+                let reference = existing.start_date().unwrap_or(date);
+                let snapped = self.calendar.snap_near_reference(date, reference, scope);
+                if let Some((_, cur_end)) = existing.scheduled_dates() {
+                    patch.start_date = Some(snapped);
+                    if cur_end < snapped {
+                        patch.end_date = Some(snapped);
+                    }
+                } else {
+                    let default_end = self.calendar.shift_workdays(snapped, 4, scope).max(snapped);
+                    patch.schedule = Some(flux_core::TaskSchedule::Scheduled {
+                        start_date: snapped,
+                        end_date: default_end,
+                    });
                 }
             }
             DateField::EndDate => {
@@ -631,21 +641,29 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 };
-                if date < existing.start_date {
+                let cur_start = existing.start_date().unwrap_or(date);
+                if date < cur_start {
                     self.status_message = Some("结束日期不能早于开始日期".into());
                     cx.notify();
                     return;
                 }
-                let reference_end = existing.end_date.max(existing.start_date);
+                let reference_end = existing.end_date().unwrap_or(cur_start).max(cur_start);
                 let snapped = self
                     .calendar
                     .snap_near_reference(date, reference_end, scope);
-                if snapped < existing.start_date {
+                if snapped < cur_start {
                     self.status_message = Some("结束日期不能早于开始日期（已跳过非工作日）".into());
                     cx.notify();
                     return;
                 }
-                patch.end_date = Some(snapped);
+                if existing.is_backlog() {
+                    patch.schedule = Some(flux_core::TaskSchedule::Scheduled {
+                        start_date: cur_start,
+                        end_date: snapped,
+                    });
+                } else {
+                    patch.end_date = Some(snapped);
+                }
             }
         }
 
@@ -794,17 +812,102 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        let Some((start_date, end_date)) = task.scheduled_dates() else {
+            self.create_backlog_task_async(
+                project_id,
+                flux_core::NewBacklogTask {
+                    project_id,
+                    title: format!("{} 副本", task.title),
+                    priority: task.priority,
+                    assignees: task.assignees.clone(),
+                    release_id: task.release_id,
+                },
+                "复制需求",
+                cx,
+            );
+            return;
+        };
         let payload = NewTask {
             project_id,
             title: format!("{} 副本", task.title),
             priority: task.priority,
             assignees: task.assignees.clone(),
             release_id: task.release_id,
-            start_date: task.start_date,
-            end_date: task.end_date,
+            start_date,
+            end_date,
             status: task.status,
         };
         self.create_task_async(project_id, payload, "复制任务", cx);
+    }
+
+    pub(crate) fn create_backlog_task_async(
+        &mut self,
+        project_id: ProjectId,
+        payload: flux_core::NewBacklogTask,
+        undo_label: &'static str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(write_token) = self.acquire_data_write_token() else {
+            return;
+        };
+        let task_repo = self.task_repo.clone();
+        let executor = cx.background_executor().clone();
+        let tasks_epoch = self.next_tasks_epoch();
+        self.status_message = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move {
+                    let _token = write_token;
+                    task_repo.create_backlog(&payload)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project_id != Some(project_id) || this.tasks_epoch != tasks_epoch {
+                    return;
+                }
+                match result {
+                    Ok(created) => {
+                        let created_id = created.id;
+                        this.push_undo(
+                            undo_label,
+                            UndoOp::CreateTask {
+                                snapshot: Box::new(created.clone()),
+                            },
+                        );
+                        this.apply_task_update_and_adapt_timeline(created);
+                        this.set_single_selected_task(Some(created_id));
+                        this.sync_inspector_inputs(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to create backlog task");
+                        this.status_message = Some(format!("创建需求失败：{err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Moves an unfinished scheduled task back into the Backlog (需求池) by
+    /// unbinding its milestone and clearing its scheduled dates.
+    pub(crate) fn move_task_to_backlog(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
+        let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
+            return;
+        };
+        if task.is_in_backlog() || task.status == flux_core::TaskStatus::Done {
+            return;
+        }
+        self.clear_all_popovers();
+        let patch = TaskPatch {
+            release_id: Some(None),
+            schedule: Some(flux_core::TaskSchedule::Backlog),
+            ..TaskPatch::default()
+        };
+        self.queue_task_patch(task_id, patch, "退回需求池", cx);
     }
 
     pub(crate) fn delete_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {

@@ -380,6 +380,7 @@ impl WorkspaceView {
             transparency_slider_bounds: Rc::new(Cell::new(None)),
             table_pane_width,
             table_h_scroll: ScrollHandle::new(),
+            last_table_h_scroll_x: Cell::new(0.0),
             task_v_scroll: ScrollHandle::new(),
             timeline_h_scroll: ScrollHandle::new(),
             inspector_releases_scroll: ScrollHandle::new(),
@@ -396,6 +397,7 @@ impl WorkspaceView {
             timeline_origin_x: Rc::new(Cell::new(0.0)),
             status_message: None,
             timeline_scale,
+            backlog_expanded: false,
             calendar_only,
             search_input,
             search_query: String::new(),
@@ -466,9 +468,6 @@ impl WorkspaceView {
             task_write_in_flight_project: None,
             pending_data_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             undo_stack: super::undo::UndoStack::new(),
-            undo_notice: None,
-            undo_notice_token: 0,
-            undo_notice_timer: None,
             markdown_cache: crate::markdown::MarkdownCache::default(),
             markdown_edit: None,
             assignee_picker: None,
@@ -671,7 +670,13 @@ impl WorkspaceView {
         self.timeline_scale.day_width()
     }
 
-    /// Returns tasks matching the active search query and filter controls.
+    /// Toggles whether the inline Backlog (需求池) section in the task list is expanded.
+    pub(crate) fn toggle_backlog_expanded(&mut self, cx: &mut Context<'_, Self>) {
+        self.backlog_expanded = !self.backlog_expanded;
+        cx.notify();
+    }
+
+    /// Returns scheduled/historical tasks (excluding Backlog) matching active filters.
     pub(crate) fn visible_tasks(&self) -> Vec<&Task> {
         let query = self.search_query.trim().to_lowercase();
         let group_names: Option<HashMap<TaskGroupId, &str>> = if query.is_empty() {
@@ -686,7 +691,32 @@ impl WorkspaceView {
         };
         self.tasks
             .iter()
-            .filter(|task| self.task_matches_filters(task, &query, group_names.as_ref()))
+            .filter(|task| {
+                !task.is_in_backlog()
+                    && self.task_matches_filters(task, &query, group_names.as_ref())
+            })
+            .collect()
+    }
+
+    /// Returns Backlog tasks (unbound to a milestone) matching active filters.
+    pub(crate) fn backlog_tasks(&self) -> Vec<&Task> {
+        let query = self.search_query.trim().to_lowercase();
+        let group_names: Option<HashMap<TaskGroupId, &str>> = if query.is_empty() {
+            None
+        } else {
+            Some(
+                self.task_groups
+                    .iter()
+                    .map(|group| (group.id, group.name.as_str()))
+                    .collect(),
+            )
+        };
+        self.tasks
+            .iter()
+            .filter(|task| {
+                task.is_in_backlog()
+                    && self.task_matches_filters(task, &query, group_names.as_ref())
+            })
             .collect()
     }
 
@@ -1072,9 +1102,6 @@ impl WorkspaceView {
         self.hover_pending_task = None;
         self.hover_task_timer = None;
         self.undo_stack.reset_for_project(self.selected_project_id);
-        self.undo_notice = None;
-        self.undo_notice_token = self.undo_notice_token.wrapping_add(1);
-        self.undo_notice_timer = None;
     }
 
     pub(crate) fn select_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
@@ -1161,11 +1188,6 @@ impl WorkspaceView {
 
     pub(crate) fn bump_filter_version(&mut self) {
         self.filter_version = self.filter_version.wrapping_add(1);
-    }
-
-    /// Displays a one-off startup notice in the workspace status banner.
-    pub fn set_startup_notice(&mut self, message: String) {
-        self.status_message = Some(message);
     }
 
     pub(crate) fn next_tasks_epoch(&mut self) -> u64 {
@@ -1493,7 +1515,10 @@ impl WorkspaceView {
             self.tasks
                 .iter()
                 .enumerate()
-                .filter(|(_, task)| self.task_matches_filters(task, &query, group_names.as_ref()))
+                .filter(|(_, task)| {
+                    !task.is_in_backlog()
+                        && self.task_matches_filters(task, &query, group_names.as_ref())
+                })
                 .map(|(index, _)| index)
                 .collect()
         };
@@ -1545,21 +1570,29 @@ impl WorkspaceView {
     }
 
     pub(crate) fn compute_timeline_window_at(&self, today: CivilDate) -> (CivilDate, usize) {
-        let stage_dates = self.tasks.iter().flat_map(|task| {
-            task.stages.iter().flat_map(|stage| {
-                [
-                    stage.planned_end,
-                    stage.ready_date(),
-                    stage.started_date(),
-                    stage.completed_date(),
-                ]
-            })
-        });
-        let milestone_dates = self.tasks.iter().flat_map(|task| {
-            task.milestones
-                .iter()
-                .filter_map(|m| m.actual_date().or(m.planned_date))
-        });
+        let stage_dates = self
+            .tasks
+            .iter()
+            .filter(|task| !task.is_in_backlog())
+            .flat_map(|task| {
+                task.stages.iter().flat_map(|stage| {
+                    [
+                        stage.planned_end,
+                        stage.ready_date(),
+                        stage.started_date(),
+                        stage.completed_date(),
+                    ]
+                })
+            });
+        let milestone_dates = self
+            .tasks
+            .iter()
+            .filter(|task| !task.is_in_backlog())
+            .flat_map(|task| {
+                task.milestones
+                    .iter()
+                    .filter_map(|m| m.actual_date().or(m.planned_date))
+            });
         let release_dates: Vec<CivilDate> = self
             .project_releases
             .iter()
@@ -1568,7 +1601,8 @@ impl WorkspaceView {
         let earliest_start = self
             .tasks
             .iter()
-            .map(|t| t.start_date)
+            .filter(|task| !task.is_in_backlog())
+            .filter_map(flux_core::Task::start_date)
             .chain(stage_dates.clone().flatten())
             .chain(release_dates.iter().copied())
             .min();
@@ -1596,7 +1630,8 @@ impl WorkspaceView {
         let latest_tail = self
             .tasks
             .iter()
-            .map(|t| t.end_date)
+            .filter(|task| !task.is_in_backlog())
+            .filter_map(flux_core::Task::end_date)
             .chain(stage_dates.flatten())
             .chain(milestone_dates)
             .chain(release_dates)
@@ -1638,17 +1673,24 @@ impl WorkspaceView {
     pub(crate) fn scroll_timeline_for_loaded_project(&mut self, cx: &mut Context<'_, Self>) {
         let today = CivilDate::today();
         let has_active_or_cooling = self.tasks.iter().any(|task| {
-            task.lifecycle_tier(&self.project_releases, today)
-                != flux_core::TaskLifecycleTier::Historical
+            !task.is_in_backlog()
+                && task.lifecycle_tier(&self.project_releases, today)
+                    != flux_core::TaskLifecycleTier::Historical
         });
-        if !self.tasks.is_empty() && !has_active_or_cooling {
+        if self.tasks.iter().any(|task| !task.is_in_backlog()) && !has_active_or_cooling {
             let latest_date = self
                 .project_releases
                 .iter()
                 .filter(|r| r.released)
                 .filter_map(|r| r.release_date)
                 .max()
-                .or_else(|| self.tasks.iter().map(|t| t.end_date).max());
+                .or_else(|| {
+                    self.tasks
+                        .iter()
+                        .filter(|task| !task.is_in_backlog())
+                        .filter_map(flux_core::Task::end_date)
+                        .max()
+                });
             if let Some(date) = latest_date {
                 self.scroll_timeline_to_date(date, cx);
                 return;

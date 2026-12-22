@@ -116,7 +116,33 @@ impl WorkspaceView {
         self.clear_task_selection(cx);
 
         self.activate_cell_input(
-            CellEditTarget::NewRowTitle(blank_row_index.min(1)),
+            CellEditTarget::NewRowTitle(blank_row_index.min(2)),
+            "",
+            "",
+            window,
+            cx,
+        );
+    }
+
+    /// Starts inline editing inside one of the two blank rows at the bottom of
+    /// the expanded Backlog (需求池) section.
+    pub(crate) fn begin_backlog_row_edit(
+        &mut self,
+        blank_row_index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_cell_edit().is_some() {
+            self.commit_cell_edit(cx);
+        }
+        if self.group_name_edit().is_some() {
+            self.commit_group_name_edit(cx);
+        }
+        self.clear_all_popovers();
+        self.clear_task_selection(cx);
+
+        self.activate_cell_input(
+            CellEditTarget::NewBacklogRowTitle(blank_row_index.min(1)),
             "",
             "",
             window,
@@ -177,6 +203,33 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn advance_backlog_row_edit(
+        &mut self,
+        blank_idx: usize,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let raw_value = self
+            .active_cell_edit()
+            .map_or_default(|e| e.input.read(cx).value().trim().to_string());
+        if raw_value.is_empty() {
+            self.set_active_cell_edit(None);
+            if forward && blank_idx + 1 < 2 {
+                self.begin_backlog_row_edit(blank_idx + 1, window, cx);
+            } else if !forward && blank_idx > 0 {
+                self.begin_backlog_row_edit(blank_idx - 1, window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        self.commit_cell_edit(cx);
+        if forward && blank_idx + 1 < 2 {
+            self.begin_backlog_row_edit(blank_idx + 1, window, cx);
+        }
+    }
+
     /// Commits the current cell edit and moves focus to the next/previous editable cell via Tab/Shift+Tab.
     pub(super) fn advance_cell_edit(
         &mut self,
@@ -189,6 +242,9 @@ impl WorkspaceView {
         };
 
         match current_target {
+            CellEditTarget::NewBacklogRowTitle(blank_idx) => {
+                self.advance_backlog_row_edit(blank_idx, forward, window, cx);
+            }
             CellEditTarget::NewRowTitle(blank_idx) => {
                 let raw_value = self
                     .active_cell_edit()
@@ -198,7 +254,7 @@ impl WorkspaceView {
                     self.set_active_cell_edit(None);
                     if forward {
                         let next_blank = blank_idx + 1;
-                        if next_blank < 2 {
+                        if next_blank < 3 {
                             self.begin_blank_row_edit(next_blank, window, cx);
                         } else {
                             cx.notify();
@@ -395,22 +451,38 @@ impl WorkspaceView {
         let mut fitted =
             (estimate_text_width(HEADERS[col_index]) * scale + 22.0).max(MIN_COL_WIDTHS[col_index]);
 
-        // Fit against active/cooling-off visible tasks so long titles in hidden
-        // historical releases do not bloat the current workspace table.
+        // Fit against the rows actually displayed in the current table view:
+        // - With active search/filters: all matched rows (including matched historical releases).
+        // - In history-focused mode (active rows collapsed to the sticky bar): the visible historical rows.
+        // - In normal active mode: active/cooling rows plus any historical rows currently mounted in view.
         let today = CivilDate::today();
         let visible = self.visible_tasks();
-        let active_subset: Vec<&flux_core::Task> = visible
-            .iter()
-            .copied()
-            .filter(|task| {
-                task.lifecycle_tier(&self.project_releases, today)
-                    != flux_core::TaskLifecycleTier::Historical
-            })
-            .collect();
-        let sample: &[&flux_core::Task] = if active_subset.is_empty() {
+        let mut display_subset: Vec<&flux_core::Task> = if self.filters_active() {
+            visible.clone()
+        } else if self.history_mode_active.get() {
+            visible
+                .iter()
+                .copied()
+                .filter(|task| self.retained_history_tasks.contains(&task.id))
+                .collect()
+        } else {
+            visible
+                .iter()
+                .copied()
+                .filter(|task| {
+                    task.lifecycle_tier(&self.project_releases, today)
+                        != flux_core::TaskLifecycleTier::Historical
+                        || self.retained_history_tasks.contains(&task.id)
+                })
+                .collect()
+        };
+        if self.backlog_expanded {
+            display_subset.extend(self.backlog_tasks());
+        }
+        let sample: &[&flux_core::Task] = if display_subset.is_empty() {
             &visible
         } else {
-            &active_subset
+            &display_subset
         };
 
         for task in sample {
@@ -434,8 +506,20 @@ impl WorkspaceView {
                         .release_id
                         .and_then(|rid| self.project_releases.iter().find(|r| r.id == rid))
                         .map_or(48.0, |rel| {
-                            let extra = if task.is_release_overdue(rel.release_date) {
-                                44.0
+                            let extra = if rel.released {
+                                // Renders `"{version} ✓"`.
+                                34.0
+                            } else if task.is_release_overdue(rel.release_date) {
+                                // Renders `"{version} (+Xd)"`.
+                                52.0
+                            } else if task.status != flux_core::TaskStatus::Done
+                                && rel.release_date.is_some_and(|d| {
+                                    let days = today.days_between(d);
+                                    (0..=3).contains(&days)
+                                })
+                            {
+                                // Renders `"{version} · 今"` or `"{version} · Xd"`.
+                                48.0
                             } else {
                                 22.0
                             };
@@ -562,6 +646,31 @@ impl WorkspaceView {
         };
 
         match target {
+            CellEditTarget::NewBacklogRowTitle(_) => {
+                if raw_value.is_empty() {
+                    let _ = self.take_active_cell_edit();
+                    cx.notify();
+                    return;
+                }
+                let Some(project_id) = self.selected_project_id else {
+                    let _ = self.take_active_cell_edit();
+                    cx.notify();
+                    return;
+                };
+                let payload = flux_core::NewBacklogTask {
+                    project_id,
+                    title: raw_value,
+                    priority: self.filter_priority.unwrap_or(TaskPriority::P1),
+                    assignees: self
+                        .filter_assignee
+                        .clone()
+                        .map_or_default(|name| vec![name]),
+                    release_id: None,
+                };
+                self.create_backlog_task_async(project_id, payload, "新建需求", cx);
+                let _ = self.take_active_cell_edit();
+                cx.notify();
+            }
             CellEditTarget::NewRowTitle(_) => {
                 if raw_value.is_empty() {
                     let _ = self.take_active_cell_edit();
@@ -680,9 +789,6 @@ impl WorkspaceView {
                     crate::gantt::layout::VisualBlock::ActiveQuickAddRow(_) => {
                         row_y += crate::gantt::layout::ROW_HEIGHT;
                     }
-                    crate::gantt::layout::VisualBlock::HistoryDivider { .. } => {
-                        row_y += crate::gantt::layout::HISTORY_DIVIDER_HEIGHT;
-                    }
                     crate::gantt::layout::VisualBlock::HistoryReleaseHeader { .. } => {
                         row_y += crate::gantt::layout::HISTORY_RELEASE_HEADER_HEIGHT;
                     }
@@ -690,11 +796,13 @@ impl WorkspaceView {
             }
             self.task_v_scroll.set_offset(point(px(0.0), px(-row_y)));
 
-            let (timeline_start, _) = self.compute_timeline_window();
-            let focus_date = task.start_date.add_days(-1);
-            let offset_days = timeline_start.days_between(focus_date).max(0);
-            let scroll_x = (offset_days as f32) * self.day_width();
-            self.set_timeline_horizontal_scroll(scroll_x);
+            if let Some(start_date) = task.start_date() {
+                let (timeline_start, _) = self.compute_timeline_window();
+                let focus_date = start_date.add_days(-1);
+                let offset_days = timeline_start.days_between(focus_date).max(0);
+                let scroll_x = (offset_days as f32) * self.day_width();
+                self.set_timeline_horizontal_scroll(scroll_x);
+            }
         }
 
         cx.notify();

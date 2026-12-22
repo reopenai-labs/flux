@@ -1,6 +1,6 @@
 use flux_core::{
-    MAX_TASK_LINKS, NewTask, ProjectId, ProjectReleaseId, Task, TaskId, TaskLink, TaskPatch,
-    fnv1a_64, normalize_assignees, validate_external_url,
+    MAX_TASK_LINKS, NewBacklogTask, NewTask, ProjectId, ProjectReleaseId, Task, TaskId, TaskLink,
+    TaskPatch, TaskSchedule, fnv1a_64, normalize_assignees, validate_external_url,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -99,6 +99,46 @@ impl TaskRepository {
         })
     }
 
+    /// Creates an unscheduled Backlog (需求池) task with `start_date = NULL, end_date = NULL`.
+    pub fn create_backlog(&self, input: &NewBacklogTask) -> Result<Task, StorageError> {
+        let title = input.title.trim();
+        let assignees = normalize_assignees(&input.assignees);
+        let assignees_json = serialize_string_list(&assignees, "assignees")?;
+
+        self.db.with_transaction(|tx| {
+            if let Some(release_id) = input.release_id {
+                ensure_release_belongs_to_project(tx, input.project_id, release_id)?;
+            }
+            let next_order: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sort_order) + 1, 0)
+                 FROM gantt_tasks WHERE project_id = ?1",
+                params![input.project_id.as_i64()],
+                |row| row.get(0),
+            )?;
+
+            tx.execute(
+                "INSERT INTO gantt_tasks
+                 (project_id, title, priority, assignees_json,
+                  release_id, start_date, end_date, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)",
+                params![
+                    input.project_id.as_i64(),
+                    title,
+                    input.priority.as_str(),
+                    assignees_json,
+                    input.release_id.map(ProjectReleaseId::as_i64),
+                    next_order,
+                ],
+            )?;
+            let task_id = TaskId(tx.last_insert_rowid());
+            upsert_members_active(tx, input.project_id, &assignees)?;
+            seed_default_stages(tx, task_id)?;
+            seed_default_milestones(tx, task_id, None)?;
+            sync_task_status(tx, task_id, flux_core::now_unix_seconds())?;
+            fetch_task_with_pipeline(tx, task_id)
+        })
+    }
+
     /// Applies a field-level patch merged against the latest stored row in one transaction.
     pub fn patch_task(&self, id: TaskId, patch: &TaskPatch) -> Result<Task, StorageError> {
         self.db.with_transaction(|tx| {
@@ -118,11 +158,24 @@ impl TaskRepository {
                 None => existing.assignees.clone(),
             };
             let release_id = patch.release_id.unwrap_or(existing.release_id);
+            let mut bound_release_date: Option<flux_core::CivilDate> = None;
             if let Some(rid) = release_id {
-                ensure_release_belongs_to_project(tx, existing.project_id, rid)?;
+                bound_release_date =
+                    ensure_release_belongs_to_project(tx, existing.project_id, rid)?;
             }
-            let start = patch.start_date.unwrap_or(existing.start_date);
-            let end = patch.end_date.unwrap_or(existing.end_date).max(start);
+            let schedule = resolve_patched_schedule(
+                existing.schedule,
+                existing.status,
+                bound_release_date,
+                patch,
+            )?;
+            let (start_iso, end_iso) = match schedule {
+                TaskSchedule::Backlog => (None, None),
+                TaskSchedule::Scheduled {
+                    start_date,
+                    end_date,
+                } => (Some(start_date.format_iso()), Some(end_date.format_iso())),
+            };
             let description = patch
                 .description
                 .clone()
@@ -174,8 +227,8 @@ impl TaskRepository {
                     priority.as_str(),
                     assignees_json,
                     release_id.map(ProjectReleaseId::as_i64),
-                    start.format_iso(),
-                    end.format_iso(),
+                    start_iso,
+                    end_iso,
                     description,
                     links_json,
                     id.as_i64(),
@@ -251,29 +304,32 @@ impl TaskRepository {
             return Ok(());
         }
         self.db.with_transaction(|tx| {
-            let mut project_ids: Vec<ProjectId> = Vec::new();
+            let mut project_ids: std::collections::HashSet<ProjectId> =
+                std::collections::HashSet::new();
             let mut deleted = 0_usize;
-            for id in ids {
-                let project_id: Option<i64> = tx
-                    .query_row(
-                        "SELECT project_id FROM gantt_tasks WHERE id = ?1",
-                        params![id.as_i64()],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let affected = tx.execute(
-                    "DELETE FROM gantt_tasks WHERE id = ?1",
-                    params![id.as_i64()],
-                )?;
-                deleted += affected;
-                if affected > 0
-                    && let Some(pid) = project_id
+            for chunk in ids.chunks(500) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let raw_ids: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Integer(id.as_i64()))
+                    .collect();
+                let select_sql = format!(
+                    "SELECT DISTINCT project_id FROM gantt_tasks WHERE id IN ({placeholders})"
+                );
                 {
-                    let pid = ProjectId(pid);
-                    if !project_ids.contains(&pid) {
-                        project_ids.push(pid);
+                    let mut stmt = tx.prepare(&select_sql)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(raw_ids.iter()), |row| {
+                            row.get::<_, i64>(0)
+                        })?;
+                    for row in rows {
+                        project_ids.insert(ProjectId(row?));
                     }
                 }
+                let delete_sql = format!("DELETE FROM gantt_tasks WHERE id IN ({placeholders})");
+                deleted += tx.execute(&delete_sql, rusqlite::params_from_iter(raw_ids.iter()))?;
             }
             if deleted == 0 {
                 return Err(StorageError::NotFound("tasks".into()));
@@ -309,23 +365,93 @@ impl TaskRepository {
     }
 }
 
+fn resolve_patched_schedule(
+    existing: TaskSchedule,
+    existing_status: flux_core::TaskStatus,
+    bound_release_date: Option<flux_core::CivilDate>,
+    patch: &TaskPatch,
+) -> Result<TaskSchedule, StorageError> {
+    if patch.schedule.is_none() && patch.start_date.is_none() && patch.end_date.is_none() {
+        match patch.release_id {
+            Some(None) if existing_status != flux_core::TaskStatus::Done => {
+                return Ok(TaskSchedule::Backlog);
+            }
+            Some(Some(_)) if existing.is_backlog() => {
+                let start_date = flux_core::CivilDate::today();
+                let end_date = bound_release_date
+                    .filter(|&d| d >= start_date)
+                    .unwrap_or_else(|| start_date.add_days(4));
+                return Ok(TaskSchedule::Scheduled {
+                    start_date,
+                    end_date,
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(explicit) = patch.schedule {
+        return Ok(match explicit {
+            TaskSchedule::Backlog => TaskSchedule::Backlog,
+            TaskSchedule::Scheduled {
+                start_date,
+                end_date,
+            } => TaskSchedule::Scheduled {
+                start_date,
+                end_date: end_date.max(start_date),
+            },
+        });
+    }
+    if patch.start_date.is_some() || patch.end_date.is_some() {
+        return match existing {
+            TaskSchedule::Scheduled {
+                start_date: cur_start,
+                end_date: cur_end,
+            } => {
+                let start_date = patch.start_date.unwrap_or(cur_start);
+                let end_date = patch.end_date.unwrap_or(cur_end).max(start_date);
+                Ok(TaskSchedule::Scheduled {
+                    start_date,
+                    end_date,
+                })
+            }
+            TaskSchedule::Backlog => {
+                let Some(start_date) = patch.start_date.or(patch.end_date) else {
+                    return Err(StorageError::InvalidData(
+                        "需求池任务排期需要同时提供起止日期".into(),
+                    ));
+                };
+                let end_date = patch.end_date.unwrap_or(start_date).max(start_date);
+                Ok(TaskSchedule::Scheduled {
+                    start_date,
+                    end_date,
+                })
+            }
+        };
+    }
+    Ok(existing)
+}
+
 fn ensure_release_belongs_to_project(
     conn: &rusqlite::Connection,
     project_id: ProjectId,
     release_id: ProjectReleaseId,
-) -> Result<(), StorageError> {
-    let owner: Option<i64> = conn
-        .prepare_cached("SELECT project_id FROM project_releases WHERE id = ?1")?
-        .query_row(params![release_id.as_i64()], |row| row.get(0))
+) -> Result<Option<flux_core::CivilDate>, StorageError> {
+    let row: Option<(i64, Option<String>)> = conn
+        .prepare_cached("SELECT project_id, release_date FROM project_releases WHERE id = ?1")?
+        .query_row(params![release_id.as_i64()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()?;
-    if owner != Some(project_id.as_i64()) {
-        return Err(StorageError::InvalidData(format!(
+    match row {
+        Some((owner, date_raw)) if owner == project_id.as_i64() => Ok(date_raw
+            .as_deref()
+            .and_then(flux_core::CivilDate::parse_iso)),
+        _ => Err(StorageError::InvalidData(format!(
             "release {} does not belong to project {}",
             release_id.as_i64(),
             project_id.as_i64()
-        )));
+        ))),
     }
-    Ok(())
 }
 
 mod groups;

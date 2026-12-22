@@ -332,6 +332,7 @@ fn render_property_row(label: &'static str, value: AnyElement, theme: Theme) -> 
         .child(div().flex_1().min_w_0().child(value))
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_task_properties(
     view: &WorkspaceView,
     task: &Task,
@@ -342,10 +343,12 @@ fn render_task_properties(
     let assignee_btn = render_task_assignee_button(view, task, theme, cx);
     let group_btn = render_task_group_dropdown(view, task, theme, cx);
     let release_btn = render_task_release_button(view, task, theme, cx);
+    let is_backlog = task.is_in_backlog();
+    let can_return_backlog = !is_backlog && task.status != flux_core::TaskStatus::Done;
     let start_btn = render_date_field_button(
         task_id,
         DateField::StartDate,
-        Some(task.start_date),
+        task.start_date(),
         false,
         theme,
         cx,
@@ -353,7 +356,7 @@ fn render_task_properties(
     let end_btn = render_date_field_button(
         task_id,
         DateField::EndDate,
-        Some(task.end_date),
+        task.end_date(),
         false,
         theme,
         cx,
@@ -366,6 +369,72 @@ fn render_task_properties(
         .border_color(theme.grid_line)
         .flex()
         .flex_col()
+        .when(is_backlog, |el| {
+            el.child(
+                div()
+                    .pb_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme.font_px(11.5))
+                            .text_color(theme.text_muted)
+                            .child("位于需求池（关联里程碑后自动排期）"),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-schedule-backlog-btn")
+                            .h(px(24.0))
+                            .px_2p5()
+                            .rounded(px(5.0))
+                            .bg(theme.accent_fill)
+                            .text_size(theme.font_px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.on_accent)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.accent_fill_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_release_picker(task_id, ev.position, window, cx);
+                                }),
+                            )
+                            .child("关联里程碑"),
+                    ),
+            )
+        })
+        .when(can_return_backlog, |el| {
+            el.child(
+                div().pb_2().flex().justify_end().child(
+                    div()
+                        .id("inspector-return-backlog-btn")
+                        .h(px(22.0))
+                        .px_2()
+                        .rounded(px(5.0))
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(theme.font_px(11.0))
+                        .text_color(theme.text_secondary)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.move_task_to_backlog(task_id, cx);
+                            }),
+                        )
+                        .child("退回需求池"),
+                ),
+            )
+        })
         .gap_1()
         .child(render_property_row("负责人", assignee_btn, theme))
         .child(render_property_row("分组", group_btn, theme))
@@ -1505,8 +1574,8 @@ fn render_group_state(
         .filter(|task| task.group_id == Some(group_id))
         .cloned()
         .collect();
-    let earliest = group_tasks.iter().map(|t| t.start_date).min();
-    let latest = group_tasks.iter().map(|t| t.end_date).max();
+    let earliest = group_tasks.iter().filter_map(Task::start_date).min();
+    let latest = group_tasks.iter().filter_map(Task::end_date).max();
 
     let mut panel = div().flex().flex_col().w_full();
 
@@ -1701,7 +1770,10 @@ fn render_group_state(
                         .text_size(theme.font_px(11.0))
                         .font_features(tabular_nums())
                         .text_color(theme.text_muted)
-                        .child(task.end_date.format_short()),
+                        .child(task.end_date().map_or_else(
+                            || "需求池".to_string(),
+                            flux_core::CivilDate::format_short,
+                        )),
                 ),
         );
     }
@@ -1977,7 +2049,10 @@ fn render_multi_state(
                         .text_size(theme.font_px(11.0))
                         .font_features(tabular_nums())
                         .text_color(theme.text_muted)
-                        .child(task.end_date.format_short()),
+                        .child(task.end_date().map_or_else(
+                            || "需求池".to_string(),
+                            flux_core::CivilDate::format_short,
+                        )),
                 ),
         );
     }

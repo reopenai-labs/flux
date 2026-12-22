@@ -2,8 +2,9 @@ use super::hover_card::expected_status_color_and_glow;
 use super::layout::{
     CALENDAR_TRACK_HEIGHT, EXPECTED_NEAR_DAYS, GANTT_BAR_PADDING_X, GROUP_HEADER_HEIGHT,
     GROUP_MARGIN_Y, H_SCROLLBAR_HEIGHT, H_SCROLLBAR_THUMB_HEIGHT, MILESTONE_TRACK_HEIGHT,
-    ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx, WEEKDAY_LABELS, compute_month_spans,
-    f32_from_i64, f32_from_usize, group_box_height, header_height_with_track, timeline_date_at_x,
+    ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx, VisibleGroupRows, WEEKDAY_LABELS,
+    compute_month_spans, f32_from_i64, f32_from_usize, group_box_height, header_height_with_track,
+    timeline_date_at_x,
 };
 use super::pipeline::{build_pipeline_fills, compute_pipeline_bar_bounds};
 use crate::Theme;
@@ -16,6 +17,7 @@ use gpui::{
     BoxShadow, Context, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, div, point,
     prelude::*, px, rgb,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -34,6 +36,7 @@ pub(super) fn render_timeline_group_box(
     ctx: &TimelineRenderCtx<'_>,
     group: &TaskGroup,
     tasks: &[&Task],
+    group_rows: VisibleGroupRows,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     let TimelineRenderCtx {
@@ -93,7 +96,22 @@ pub(super) fn render_timeline_group_box(
         .flex()
         .flex_col()
         .child(header_strip)
-        .children(tasks.iter().map(|task| render_timeline_row(ctx, task, cx)))
+        .when(group_rows.top_spacer > 0.0, |el| {
+            el.child(div().w_full().h(px(group_rows.top_spacer)).flex_shrink_0())
+        })
+        .children(
+            tasks[group_rows.start..group_rows.end]
+                .iter()
+                .map(|task| render_timeline_row(ctx, task, cx)),
+        )
+        .when(group_rows.bottom_spacer > 0.0, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .h(px(group_rows.bottom_spacer))
+                    .flex_shrink_0(),
+            )
+        })
 }
 
 fn collect_release_by_date(
@@ -438,13 +456,7 @@ pub(super) fn render_timeline_header(
             .children((first_day..end_day).map(|offset| {
                 let date = timeline_start.add_days(i64::try_from(offset).unwrap_or(0));
                 let is_today = date == today;
-                let mut date_release: Option<bool> = None;
-                for m in releases {
-                    if m.date == date {
-                        date_release =
-                            Some(date_release.map_or(m.released, |all| all && m.released));
-                    }
-                }
+                let date_release = release_by_date.get(&date).copied();
                 let day_kind = day_kinds.get(offset).unwrap_or(&DayKind::Workday);
                 let day_tint = (!is_today).then(|| theme.day_kind_bg(day_kind)).flatten();
                 let weekday_idx = usize::from(date.weekday_monday_zero());
@@ -1067,8 +1079,10 @@ pub(super) fn render_timeline_row(
     {
         let mut cloned = task.clone();
         if let Some(drag) = drag_preview {
-            cloned.start_date = drag.current_start;
-            cloned.end_date = drag.current_end;
+            cloned.schedule = flux_core::TaskSchedule::Scheduled {
+                start_date: drag.current_start,
+                end_date: drag.current_end,
+            };
         }
         if let Some(drag) = stage_drag_preview
             && let Some(stage) = cloned.stages.iter_mut().find(|s| s.id == drag.stage_id)
@@ -1087,13 +1101,17 @@ pub(super) fn render_timeline_row(
         .any(|stage| stage.started_date().is_some() || stage.ready_date().is_some());
     let track_color = theme.gantt_bar_track(bar_color, has_pipeline_segments);
     let bar_border_color = theme.gantt_bar_border(bar_color, has_pipeline_segments);
+    let bound_release = effective_task.release_id.and_then(|release_id| {
+        view.project_releases
+            .iter()
+            .find(|release| release.id == release_id)
+    });
     let (bar_start_date, bar_end_date) = if has_pipeline_segments {
-        compute_pipeline_bar_bounds(effective_task, today)
+        compute_pipeline_bar_bounds(effective_task, today, bound_release)
     } else {
-        (
-            effective_task.start_date,
-            effective_task.end_date.max(effective_task.start_date),
-        )
+        effective_task
+            .scheduled_dates()
+            .map_or((today, today), |(start, end)| (start, end.max(start)))
     };
 
     let start_offset = timeline_start.days_between(bar_start_date);
@@ -1125,6 +1143,7 @@ pub(super) fn render_timeline_row(
             bar_start_date,
             bar_left,
             visible_left,
+            bound_release,
             cx,
         )
     } else {
@@ -1559,10 +1578,15 @@ pub(super) fn render_expected_delivery_markers(
         }
     }
 
+    let mut date_counts: HashMap<CivilDate, usize> = HashMap::with_capacity(entries.len());
+    for &(_, display_date) in &entries {
+        *date_counts.entry(display_date).or_insert(0) += 1;
+    }
+    let mut date_seen: HashMap<CivilDate, usize> = HashMap::with_capacity(date_counts.len());
+
     entries
         .iter()
-        .enumerate()
-        .filter_map(|(entry_index, (stage_index, display_date))| {
+        .filter_map(|(stage_index, display_date)| {
             let stage = task.stages.get(*stage_index)?;
             let planned = stage.planned_end?;
             let status = stage.expected_delivery_status(
@@ -1573,16 +1597,10 @@ pub(super) fn render_expected_delivery_markers(
             );
             let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
             let (status_color, glow) = expected_status_color_and_glow(status, stage_color, theme);
-            let count = entries
-                .iter()
-                .filter(|(_, date)| date == display_date)
-                .count()
-                .max(1);
-            let slot = entries
-                .iter()
-                .take(entry_index)
-                .filter(|(_, date)| date == display_date)
-                .count();
+            let count = date_counts.get(display_date).copied().unwrap_or(1).max(1);
+            let slot_ref = date_seen.entry(*display_date).or_insert(0);
+            let slot = *slot_ref;
+            *slot_ref += 1;
             let offset = timeline_start.days_between(*display_date);
             let slot_spacing = if count > 1 { 16.0 } else { 0.0 };
             let slot_offset =

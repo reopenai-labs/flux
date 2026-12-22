@@ -14,6 +14,7 @@ use flux_core::TaskId;
 use flux_core::TaskLink;
 use flux_core::TaskMilestone;
 use flux_core::TaskPriority;
+use flux_core::TaskSchedule;
 use flux_core::TaskStage;
 use flux_core::TaskStatus;
 use rusqlite::Connection;
@@ -113,22 +114,38 @@ pub(super) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     let completed_at_raw: Option<String> = row.get(6)?;
     let completed_at = parse_optional_date(completed_at_raw.as_deref(), 6, "completed_at")?;
 
-    let start_str: String = row.get(7)?;
-    let end_str: String = row.get(8)?;
-    let start_date = CivilDate::parse_iso(&start_str).ok_or_else(|| {
-        conversion_error(
-            7,
-            rusqlite::types::Type::Text,
-            format!("invalid start_date `{start_str}`"),
-        )
-    })?;
-    let end_date = CivilDate::parse_iso(&end_str).ok_or_else(|| {
-        conversion_error(
-            8,
-            rusqlite::types::Type::Text,
-            format!("invalid end_date `{end_str}`"),
-        )
-    })?;
+    let start_raw: Option<String> = row.get(7)?;
+    let end_raw: Option<String> = row.get(8)?;
+    let schedule = match (start_raw, end_raw) {
+        (None, None) => TaskSchedule::Backlog,
+        (Some(start_str), Some(end_str)) => {
+            let start_date = CivilDate::parse_iso(&start_str).ok_or_else(|| {
+                conversion_error(
+                    7,
+                    rusqlite::types::Type::Text,
+                    format!("invalid start_date `{start_str}`"),
+                )
+            })?;
+            let end_date = CivilDate::parse_iso(&end_str).ok_or_else(|| {
+                conversion_error(
+                    8,
+                    rusqlite::types::Type::Text,
+                    format!("invalid end_date `{end_str}`"),
+                )
+            })?;
+            TaskSchedule::Scheduled {
+                start_date,
+                end_date: end_date.max(start_date),
+            }
+        }
+        _ => {
+            return Err(conversion_error(
+                7,
+                rusqlite::types::Type::Null,
+                "start_date and end_date must both be NULL or both non-NULL".to_string(),
+            ));
+        }
+    };
 
     let status_raw: String = row.get(9)?;
     let status = TaskStatus::parse(&status_raw).ok_or_else(|| {
@@ -162,8 +179,7 @@ pub(super) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         assignees,
         release_id: release_id_raw.map(ProjectReleaseId),
         completed_at,
-        start_date,
-        end_date,
+        schedule,
         status,
         sort_order: row.get(10)?,
         group_id: group_id_raw.map(TaskGroupId),

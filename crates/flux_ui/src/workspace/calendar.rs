@@ -718,7 +718,7 @@ pub(super) fn filter_calendar_events(
     events: Vec<flux_core::CalendarEventRange>,
     config: &AppConfig,
 ) -> Vec<flux_core::CalendarEventRange> {
-    let enabled: Vec<&str> = config
+    let enabled: HashSet<&str> = config
         .calendar_subscriptions
         .iter()
         .filter(|subscription| subscription.enabled)
@@ -726,7 +726,7 @@ pub(super) fn filter_calendar_events(
         .collect();
     events
         .into_iter()
-        .filter(|event| enabled.contains(&event.subscription_id.as_str()))
+        .filter(|event| enabled.contains(event.subscription_id.as_str()))
         .collect()
 }
 

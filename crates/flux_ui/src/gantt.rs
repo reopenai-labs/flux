@@ -24,16 +24,13 @@ mod stage_popover;
 mod table;
 mod timeline;
 pub(crate) use dialogs::render_confirm_dialog;
-use dialogs::{
-    render_duplicate_task_dialog, render_stage_editor, render_stage_wait_editor,
-    render_status_banner,
-};
+use dialogs::{render_duplicate_task_dialog, render_stage_editor, render_stage_wait_editor};
 use layout::{
     CALENDAR_TRACK_HEIGHT, GanttBodyProps, H_SCROLLBAR_HEIGHT, HISTORY_ANCHOR_BAR_HEIGHT,
-    HISTORY_DIVIDER_HEIGHT, HISTORY_RELEASE_HEADER_HEIGHT, PartitionCacheKey,
-    ProjectReleaseMilestone, ROW_HEIGHT, TimelineRenderCtx, VisualBlock, blocks_total_height,
-    build_project_release_summary, build_visual_blocks, compute_visible_block_range,
-    compute_visible_day_range, f32_from_usize, find_top_anchor_task, hash_releases_for_cache,
+    HISTORY_RELEASE_HEADER_HEIGHT, PartitionCacheKey, ProjectReleaseMilestone, ROW_HEIGHT,
+    TimelineRenderCtx, VisualBlock, blocks_total_height, build_block_prefix_heights,
+    build_project_release_summary, build_visual_blocks, compute_visible_block_range_indexed,
+    compute_visible_day_range, compute_visible_group_rows, f32_from_usize, find_top_anchor_task,
     header_height_with_track, partition_viewport_blocks,
 };
 pub(crate) use layout::{
@@ -50,8 +47,8 @@ use menus::{
     render_header_context_menu, render_task_context_menu,
 };
 use table::{
-    render_blank_table_row, render_table_group_box, render_table_header_row,
-    render_table_horizontal_scrollbar, render_task_table_row,
+    TableRowLookup, render_backlog_quick_add_row, render_blank_table_row, render_table_group_box,
+    render_table_header_row, render_table_horizontal_scrollbar, render_task_table_row,
 };
 use timeline::{
     render_calendar_track, render_empty_timeline_row, render_timeline_group_box,
@@ -283,9 +280,6 @@ pub(crate) fn render_gantt(
             theme,
             cx,
         ))
-        .when_some(view.status_message.clone(), |el, msg| {
-            el.child(render_status_banner(msg, theme, cx))
-        })
         .child(
             div()
                 .relative()
@@ -403,7 +397,6 @@ fn render_gantt_toolbar(
         format!("{visible_count}/{total_count} 个任务")
     };
     let filters_active = view.filters_active();
-    let show_legend = toolbar_width >= 760.0;
     let show_release_summary = toolbar_width >= 700.0;
     let show_task_count = toolbar_width >= 600.0;
     let compact = toolbar_width < 600.0;
@@ -624,54 +617,7 @@ fn render_gantt_toolbar(
                                 "筛选 ▾".to_string()
                             }
                         }),
-                )
-                .when(show_legend, |el| {
-                    el.child(
-                        div()
-                            .w(px(1.0))
-                            .h(px(14.0))
-                            .mx_1()
-                            .flex_shrink_0()
-                            .bg(theme.border),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .pl_0p5()
-                            .text_size(theme.font_px(11.5))
-                            .text_color(theme.text_secondary)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .w(px(3.0))
-                                            .h(px(12.0))
-                                            .rounded_full()
-                                            .bg(theme.success),
-                                    )
-                                    .child("上线"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .w(px(3.0))
-                                            .h(px(12.0))
-                                            .rounded_full()
-                                            .bg(theme.danger),
-                                    )
-                                    .child("风险"),
-                            ),
-                    )
-                }),
+                ),
         )
 }
 
@@ -718,63 +664,68 @@ fn render_gantt_body(
         _ => None,
     };
     let filters_active = view.filters_active();
-    let (visual_blocks, collapse_active_to_sticky_bar, active_task_count) = if filters_active {
-        // When the user explicitly searches or filters (e.g. by a released version),
-        // display all matching tasks directly without hiding historical rows off-viewport.
-        let raw_blocks = build_visual_blocks(visible_tasks, &view.task_groups);
-        let count = visible_tasks.len();
-        (raw_blocks, false, count)
-    } else {
-        let cache_key = PartitionCacheKey {
-            view_start,
-            view_end,
-            today: ctx.today,
-            tasks_version: view.tasks_version,
-            filter_version: view.filter_version,
-            releases_hash: hash_releases_for_cache(&view.project_releases),
-            filters_active,
-            dragged_task_id,
-            retained_revision: view.retained_history_revision,
-        };
-        let cache_hit = view
-            .history_partition_cache
-            .borrow()
-            .as_ref()
-            .filter(|cached| cached.key == cache_key)
-            .map(|cached| {
-                (
-                    cached.materialize(visible_tasks, &view.task_groups),
-                    cached.collapse_active_to_sticky_bar,
-                    cached.active_task_count,
-                )
-            });
-        if let Some(hit) = cache_hit {
-            hit
-        } else {
+    let (visual_blocks, prefix_heights, collapse_active_to_sticky_bar, active_task_count) =
+        if filters_active {
+            // When the user explicitly searches or filters (e.g. by a released version),
+            // display all matching tasks directly without hiding historical rows off-viewport.
             let raw_blocks = build_visual_blocks(visible_tasks, &view.task_groups);
-            let partition = partition_viewport_blocks(
-                raw_blocks,
-                &view.project_releases,
-                ctx.today,
+            let prefix = build_block_prefix_heights(&raw_blocks);
+            let count = visible_tasks.len();
+            (raw_blocks, prefix, false, count)
+        } else {
+            let cache_key = PartitionCacheKey {
                 view_start,
                 view_end,
-                &view.retained_history_tasks,
+                today: ctx.today,
+                tasks_version: view.tasks_version,
+                filter_version: view.filter_version,
+                releases_hash: view.project_meta_version,
+                filters_active,
                 dragged_task_id,
-            );
-            let cached = CachedViewportPartition::from_partition(
-                cache_key,
-                &partition,
-                visible_tasks,
-                &view.task_groups,
-            );
-            *view.history_partition_cache.borrow_mut() = Some(cached);
-            (
-                partition.blocks,
-                partition.collapse_active_to_sticky_bar,
-                partition.active_task_count,
-            )
-        }
-    };
+                retained_revision: view.retained_history_revision,
+            };
+            let cache_hit = view
+                .history_partition_cache
+                .borrow()
+                .as_ref()
+                .filter(|cached| cached.key == cache_key)
+                .map(|cached| {
+                    (
+                        cached.materialize(visible_tasks, &view.task_groups),
+                        cached.prefix_heights.clone(),
+                        cached.collapse_active_to_sticky_bar,
+                        cached.active_task_count,
+                    )
+                });
+            if let Some(hit) = cache_hit {
+                hit
+            } else {
+                let raw_blocks = build_visual_blocks(visible_tasks, &view.task_groups);
+                let partition = partition_viewport_blocks(
+                    raw_blocks,
+                    &view.project_releases,
+                    ctx.today,
+                    view_start,
+                    view_end,
+                    &view.retained_history_tasks,
+                    dragged_task_id,
+                );
+                let cached = CachedViewportPartition::from_partition(
+                    cache_key,
+                    &partition,
+                    visible_tasks,
+                    &view.task_groups,
+                );
+                let prefix = cached.prefix_heights.clone();
+                *view.history_partition_cache.borrow_mut() = Some(cached);
+                (
+                    partition.blocks,
+                    prefix,
+                    partition.collapse_active_to_sticky_bar,
+                    partition.active_task_count,
+                )
+            }
+        };
     view.history_mode_active.set(collapse_active_to_sticky_bar);
     let selected_ids: HashSet<TaskId> = view.selected_task_ids.iter().copied().collect();
     let multi_drag_payload = if view.selected_task_ids.len() > 1 {
@@ -811,11 +762,6 @@ fn render_gantt_body(
     let has_release_track = !release_milestones.is_empty();
     let header_h = header_height_with_track(has_release_track);
     let content_height = blocks_total_height(&visual_blocks, 0);
-    let status_banner_h = if view.status_message.is_some() {
-        34.0
-    } else {
-        0.0
-    };
     let sticky_bar_h = if collapse_active_to_sticky_bar {
         HISTORY_ANCHOR_BAR_HEIGHT
     } else {
@@ -823,8 +769,7 @@ fn render_gantt_body(
     };
     let bottom_chrome_h = H_SCROLLBAR_HEIGHT + CALENDAR_TRACK_HEIGHT;
     let available_body_h =
-        (window_height - 52.0 - status_banner_h - header_h - sticky_bar_h - bottom_chrome_h)
-            .max(0.0);
+        (window_height - 52.0 - header_h - sticky_bar_h - bottom_chrome_h).max(0.0);
     let (blank_rows, rows_height) = vertical_scroll_metrics(
         content_height,
         available_body_h,
@@ -848,13 +793,13 @@ fn render_gantt_body(
     let scroll_y = (-f32::from(view.task_v_scroll.offset().y)).max(0.0);
     view.history_anchor_row
         .set(find_top_anchor_task(&visual_blocks, scroll_y));
-    let visible_blocks = compute_visible_block_range(
-        &visual_blocks,
-        content_height,
+    let visible_blocks = compute_visible_block_range_indexed(
+        &prefix_heights,
         scroll_y,
         available_body_h.max(ROW_HEIGHT),
     );
     let visible_block_slice = &visual_blocks[visible_blocks.start..visible_blocks.end];
+    let table_lookup = TableRowLookup::new(view);
 
     div()
         .relative()
@@ -1089,11 +1034,16 @@ fn render_gantt_body(
                                                                 .flex_shrink_0(),
                                                         )
                                                     })
-                                                    .children(visible_block_slice.iter().map(|block| {
+                                                    .children(visible_block_slice.iter().enumerate().map(|(rel_idx, block)| {
+                                                        let block_top_y = prefix_heights
+                                                            .get(visible_blocks.start + rel_idx)
+                                                            .copied()
+                                                            .unwrap_or(0.0);
                                                         match block {
                                                             VisualBlock::Solo(task) => {
                                                                 render_task_table_row(
                                                                     view,
+                                                                    &table_lookup,
                                                                     task,
                                                                     widths,
                                                                     visible,
@@ -1105,10 +1055,18 @@ fn render_gantt_body(
                                                                 .into_any_element()
                                                             }
                                                             VisualBlock::Group { group, tasks } => {
+                                                                let group_rows = compute_visible_group_rows(
+                                                                    tasks.len(),
+                                                                    block_top_y,
+                                                                    scroll_y,
+                                                                    available_body_h.max(ROW_HEIGHT),
+                                                                );
                                                                 render_table_group_box(
                                                                     view,
+                                                                    &table_lookup,
                                                                     group,
                                                                     tasks,
+                                                                    group_rows,
                                                                     widths,
                                                                     visible,
                                                                     multi_drag_payload.as_ref(),
@@ -1116,34 +1074,6 @@ fn render_gantt_body(
                                                                     cx,
                                                                 )
                                                                 .into_any_element()
-                                                            }
-                                                            VisualBlock::HistoryDivider { .. } => {
-                                                                div()
-                                                                    .w_full()
-                                                                    .h(px(HISTORY_DIVIDER_HEIGHT))
-                                                                    .px_3()
-                                                                    .flex_shrink_0()
-                                                                    .bg(theme.sidebar.opacity(0.65))
-                                                                    .border_y_1()
-                                                                    .border_color(theme.grid_line)
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_2()
-                                                                    .child(
-                                                                        div()
-                                                                            .flex_shrink_0()
-                                                                            .text_size(theme.font_px(10.5))
-                                                                            .font_weight(FontWeight::MEDIUM)
-                                                                            .text_color(theme.text_muted)
-                                                                            .child("已上线"),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .flex_1()
-                                                                            .h(px(1.0))
-                                                                            .bg(theme.grid_line),
-                                                                    )
-                                                                    .into_any_element()
                                                             }
                                                             VisualBlock::HistoryReleaseHeader {
                                                                 release_id,
@@ -1352,26 +1282,28 @@ fn render_gantt_body(
                                                             .flex_shrink_0(),
                                                     )
                                                 })
-                                                .children(visible_block_slice.iter().map(|block| {
+                                                .children(visible_block_slice.iter().enumerate().map(|(rel_idx, block)| {
+                                                    let block_top_y = prefix_heights
+                                                        .get(visible_blocks.start + rel_idx)
+                                                        .copied()
+                                                        .unwrap_or(0.0);
                                                     match block {
                                                         VisualBlock::Solo(task) => {
                                                             render_timeline_row(ctx, task, cx)
                                                                 .into_any_element()
                                                         }
                                                         VisualBlock::Group { group, tasks } => {
+                                                            let group_rows = compute_visible_group_rows(
+                                                                tasks.len(),
+                                                                block_top_y,
+                                                                scroll_y,
+                                                                available_body_h.max(ROW_HEIGHT),
+                                                            );
                                                             render_timeline_group_box(
-                                                                ctx, group, tasks, cx,
+                                                                ctx, group, tasks, group_rows, cx,
                                                             )
                                                             .into_any_element()
                                                         }
-                                                        VisualBlock::HistoryDivider { .. } => div()
-                                                            .w(px(total_timeline_width))
-                                                            .h(px(HISTORY_DIVIDER_HEIGHT))
-                                                            .flex_shrink_0()
-                                                            .bg(theme.sidebar.opacity(0.35))
-                                                            .border_y_1()
-                                                            .border_color(theme.grid_line)
-                                                            .into_any_element(),
                                                         VisualBlock::HistoryReleaseHeader {
                                                             release_id,
                                                             ..
@@ -1566,9 +1498,111 @@ fn render_gantt_body(
                 ),
         )
         .when(!view.calendar_only, |el| {
-            el.child(
-                // Soft left-edge shadow cast from the data table onto the calendar pane.
-                div()
+            let backlog_tasks = view.backlog_tasks();
+            let backlog_count = backlog_tasks.len();
+            let expanded = view.backlog_expanded;
+            let arrow = if expanded { "▾" } else { "▸" };
+            let max_drawer_body_h = (available_body_h * 0.55).clamp(120.0, 300.0);
+            let backlog_drawer = div()
+                .id("pinned-backlog-drawer")
+                .absolute()
+                .left_0()
+                .bottom(px(bottom_chrome_h))
+                .w(px(pane_width))
+                .bg(theme.surface)
+                .border_t_1()
+                .border_r_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("backlog-section-header")
+                        .w_full()
+                        .h(px(HISTORY_RELEASE_HEADER_HEIGHT))
+                        .px_3()
+                        .flex_shrink_0()
+                        .bg(theme.sidebar)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .when(expanded, |el| {
+                            el.border_b_1().border_color(theme.grid_line)
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_backlog_expanded(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.font_px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(arrow),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.font_px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_secondary)
+                                .child("需求池"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(theme.surface_hover)
+                                .text_size(theme.font_px(10.5))
+                                .text_color(theme.text_muted)
+                                .child(format!("{backlog_count}")),
+                        ),
+                )
+                .when(expanded, |el| {
+                    el.child(
+                        div()
+                            .id("pinned-backlog-scroll")
+                            .w_full()
+                            .max_h(px(max_drawer_body_h))
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .bg(theme.surface)
+                            .child(
+                                div()
+                                    .relative()
+                                    .left(px(table_header_scroll_left))
+                                    .w(px(total_cols_width))
+                                    .flex()
+                                    .flex_col()
+                                    .children(backlog_tasks.iter().map(|task| {
+                                        render_task_table_row(
+                                            view,
+                                            &table_lookup,
+                                            task,
+                                            widths,
+                                            visible,
+                                            false,
+                                            multi_drag_payload.as_ref(),
+                                            theme,
+                                            cx,
+                                        )
+                                    }))
+                                    .child(render_backlog_quick_add_row(
+                                        view, 0, widths, visible, theme, cx,
+                                    ))
+                                    .child(render_backlog_quick_add_row(
+                                        view, 1, widths, visible, theme, cx,
+                                    )),
+                            ),
+                    )
+                });
+            el.child(backlog_drawer)
+                .child(
+                    // Soft left-edge shadow cast from the data table onto the calendar pane.
+                    div()
                     .absolute()
                     .top_0()
                     .left(px(pane_width - 1.0))
@@ -1609,30 +1643,6 @@ fn render_gantt_body(
                             let start_x: f32 = event.position.x.into();
                             this.start_split_resize(start_x, cx);
                         }),
-                    ),
-            )
-        })
-        .when_some(view.undo_notice.clone(), |el, notice| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom(px(CALENDAR_TRACK_HEIGHT + H_SCROLLBAR_HEIGHT + 12.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(theme.surface_elevated)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_size(theme.font_px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_secondary)
-                            .child(notice),
                     ),
             )
         })
@@ -1835,7 +1845,7 @@ pub(crate) fn task_is_delayed(
             .find(|r| r.id == rid)
             .and_then(|r| r.release_date)
     });
-    if task.is_release_overdue(release_date) || task.end_date < today {
+    if task.is_release_overdue(release_date) || task.end_date().is_some_and(|end| end < today) {
         return true;
     }
     task.stages.iter().any(|stage| {
@@ -1861,6 +1871,9 @@ impl StatusBarStats {
         let mut waiting = 0_usize;
         let mut delayed = 0_usize;
         for task in tasks {
+            if task.is_in_backlog() {
+                continue;
+            }
             bucket_counts[task_progress_bucket(task).index()] += 1;
             if task.current_stage().map(flux_core::TaskStage::state) == Some(StageState::Waiting) {
                 waiting += 1;
@@ -2347,8 +2360,10 @@ mod tests {
             assignees: Vec::new(),
             release_id: None,
             completed_at: None,
-            start_date: day(0),
-            end_date: day(10),
+            schedule: flux_core::TaskSchedule::Scheduled {
+                start_date: day(0),
+                end_date: day(10),
+            },
             status: TaskStatus::InProgress,
             sort_order: 0,
             group_id: None,
@@ -2543,8 +2558,10 @@ mod tests {
 
         let mut delayed = task(Vec::new());
         delayed.status = TaskStatus::InProgress;
-        delayed.start_date = day(0);
-        delayed.end_date = day(10);
+        delayed.schedule = flux_core::TaskSchedule::Scheduled {
+            start_date: day(0),
+            end_date: day(10),
+        };
         delayed.release_id = Some(flux_core::ProjectReleaseId(1));
         let releases = vec![flux_core::ProjectRelease {
             id: flux_core::ProjectReleaseId(1),
@@ -2574,21 +2591,27 @@ mod tests {
 
         let mut past_end = task(Vec::new());
         past_end.status = TaskStatus::InProgress;
-        past_end.start_date = day(0);
-        past_end.end_date = day(4);
+        past_end.schedule = flux_core::TaskSchedule::Scheduled {
+            start_date: day(0),
+            end_date: day(4),
+        };
         assert!(task_is_delayed(&past_end, &[], today, &calendar));
 
         let mut overdue_stage = stage(1, StageKey::Design, 0, None, None);
         overdue_stage.planned_end = Some(day(1));
         let mut stage_task = task(vec![overdue_stage]);
-        stage_task.start_date = day(0);
-        stage_task.end_date = day(20);
+        stage_task.schedule = flux_core::TaskSchedule::Scheduled {
+            start_date: day(0),
+            end_date: day(20),
+        };
         assert!(task_is_delayed(&stage_task, &[], today, &calendar));
 
         let mut healthy = task(Vec::new());
         healthy.status = TaskStatus::InProgress;
-        healthy.start_date = day(0);
-        healthy.end_date = day(20);
+        healthy.schedule = flux_core::TaskSchedule::Scheduled {
+            start_date: day(0),
+            end_date: day(20),
+        };
         assert!(!task_is_delayed(&healthy, &[], today, &calendar));
     }
 
@@ -2603,7 +2626,11 @@ mod tests {
         dev.ready_at = Some(unix_day_start(day(1)));
         let mut task = task(vec![design, dev]);
         task.status = TaskStatus::InProgress;
-        task.end_date = day(20);
+        task.release_id = Some(flux_core::ProjectReleaseId(1));
+        task.schedule = flux_core::TaskSchedule::Scheduled {
+            start_date: day(0),
+            end_date: day(20),
+        };
         let stats = StatusBarStats::compute(
             &[task],
             &[],

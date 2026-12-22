@@ -109,8 +109,8 @@ pub(super) fn render_active_task_date_picker(
         DatePickerTarget::TaskField { task_id, field } => {
             let task = view.tasks.iter().find(|task| task.id == task_id)?;
             match field {
-                DateField::StartDate => (Some(task.start_date), None),
-                DateField::EndDate => (Some(task.end_date), Some(task.start_date)),
+                DateField::StartDate => (task.start_date(), None),
+                DateField::EndDate => (task.end_date(), task.start_date()),
             }
         }
         DatePickerTarget::ProjectRelease { release_id, .. } => {

@@ -26,8 +26,8 @@ fn main() -> Result<()> {
     let _log_guard = logging::init(&paths);
     info!(root = %paths.root().display(), "starting flux");
 
-    let (config, config_notice) = match AppConfig::load_or_default(&paths.config_file()) {
-        Ok(config) => (config, None),
+    let config = match AppConfig::load_or_default(&paths.config_file()) {
+        Ok(config) => config,
         Err(ConfigError::TomlDeserialize { path, .. }) => {
             let backup = corrupt_backup_path(&path);
             match std::fs::rename(&path, &backup) {
@@ -42,10 +42,7 @@ fn main() -> Result<()> {
                     "config.toml was corrupt; failed to back up corrupt file"
                 ),
             }
-            (
-                AppConfig::default(),
-                Some("配置文件已损坏，已恢复默认配置并备份原文件".to_string()),
-            )
+            AppConfig::default()
         }
         Err(err) => return Err(err).context("failed to load config.toml"),
     };
@@ -106,27 +103,23 @@ fn main() -> Result<()> {
         let Some(db) = db_reopen.borrow().clone() else {
             return;
         };
-        let (next_config, next_notice) =
-            match AppConfig::load_or_default(&paths_reopen.config_file()) {
-                Ok(config) => (config, None),
-                Err(ConfigError::TomlDeserialize { path, .. }) => {
-                    let backup = corrupt_backup_path(&path);
-                    let _ = std::fs::rename(&path, &backup);
-                    warn!(
-                        path = %path.display(),
-                        backup = %backup.display(),
-                        "config.toml was corrupt on reopen; backed up and reset to defaults"
-                    );
-                    (
-                        AppConfig::default(),
-                        Some("配置文件已损坏，已恢复默认配置并备份原文件".to_string()),
-                    )
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to reload config.toml on reopen; using defaults");
-                    (AppConfig::default(), None)
-                }
-            };
+        let next_config = match AppConfig::load_or_default(&paths_reopen.config_file()) {
+            Ok(config) => config,
+            Err(ConfigError::TomlDeserialize { path, .. }) => {
+                let backup = corrupt_backup_path(&path);
+                let _ = std::fs::rename(&path, &backup);
+                warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "config.toml was corrupt on reopen; backed up and reset to defaults"
+                );
+                AppConfig::default()
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to reload config.toml on reopen; using defaults");
+                AppConfig::default()
+            }
+        };
         let next_state = match AppState::load_or_default(&paths_reopen.state_file()) {
             Ok(state) => state,
             Err(ConfigError::Json { path, .. }) => {
@@ -155,7 +148,6 @@ fn main() -> Result<()> {
             paths_reopen.clone(),
             next_config,
             next_state,
-            next_notice,
             &weak_reopen,
             Rc::clone(&window_reopen),
             Rc::clone(&opening_reopen),
@@ -229,7 +221,6 @@ fn main() -> Result<()> {
                         paths,
                         config,
                         state,
-                        config_notice,
                         &workspace_weak_slot,
                         main_window_slot,
                         opening_async,
@@ -257,7 +248,6 @@ fn open_main_window(
     paths: AppPaths,
     config: AppConfig,
     state: AppState,
-    config_notice: Option<String>,
     workspace_weak_slot: &Rc<RefCell<Option<WeakEntity<WorkspaceView>>>>,
     main_window_slot: Rc<RefCell<Option<WindowHandle<WorkspaceView>>>>,
     is_opening: Rc<std::cell::Cell<bool>>,
@@ -288,9 +278,6 @@ fn open_main_window(
             cx.set_global(theme);
             let view = cx.new(|cx| WorkspaceView::new(db, paths, config, state, cx));
             *weak_for_open.borrow_mut() = Some(view.downgrade());
-            if let Some(notice) = config_notice.clone() {
-                view.update(cx, |view, _cx| view.set_startup_notice(notice));
-            }
             let focus_handle = view.read(cx).focus_handle(cx);
             window.focus(&focus_handle, cx);
             let weak_for_close = view.downgrade();

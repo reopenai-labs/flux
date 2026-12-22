@@ -423,117 +423,177 @@ pub(super) fn render_stage_menu(
             panel = panel.child(render_inline_reason(inline));
         }
     } else if let Some(current) = current {
-        match current.state() {
-            StageState::NotStarted | StageState::Waiting => {
-                let mut row = div().flex().items_center().gap_1p5();
-                let action = StagePopoverAction::Start {
-                    stage_id: current.id,
-                };
+        if current.stage_key == flux_core::StageKey::Release {
+            if let Some(rel) = task
+                .release_id
+                .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid))
+            {
+                let rid = rel.id;
+                let ver = rel.version.clone();
+                panel = panel.child(
+                    div()
+                        .id(("stage-ready-to-ship-info", raw_id))
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.grid_line)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.clear_all_popovers();
+                                this.open_releases_drawer(Some(rid), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.font_px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child(format!("待上线 · 等待 {ver} 标记上线")),
+                        ),
+                );
+            } else {
+                let action = StagePopoverAction::BindRelease;
                 let focused = action_index(&actions, action) == Some(focus_index);
-                row = row.child(
-                    action_button(
-                        "stage-start",
-                        raw_id,
-                        format!("▶ 开始「{}」", current.stage_key.label()),
-                        action,
-                        task_id,
-                        focused,
-                        pending,
-                        true,
-                        theme,
-                        cx,
-                    )
-                    .flex_1(),
-                );
-                let skip_action = StagePopoverAction::Skip {
-                    stage_id: current.id,
-                };
-                if actions.contains(&skip_action) {
-                    let skip_focused = action_index(&actions, skip_action) == Some(focus_index);
+                panel = panel.child(action_button(
+                    "stage-bind-release",
+                    raw_id,
+                    "绑定里程碑以上线",
+                    action,
+                    task_id,
+                    focused,
+                    pending,
+                    true,
+                    theme,
+                    cx,
+                ));
+            }
+        } else {
+            match current.state() {
+                StageState::NotStarted | StageState::Waiting => {
+                    let mut row = div().flex().items_center().gap_1p5();
+                    let action = StagePopoverAction::Start {
+                        stage_id: current.id,
+                    };
+                    let focused = action_index(&actions, action) == Some(focus_index);
                     row = row.child(
                         action_button(
-                            "stage-skip",
-                            raw_id.saturating_add(4),
-                            "跳过",
-                            skip_action,
+                            "stage-start",
+                            raw_id,
+                            format!("▶ 开始「{}」", current.stage_key.label()),
+                            action,
                             task_id,
-                            skip_focused,
+                            focused,
+                            pending,
+                            true,
+                            theme,
+                            cx,
+                        )
+                        .flex_1(),
+                    );
+                    let skip_action = StagePopoverAction::Skip {
+                        stage_id: current.id,
+                    };
+                    if actions.contains(&skip_action) {
+                        let skip_focused = action_index(&actions, skip_action) == Some(focus_index);
+                        row = row.child(
+                            action_button(
+                                "stage-skip",
+                                raw_id.saturating_add(4),
+                                "跳过",
+                                skip_action,
+                                task_id,
+                                skip_focused,
+                                pending,
+                                false,
+                                theme,
+                                cx,
+                            )
+                            .flex_shrink_0(),
+                        );
+                    }
+                    panel = panel.child(row);
+                }
+                StageState::InProgress => {
+                    let mut row = div().flex().items_center().gap_1p5();
+                    let complete_action = StagePopoverAction::Complete {
+                        stage_id: current.id,
+                    };
+                    let complete_focused =
+                        action_index(&actions, complete_action) == Some(focus_index);
+                    row = row.child(
+                        action_button(
+                            "stage-complete",
+                            raw_id,
+                            format!("✓ 完成「{}」", current.stage_key.label()),
+                            complete_action,
+                            task_id,
+                            complete_focused,
+                            pending,
+                            true,
+                            theme,
+                            cx,
+                        )
+                        .flex_1(),
+                    );
+                    if let Some(next) = task.next_unskipped_stage(current)
+                        && next.stage_key != flux_core::StageKey::Release
+                        && matches!(next.state(), StageState::NotStarted | StageState::Waiting)
+                    {
+                        let next_id = next.id;
+                        let and_start = StagePopoverAction::CompleteAndStart {
+                            stage_id: current.id,
+                            next_stage_id: next_id,
+                        };
+                        let and_start_focused =
+                            action_index(&actions, and_start) == Some(focus_index);
+                        row = row.child(action_button(
+                            "stage-complete-start",
+                            raw_id.saturating_add(1),
+                            format!("{} ▶", next.stage_key.label()),
+                            and_start,
+                            task_id,
+                            and_start_focused,
                             pending,
                             false,
                             theme,
                             cx,
-                        )
-                        .flex_shrink_0(),
-                    );
+                        ));
+                        let reason_action = StagePopoverAction::CompleteWithReason {
+                            stage_id: current.id,
+                        };
+                        let reason_focused =
+                            action_index(&actions, reason_action) == Some(focus_index);
+                        row = row.child(
+                            action_button(
+                                "stage-reason-toggle",
+                                raw_id.saturating_add(2),
+                                "✎",
+                                reason_action,
+                                task_id,
+                                reason_focused,
+                                pending,
+                                false,
+                                theme,
+                                cx,
+                            )
+                            .w(px(28.0))
+                            .px_0(),
+                        );
+                    }
+                    panel = panel.child(row);
                 }
-                panel = panel.child(row);
+                StageState::Done | StageState::Skipped => {}
             }
-            StageState::InProgress => {
-                let mut row = div().flex().items_center().gap_1p5();
-                let complete_action = StagePopoverAction::Complete {
-                    stage_id: current.id,
-                };
-                let complete_focused = action_index(&actions, complete_action) == Some(focus_index);
-                row = row.child(
-                    action_button(
-                        "stage-complete",
-                        raw_id,
-                        format!("✓ 完成「{}」", current.stage_key.label()),
-                        complete_action,
-                        task_id,
-                        complete_focused,
-                        pending,
-                        true,
-                        theme,
-                        cx,
-                    )
-                    .flex_1(),
-                );
-                if let Some(next) = task.next_unskipped_stage(current)
-                    && matches!(next.state(), StageState::NotStarted | StageState::Waiting)
-                {
-                    let next_id = next.id;
-                    let and_start = StagePopoverAction::CompleteAndStart {
-                        stage_id: current.id,
-                        next_stage_id: next_id,
-                    };
-                    let and_start_focused = action_index(&actions, and_start) == Some(focus_index);
-                    row = row.child(action_button(
-                        "stage-complete-start",
-                        raw_id.saturating_add(1),
-                        format!("{} ▶", next.stage_key.label()),
-                        and_start,
-                        task_id,
-                        and_start_focused,
-                        pending,
-                        false,
-                        theme,
-                        cx,
-                    ));
-                    let reason_action = StagePopoverAction::CompleteWithReason {
-                        stage_id: current.id,
-                    };
-                    let reason_focused = action_index(&actions, reason_action) == Some(focus_index);
-                    row = row.child(
-                        action_button(
-                            "stage-reason-toggle",
-                            raw_id.saturating_add(2),
-                            "✎",
-                            reason_action,
-                            task_id,
-                            reason_focused,
-                            pending,
-                            false,
-                            theme,
-                            cx,
-                        )
-                        .w(px(28.0))
-                        .px_0(),
-                    );
-                }
-                panel = panel.child(row);
-            }
-            StageState::Done | StageState::Skipped => {}
         }
     } else {
         let any_done = task

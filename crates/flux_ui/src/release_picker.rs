@@ -27,7 +27,8 @@ impl WorkspaceView {
             .tasks
             .iter()
             .find(|task| task.id == task_id)
-            .map_or_else(CivilDate::today, |task| task.end_date);
+            .and_then(flux_core::Task::end_date)
+            .unwrap_or_else(CivilDate::today);
         self.clear_all_popovers();
         self.dismiss_inspector_transient_state(cx);
         self.set_single_selected_task(Some(task_id));
@@ -235,7 +236,17 @@ impl WorkspaceView {
             .as_ref()
             .map_or(0, |picker| picker.active_index);
         if let Some(release) = all.get(active_index) {
-            self.assign_task_release(task_id, Some(release.id), window, cx);
+            let currently_bound = self
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .is_some_and(|t| t.release_id == Some(release.id));
+            let next_release = if currently_bound {
+                None
+            } else {
+                Some(release.id)
+            };
+            self.assign_task_release(task_id, next_release, window, cx);
             return;
         }
         // No match: open inline create row prefilled with the typed query.
@@ -281,10 +292,42 @@ impl WorkspaceView {
         } else {
             "取消关联里程碑"
         };
+        let schedule = match release_id {
+            Some(rid) => self
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .filter(|t| t.is_backlog())
+                .map(|task| {
+                    let scope = Self::scope_for_task(task);
+                    let today = CivilDate::today();
+                    let start_date = self.calendar.snap_near_reference(today, today, scope);
+                    let release_date = self
+                        .project_releases
+                        .iter()
+                        .find(|r| r.id == rid)
+                        .and_then(|r| r.release_date);
+                    let end_date = release_date
+                        .filter(|&d| d >= start_date)
+                        .unwrap_or_else(|| self.calendar.shift_workdays(start_date, 4, scope))
+                        .max(start_date);
+                    flux_core::TaskSchedule::Scheduled {
+                        start_date,
+                        end_date,
+                    }
+                }),
+            None => self
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .filter(|t| t.status != flux_core::TaskStatus::Done)
+                .map(|_| flux_core::TaskSchedule::Backlog),
+        };
         self.queue_task_patch(
             task_id,
             TaskPatch {
                 release_id: Some(release_id),
+                schedule,
                 ..TaskPatch::default()
             },
             label,
@@ -373,6 +416,17 @@ impl WorkspaceView {
                             let _ = this.next_tasks_epoch();
                             if let Some(task) = this.tasks.iter_mut().find(|t| t.id == task_id) {
                                 task.release_id = Some(created.id);
+                                if task.is_backlog() {
+                                    let default_start = CivilDate::today();
+                                    let default_end = created
+                                        .release_date
+                                        .filter(|&d| d >= default_start)
+                                        .unwrap_or_else(|| default_start.add_days(4));
+                                    task.schedule = flux_core::TaskSchedule::Scheduled {
+                                        start_date: default_start,
+                                        end_date: default_end,
+                                    };
+                                }
                                 let after_task = task.clone();
                                 if let Some(before) = before_task {
                                     this.push_undo(
@@ -468,7 +522,8 @@ pub(crate) fn render_release_picker(
                     MouseButton::Left,
                     cx.listener(move |this, _event, window, cx| {
                         cx.stop_propagation();
-                        this.assign_task_release(task_id, Some(release_id), window, cx);
+                        let next_release = if is_selected { None } else { Some(release_id) };
+                        this.assign_task_release(task_id, next_release, window, cx);
                     }),
                 )
                 .child(

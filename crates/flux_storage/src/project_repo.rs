@@ -414,11 +414,24 @@ impl ProjectRepository {
                 return Err(StorageError::NotFound(format!("task {}", task_id.as_i64())));
             }
             let release = insert_release_in_tx(tx, project_id, &version, release_date, &notes)?;
+            let default_start = CivilDate::today();
+            let default_end = release
+                .release_date
+                .filter(|&d| d >= default_start)
+                .unwrap_or_else(|| default_start.add_days(4));
             tx.execute(
                 "UPDATE gantt_tasks
-                 SET release_id = ?1, updated_at = unixepoch()
-                 WHERE id = ?2",
-                params![release.id.as_i64(), task_id.as_i64()],
+                 SET release_id = ?1,
+                     start_date = COALESCE(start_date, ?2),
+                     end_date = COALESCE(end_date, ?3),
+                     updated_at = unixepoch()
+                 WHERE id = ?4",
+                params![
+                    release.id.as_i64(),
+                    default_start.format_iso(),
+                    default_end.format_iso(),
+                    task_id.as_i64()
+                ],
             )?;
             Ok(release)
         })
@@ -532,22 +545,30 @@ impl ProjectRepository {
         policy: &UnfinishedReleasePolicy,
     ) -> Result<PublishReleaseOutcome, StorageError> {
         self.db.with_transaction(|tx| {
-            let released_flag: Option<i64> = tx
+            let release_meta: Option<(i64, Option<String>)> = tx
                 .query_row(
-                    "SELECT released FROM project_releases WHERE id = ?1 AND project_id = ?2",
+                    "SELECT released, release_date FROM project_releases WHERE id = ?1 AND project_id = ?2",
                     params![release_id.as_i64(), project_id.as_i64()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            match released_flag {
+            match release_meta {
                 None => {
                     return Err(StorageError::NotFound(format!(
                         "release {}",
                         release_id.as_i64()
                     )));
                 }
-                Some(flag) if flag != 0 => {
-                    return Err(StorageError::InvalidData("该版本已发布".into()));
+                Some((flag, _)) if flag != 0 => {
+                    return Err(StorageError::InvalidData("该里程碑已上线".into()));
+                }
+                Some((_, Some(raw_date)))
+                    if CivilDate::parse_iso(&raw_date)
+                        .is_some_and(|date| date > CivilDate::today()) =>
+                {
+                    return Err(StorageError::InvalidData(
+                        "里程碑计划上线日期在未来，请先调整上线日期后再标记上线".into(),
+                    ));
                 }
                 Some(_) => {}
             }
@@ -595,6 +616,17 @@ impl ProjectRepository {
             };
             if !current.released {
                 return Ok(current);
+            }
+            let shipped_task_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM gantt_tasks
+                 WHERE project_id = ?1 AND release_id = ?2 AND status = 'done'",
+                params![project_id.as_i64(), release_id.as_i64()],
+                |row| row.get(0),
+            )?;
+            if shipped_task_count > 0 {
+                return Err(StorageError::InvalidData(
+                    "该里程碑已包含已上线任务，无法取消上线".into(),
+                ));
             }
             tx.execute(
                 "UPDATE project_releases
@@ -764,7 +796,7 @@ fn mark_release_tasks_shipped(
         "UPDATE gantt_tasks
          SET status = 'done',
              completed_at = ?1,
-             start_date = MIN(start_date, ?1),
+             start_date = CASE WHEN start_date IS NULL THEN NULL ELSE MIN(start_date, ?1) END,
              updated_at = ?2
          WHERE id = ?3",
     )?;
@@ -1204,6 +1236,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn releases_allow_same_day_enforce_unique_version_and_sync_current_version()
     -> Result<(), Box<dyn std::error::Error>> {
         let db = Database::open_in_memory()?;
@@ -1215,8 +1248,19 @@ mod tests {
             color_hex: PROJECT_COLORS[0],
             current_version: String::new(),
         })?;
-        let day_a = CivilDate::parse_iso("2026-12-20").ok_or("date")?;
-        let day_b = CivilDate::parse_iso("2026-12-25").ok_or("date")?;
+        let day_a = CivilDate::parse_iso("2026-06-20").ok_or("date")?;
+        let day_b = CivilDate::parse_iso("2026-06-25").ok_or("date")?;
+        let future_day = CivilDate::today().add_days(30);
+        let r_future = repo.create_release(project.id, "9.9.0", Some(future_day), "")?;
+        assert!(
+            repo.publish_release(
+                project.id,
+                r_future.id,
+                &super::UnfinishedReleasePolicy::KeepBound
+            )
+            .is_err()
+        );
+        repo.delete_release(project.id, r_future.id)?;
         let r1 = repo.create_release(project.id, "1.0.0", Some(day_a), "主版本")?;
         assert_eq!(r1.notes, "主版本");
         let r2 = repo.create_release(project.id, "1.1.0", Some(day_b), "")?;
@@ -1410,17 +1454,11 @@ mod tests {
             .ok_or("project")?;
         assert_eq!(proj.current_version, "v2.4");
 
-        // Unpublish reverts released=false and clears current_version without altering tasks.
-        let reverted = repo.unpublish_release(project.id, v1.id)?;
-        assert!(!reverted.released);
-        let proj_after = repo
-            .list()?
-            .into_iter()
-            .find(|p| p.id == project.id)
-            .ok_or("project")?;
-        assert_eq!(proj_after.current_version, "");
+        // PD-1B: unpublish is forbidden when the release contains shipped tasks.
+        assert!(repo.unpublish_release(project.id, v1.id).is_err());
 
-        // Publish v2.5 with Unbind clears release_id on unfinished tasks.
+        // Publish v2.5 with Unbind clears release_id on unfinished tasks; an empty
+        // published release (with no shipped tasks) may still be unpublished.
         let outcome2 =
             repo.publish_release(project.id, v2.id, &super::UnfinishedReleasePolicy::Unbind)?;
         assert!(outcome2.published.released);
@@ -1430,6 +1468,8 @@ mod tests {
             .find(|t| t.id == unfinished.id)
             .ok_or("task")?;
         assert_eq!(unbound.release_id, None);
+        let reverted_empty = repo.unpublish_release(project.id, v2.id)?;
+        assert!(!reverted_empty.released);
         Ok(())
     }
 }

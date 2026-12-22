@@ -1,7 +1,8 @@
 use super::date_picker::{DatePickerCellProps, render_date_picker_cell};
 use super::layout::{
     COLUMN_HEADERS, DragColumnPreview, DragGroupPreview, DragTaskPreview, GROUP_HEADER_HEIGHT,
-    GROUP_MARGIN_Y, H_SCROLLBAR_HEIGHT, H_SCROLLBAR_THUMB_HEIGHT, ROW_HEIGHT, group_box_height,
+    GROUP_MARGIN_Y, H_SCROLLBAR_HEIGHT, H_SCROLLBAR_THUMB_HEIGHT, ROW_HEIGHT, VisibleGroupRows,
+    group_box_height,
 };
 use super::stage_popover::render_stage_menu;
 use crate::Theme;
@@ -17,9 +18,37 @@ use gpui::{
 };
 use std::sync::Arc;
 
+/// Pre-indexed per-frame lookup tables shared across all visible table rows
+/// to eliminate per-row linear release scans and departed-member cloning.
+pub(super) struct TableRowLookup<'a> {
+    pub(super) releases_by_id:
+        std::collections::HashMap<flux_core::ProjectReleaseId, &'a flux_core::ProjectRelease>,
+    pub(super) departed_members: Vec<&'a str>,
+}
+
+impl<'a> TableRowLookup<'a> {
+    pub(super) fn new(view: &'a WorkspaceView) -> Self {
+        let releases_by_id = view
+            .project_releases
+            .iter()
+            .map(|release| (release.id, release))
+            .collect();
+        let departed_members = view
+            .project_members
+            .iter()
+            .filter(|member| member.status == flux_core::MemberStatus::Departed)
+            .map(|member| member.name.as_str())
+            .collect();
+        Self {
+            releases_by_id,
+            departed_members,
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_release_cell(
-    view: &WorkspaceView,
+    lookup: &TableRowLookup<'_>,
     task: &Task,
     width: f32,
     theme: Theme,
@@ -30,7 +59,7 @@ fn render_release_cell(
     let today = flux_core::CivilDate::today();
     let release = task
         .release_id
-        .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid));
+        .and_then(|rid| lookup.releases_by_id.get(&rid).copied());
 
     let badge: gpui::AnyElement = if let Some(rel) = release {
         if rel.released || task.status == flux_core::TaskStatus::Done {
@@ -332,11 +361,13 @@ pub(super) fn render_table_header_row(
         )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn render_table_group_box(
     view: &WorkspaceView,
+    lookup: &TableRowLookup<'_>,
     group: &TaskGroup,
     tasks: &[&Task],
+    group_rows: VisibleGroupRows,
     widths: [f32; 8],
     visible: [bool; 8],
     multi_drag_payload: Option<&DraggedTask>,
@@ -577,19 +608,36 @@ pub(super) fn render_table_group_box(
                 .bg(rail_color),
         )
         .child(header_bar)
-        .children(tasks.iter().enumerate().map(|(idx, task)| {
-            let is_last = idx + 1 == tasks.len();
-            render_task_table_row(
-                view,
-                task,
-                widths,
-                visible,
-                is_last,
-                multi_drag_payload,
-                theme,
-                cx,
+        .when(group_rows.top_spacer > 0.0, |el| {
+            el.child(div().w_full().h(px(group_rows.top_spacer)).flex_shrink_0())
+        })
+        .children(
+            tasks[group_rows.start..group_rows.end]
+                .iter()
+                .enumerate()
+                .map(|(rel_idx, task)| {
+                    let is_last = group_rows.start + rel_idx + 1 == tasks.len();
+                    render_task_table_row(
+                        view,
+                        lookup,
+                        task,
+                        widths,
+                        visible,
+                        is_last,
+                        multi_drag_payload,
+                        theme,
+                        cx,
+                    )
+                }),
+        )
+        .when(group_rows.bottom_spacer > 0.0, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .h(px(group_rows.bottom_spacer))
+                    .flex_shrink_0(),
             )
-        }))
+        })
         .child(
             div()
                 .absolute()
@@ -614,9 +662,10 @@ pub(super) fn render_table_group_box(
         )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn render_task_table_row(
     view: &WorkspaceView,
+    lookup: &TableRowLookup<'_>,
     task: &Task,
     widths: [f32; 8],
     visible: [bool; 8],
@@ -626,7 +675,9 @@ pub(super) fn render_task_table_row(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
     let task_id = task.id;
-    let task_start_date = task.start_date;
+    let task_start_date = task
+        .start_date()
+        .unwrap_or_else(flux_core::CivilDate::today);
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
 
     let title_text: SharedString = task.title.clone().into();
@@ -748,16 +799,18 @@ pub(super) fn render_task_table_row(
                         cx,
                     )
                     .into_any_element(),
-                    2 => render_assignees_cell(view, task, widths[2], theme, cx).into_any_element(),
+                    2 => {
+                        render_assignees_cell(lookup, task, widths[2], theme, cx).into_any_element()
+                    }
                     3 => render_stage_dropdown_cell(view, task, widths[3], theme, cx)
                         .into_any_element(),
-                    4 => render_release_cell(view, task, widths[4], theme, cx).into_any_element(),
+                    4 => render_release_cell(lookup, task, widths[4], theme, cx).into_any_element(),
                     5 => render_date_picker_cell(
                         view,
                         DatePickerCellProps {
                             task_id,
                             field: DateField::StartDate,
-                            selected_date: Some(task.start_date),
+                            selected_date: task.start_date(),
                             is_danger: false,
                             width: widths[5],
                             theme,
@@ -770,7 +823,7 @@ pub(super) fn render_task_table_row(
                         DatePickerCellProps {
                             task_id,
                             field: DateField::EndDate,
-                            selected_date: Some(task.end_date),
+                            selected_date: task.end_date(),
                             is_danger: false,
                             width: widths[6],
                             theme,
@@ -938,7 +991,7 @@ fn render_drag_handle(
         .hover(move |s| s.text_color(theme.text_primary))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 let cmd = event.modifiers.platform;
                 let shift = event.modifiers.shift;
@@ -949,6 +1002,7 @@ fn render_drag_handle(
                 {
                     this.click_task_row(task_id, false, false, cx);
                 }
+                window.focus(&this.focus_handle, cx);
             }),
         )
         .on_drag(drag_payload, |dragged, _, _, cx| {
@@ -989,7 +1043,7 @@ fn render_title_content(
     }
     let first_link = (width >= 96.0).then(|| links.first().cloned()).flatten();
     content_area
-        .cursor_pointer()
+        .cursor_text()
         .hover(move |s| s.bg(theme.surface_hover))
         .on_mouse_down(
             MouseButton::Left,
@@ -1002,6 +1056,7 @@ fn render_title_content(
                         event.modifiers.shift,
                         cx,
                     );
+                    window.focus(&this.focus_handle, cx);
                 } else {
                     this.begin_task_cell_edit(task_id, EditableField::Title, window, cx);
                 }
@@ -1296,7 +1351,7 @@ pub(super) fn render_task_links_popover(
 
 #[allow(clippy::too_many_lines)]
 fn render_assignees_cell(
-    view: &WorkspaceView,
+    lookup: &TableRowLookup<'_>,
     task: &Task,
     width: f32,
     theme: Theme,
@@ -1309,15 +1364,10 @@ fn render_assignees_cell(
     } else {
         format_assignees(&task.assignees).into()
     };
-    let departed: Vec<String> = view
-        .project_members
-        .iter()
-        .filter(|member| member.status == flux_core::MemberStatus::Departed)
-        .map(|member| member.name.clone())
-        .collect();
     let has_departed = task.status != flux_core::TaskStatus::Done
         && task.assignees.iter().any(|name| {
-            departed
+            lookup
+                .departed_members
                 .iter()
                 .any(|item| flux_core::member_name_eq(item, name))
         });
@@ -1649,12 +1699,6 @@ pub(super) fn render_active_quick_add_row(
                     this.begin_blank_row_edit(row_idx, window, cx);
                 }),
             )
-            .child(
-                div()
-                    .text_size(theme.font_px(12.0))
-                    .text_color(theme.text_muted.opacity(0.65))
-                    .child("+ 新建任务"),
-            )
     };
 
     let mut title_cell_opt = Some(title_cell);
@@ -1684,9 +1728,106 @@ pub(super) fn render_active_quick_add_row(
         )
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _event, window, cx| {
+            cx.listener(|this, _event, window, cx| {
                 cx.stop_propagation();
-                this.begin_blank_row_edit(row_idx, window, cx);
+                if this.active_cell_edit().is_some() {
+                    this.commit_cell_edit(cx);
+                }
+                if this.group_name_edit().is_some() {
+                    this.commit_group_name_edit(cx);
+                }
+                this.dismiss_overlays(cx);
+                window.focus(&this.focus_handle, cx);
+            }),
+        )
+        .children(
+            view.col_order
+                .into_iter()
+                .filter(|&col_idx| visible[col_idx])
+                .map(|col_idx| {
+                    if col_idx == 0 {
+                        title_cell_opt.take().map_or_else(
+                            || empty_cell(widths[0], theme).into_any_element(),
+                            IntoElement::into_any_element,
+                        )
+                    } else {
+                        empty_cell(widths[col_idx], theme).into_any_element()
+                    }
+                }),
+        )
+}
+
+/// Renders one of the two blank quick-add rows at the bottom of the expanded Backlog section.
+pub(super) fn render_backlog_quick_add_row(
+    view: &WorkspaceView,
+    row_idx: usize,
+    widths: [f32; 8],
+    visible: [bool; 8],
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Stateful<Div> {
+    let active_input = view.active_cell_edit().and_then(|edit| {
+        if edit.target == CellEditTarget::NewBacklogRowTitle(row_idx) {
+            Some(edit.input.clone())
+        } else {
+            None
+        }
+    });
+
+    let title_cell = div()
+        .id(("backlog-quick-add-title-cell", row_idx))
+        .w(px(widths[0]))
+        .h_full()
+        .px_1p5()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .border_r_1()
+        .border_color(theme.grid_line);
+
+    let title_cell = if let Some(input) = active_input {
+        title_cell
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(input)
+    } else {
+        title_cell
+            .cursor_text()
+            .hover(move |s| s.bg(theme.surface_hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.begin_backlog_row_edit(row_idx, window, cx);
+                }),
+            )
+    };
+
+    let mut title_cell_opt = Some(title_cell);
+    div()
+        .id(("backlog-quick-add-row", row_idx))
+        .h(px(ROW_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .border_b_1()
+        .border_color(theme.grid_line)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, window, cx| {
+                cx.stop_propagation();
+                if this.active_cell_edit().is_some() {
+                    this.commit_cell_edit(cx);
+                }
+                if this.group_name_edit().is_some() {
+                    this.commit_group_name_edit(cx);
+                }
+                this.dismiss_overlays(cx);
+                window.focus(&this.focus_handle, cx);
             }),
         )
         .children(
@@ -1713,7 +1854,7 @@ pub(super) fn render_blank_table_row(
     widths: [f32; 8],
     visible: [bool; 8],
     theme: Theme,
-    _cx: &mut Context<'_, WorkspaceView>,
+    cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
     div()
         .id(("blank-row", blank_idx))
@@ -1723,6 +1864,20 @@ pub(super) fn render_blank_table_row(
         .items_center()
         .border_b_1()
         .border_color(theme.grid_line)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, window, cx| {
+                cx.stop_propagation();
+                if this.active_cell_edit().is_some() {
+                    this.commit_cell_edit(cx);
+                }
+                if this.group_name_edit().is_some() {
+                    this.commit_group_name_edit(cx);
+                }
+                this.dismiss_overlays(cx);
+                window.focus(&this.focus_handle, cx);
+            }),
+        )
         .children(
             view.col_order
                 .into_iter()

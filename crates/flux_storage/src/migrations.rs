@@ -39,6 +39,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "migrations/020_workday_overrides_project_integrity.sql"
         )),
+        M::up(include_str!("migrations/021_task_backlog_schedule.sql")),
     ])
 }
 
@@ -110,6 +111,13 @@ fn backfill_release_driven_model(tx: &Transaction<'_>) -> HookResult {
                 .partition_point(|(release_date, _)| release_date.as_str() < date_iso.as_str());
             if let Some((_, release_id)) = project_releases.get(pos) {
                 bind_task.execute(rusqlite::params![release_id, task_id])?;
+            } else {
+                tracing::warn!(
+                    task_id,
+                    project_id,
+                    expected_launch_date = %date_iso,
+                    "migration 018: no matching project release found on or after legacy expected_launch_date"
+                );
             }
         }
     }

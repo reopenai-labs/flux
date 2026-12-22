@@ -650,6 +650,21 @@ pub fn validate_stage_timeline(
     Ok(())
 }
 
+/// Unified high-level task lifecycle projection derived from pipeline stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskLifecycle {
+    /// No non-skipped stage has started yet.
+    NotStarted,
+    /// Actively executing a pre-release delivery stage (`Design`..`Uat`).
+    ActiveStage(StageKey),
+    /// Waiting in handoff gap before the next pre-release stage begins.
+    WaitingForStage(StageKey),
+    /// All pre-release stages are finished/skipped; waiting for milestone release.
+    ReadyToShip,
+    /// Terminal shipped/completed state.
+    Shipped { completed_at: Option<CivilDate> },
+}
+
 impl Task {
     /// Returns the current stage: the first stage not yet completed or skipped.
     pub fn current_stage(&self) -> Option<&TaskStage> {
@@ -657,6 +672,45 @@ impl Task {
             .iter()
             .filter(|stage| !matches!(stage.state(), StageState::Done | StageState::Skipped))
             .min_by_key(|stage| stage.order_key())
+    }
+
+    /// Projects this task's stages into the unified [`TaskLifecycle`] state machine.
+    pub fn lifecycle(&self) -> TaskLifecycle {
+        if self.stages.is_empty() {
+            return if self.status == crate::TaskStatus::Done {
+                TaskLifecycle::Shipped {
+                    completed_at: self.completed_at,
+                }
+            } else {
+                TaskLifecycle::NotStarted
+            };
+        }
+        let Some(stage) = self.current_stage() else {
+            return TaskLifecycle::Shipped {
+                completed_at: self
+                    .completed_at
+                    .or_else(|| derive_completed_date(&self.stages)),
+            };
+        };
+        if stage.stage_key == StageKey::Release {
+            return TaskLifecycle::ReadyToShip;
+        }
+        match stage.state() {
+            StageState::InProgress => TaskLifecycle::ActiveStage(stage.stage_key),
+            StageState::Waiting => TaskLifecycle::WaitingForStage(stage.stage_key),
+            StageState::NotStarted => {
+                if self.has_previous_done(stage) {
+                    TaskLifecycle::WaitingForStage(stage.stage_key)
+                } else {
+                    TaskLifecycle::NotStarted
+                }
+            }
+            StageState::Done | StageState::Skipped => TaskLifecycle::Shipped {
+                completed_at: self
+                    .completed_at
+                    .or_else(|| derive_completed_date(&self.stages)),
+            },
+        }
     }
 
     /// Returns the next non-skipped stage after `current` in pipeline order.
@@ -706,31 +760,28 @@ impl Task {
         })
     }
 
-    /// Compact label describing the current stage/state for table cells.
+    /// Compact label describing the current stage/state for table cells,
+    /// hover cards, and inspector headers (unified via [`TaskLifecycle`]).
     pub fn stage_display_label(&self) -> String {
         if self.stages.is_empty() {
             return self.status.label().to_string();
         }
-        let Some(stage) = self.current_stage() else {
-            let release_completed = self.stages.iter().any(|candidate| {
-                candidate.stage_key == StageKey::Release && candidate.state() == StageState::Done
-            });
-            return if release_completed {
-                "已上线".to_string()
-            } else {
-                "已完成".to_string()
-            };
-        };
-        if stage.stage_key == StageKey::Release
-            && matches!(stage.state(), StageState::Waiting | StageState::NotStarted)
-        {
-            return "待上线".to_string();
-        }
-        match stage.state() {
-            StageState::Waiting => format!("等待{}", stage.stage_key.label()),
-            StageState::InProgress => format!("{}中", stage.stage_key.label()),
-            StageState::NotStarted => format!("待{}", stage.stage_key.label()),
-            StageState::Done | StageState::Skipped => stage.stage_key.label().to_string(),
+        match self.lifecycle() {
+            TaskLifecycle::NotStarted => "未开始".to_string(),
+            TaskLifecycle::ActiveStage(key) => format!("{}中", key.label()),
+            TaskLifecycle::WaitingForStage(key) => format!("等待{}", key.label()),
+            TaskLifecycle::ReadyToShip => "待上线".to_string(),
+            TaskLifecycle::Shipped { .. } => {
+                let release_completed = self.stages.iter().any(|candidate| {
+                    candidate.stage_key == StageKey::Release
+                        && candidate.state() == StageState::Done
+                });
+                if release_completed {
+                    "已上线".to_string()
+                } else {
+                    "已完成".to_string()
+                }
+            }
         }
     }
 }
@@ -777,8 +828,10 @@ mod tests {
             assignees: Vec::new(),
             release_id: None,
             completed_at: None,
-            start_date: CivilDate::from_epoch_days(0),
-            end_date: CivilDate::from_epoch_days(5),
+            schedule: crate::TaskSchedule::Scheduled {
+                start_date: CivilDate::from_epoch_days(0),
+                end_date: CivilDate::from_epoch_days(5),
+            },
             status: TaskStatus::Pending,
             sort_order: 0,
             group_id: None,
@@ -1012,7 +1065,7 @@ mod tests {
             })
             .collect();
         let task = base_task(stages, Vec::new());
-        assert_eq!(task.stage_display_label(), "待方案设计");
+        assert_eq!(task.stage_display_label(), "未开始");
 
         let mut done = base_task(
             StageKey::ALL

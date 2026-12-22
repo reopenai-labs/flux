@@ -15,8 +15,9 @@ pub use error::CoreError;
 pub use paths::AppPaths;
 pub use pipeline::{
     ExpectedDeliveryStatus, MilestoneKey, StageAction, StageId, StageKey, StageState,
-    TaskMilestone, TaskStage, UpdateStage, UpdateStagePlan, UpdateStageWait, date_from_unix,
-    derive_completed_date, now_unix_seconds, unix_day_start, validate_stage_timeline,
+    TaskLifecycle, TaskMilestone, TaskStage, UpdateStage, UpdateStagePlan, UpdateStageWait,
+    date_from_unix, derive_completed_date, now_unix_seconds, unix_day_start,
+    validate_stage_timeline,
 };
 pub use project::{
     MAX_RELEASE_NOTES_CHARS, MemberStatus, NewProject, PROJECT_COLORS, Project, ProjectId,
@@ -25,8 +26,8 @@ pub use project::{
 };
 pub use task::{
     COOLING_OFF_DAYS, FNV1A_64_OFFSET_BASIS, GROUP_COLORS, MAX_EXTERNAL_URL_LEN, MAX_TASK_LINKS,
-    NewTask, Task, TaskFieldSlice, TaskGroup, TaskGroupId, TaskId, TaskLifecycleTier, TaskLink,
-    TaskPatch, TaskPriority, TaskStatus, UrlError, derive_link_title, fnv1a_64, fnv1a_64_feed,
-    format_assignees, group_lifecycle_tier, member_name_eq, normalize_assignees, parse_assignees,
-    validate_external_url,
+    NewBacklogTask, NewTask, Task, TaskFieldSlice, TaskGroup, TaskGroupId, TaskId,
+    TaskLifecycleTier, TaskLink, TaskPatch, TaskPriority, TaskSchedule, TaskStatus, UrlError,
+    derive_link_title, fnv1a_64, fnv1a_64_feed, format_assignees, group_lifecycle_tier,
+    member_name_eq, normalize_assignees, parse_assignees, validate_external_url,
 };

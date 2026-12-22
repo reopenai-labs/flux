@@ -733,12 +733,15 @@ pub(super) fn render_timeline_hover_card(
                         .child(
                             div().flex_1().min_w_0().child(render_detail_field(
                                 "排期周期",
-                                format!(
-                                    "{} → {} ({}天)",
-                                    task.start_date.format_short(),
-                                    task.end_date.format_short(),
-                                    task.duration_workdays(calendar)
-                                )
+                                match task.scheduled_dates() {
+                                    Some((start, end)) => format!(
+                                        "{} → {} ({}天)",
+                                        start.format_short(),
+                                        end.format_short(),
+                                        task.duration_workdays(calendar)
+                                    ),
+                                    None => "需求池（未排期）".to_string(),
+                                }
                                 .into(),
                                 theme.text_primary,
                                 theme,

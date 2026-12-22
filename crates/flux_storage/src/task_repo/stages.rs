@@ -371,6 +371,11 @@ fn apply_start(
 ) -> Result<(), StorageError> {
     let stages = query_stages_for_task(conn, task_id)?;
     let stage = require_current_stage(&stages, stage_id)?;
+    if stage.stage_key == StageKey::Release {
+        return Err(StorageError::InvalidData(
+            "上线阶段由所属里程碑统一触发，请绑定里程碑并标记上线".into(),
+        ));
+    }
     if !matches!(stage.state(), StageState::NotStarted | StageState::Waiting) {
         return Err(StorageError::InvalidData(format!(
             "stage {} can only be started from NotStarted or Waiting",
@@ -459,6 +464,15 @@ fn apply_complete_and_start(
             next_stage_id.as_i64()
         )));
     }
+    if next.stage_key == StageKey::Release {
+        conn.execute(
+            "UPDATE task_stages
+             SET completed_at = MAX(COALESCE(started_at, ?1), ?1)
+             WHERE id = ?2 AND task_id = ?3",
+            params![now, stage.id.as_i64(), task_id.as_i64()],
+        )?;
+        return Ok(());
+    }
     let effective_completed = stage.started_at.map_or(now, |started| started.max(now));
     conn.execute(
         "UPDATE task_stages
@@ -525,7 +539,7 @@ fn apply_jump_to(
             mark_stage_skipped(conn, task_id, stage.id)?;
         }
     }
-    if start_immediately {
+    if start_immediately && target.stage_key != StageKey::Release {
         conn.execute(
             "UPDATE task_stages SET started_at = ?1 WHERE id = ?2 AND task_id = ?3",
             params![effective_start, target.id.as_i64(), task_id.as_i64()],
@@ -715,9 +729,10 @@ fn extend_task_start_date(
         .query_row(
             "SELECT start_date FROM gantt_tasks WHERE id = ?1",
             params![task_id.as_i64()],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(0),
         )
-        .optional()?;
+        .optional()?
+        .flatten();
     let Some(start_raw) = start_raw else {
         return Ok(());
     };
@@ -795,11 +810,13 @@ pub(crate) fn backfill_stage_invariants(conn: &Connection) -> Result<(), Storage
                     params![status.as_str(), derived, task_id.as_i64()],
                 )?;
             } else {
+                let today_iso = flux_core::CivilDate::today().format_iso();
                 conn.execute(
                     "UPDATE gantt_tasks
-                     SET status = ?1
-                     WHERE id = ?2 AND status <> ?1",
-                    params![status.as_str(), task_id.as_i64()],
+                     SET status = ?1,
+                         completed_at = COALESCE(completed_at, ?2)
+                     WHERE id = ?3 AND (status <> ?1 OR completed_at IS NULL)",
+                    params![status.as_str(), today_iso, task_id.as_i64()],
                 )?;
             }
         } else {

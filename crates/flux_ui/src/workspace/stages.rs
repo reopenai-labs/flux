@@ -867,6 +867,49 @@ impl WorkspaceView {
         }
     }
 
+    fn push_current_stage_popover_actions(
+        task: &Task,
+        current: &flux_core::TaskStage,
+        actions: &mut Vec<StagePopoverAction>,
+    ) {
+        if current.stage_key == flux_core::StageKey::Release {
+            if task.release_id.is_none() {
+                actions.push(StagePopoverAction::BindRelease);
+            }
+            return;
+        }
+        match current.state() {
+            StageState::NotStarted | StageState::Waiting => {
+                actions.push(StagePopoverAction::Start {
+                    stage_id: current.id,
+                });
+                if task.next_unskipped_stage(current).is_some() {
+                    actions.push(StagePopoverAction::Skip {
+                        stage_id: current.id,
+                    });
+                }
+            }
+            StageState::InProgress => {
+                actions.push(StagePopoverAction::Complete {
+                    stage_id: current.id,
+                });
+                if let Some(next) = task.next_unskipped_stage(current)
+                    && next.stage_key != flux_core::StageKey::Release
+                    && matches!(next.state(), StageState::NotStarted | StageState::Waiting)
+                {
+                    actions.push(StagePopoverAction::CompleteAndStart {
+                        stage_id: current.id,
+                        next_stage_id: next.id,
+                    });
+                    actions.push(StagePopoverAction::CompleteWithReason {
+                        stage_id: current.id,
+                    });
+                }
+            }
+            StageState::Done | StageState::Skipped => {}
+        }
+    }
+
     pub(crate) fn stage_popover_actions(task: &Task) -> Vec<StagePopoverAction> {
         let mut actions = Vec::new();
         if task.stages.is_empty() {
@@ -877,35 +920,7 @@ impl WorkspaceView {
         stages.sort_by_key(|stage| (stage.sort_order, stage.id.as_i64()));
         let current = task.current_stage();
         if let Some(current) = current {
-            match current.state() {
-                StageState::NotStarted | StageState::Waiting => {
-                    actions.push(StagePopoverAction::Start {
-                        stage_id: current.id,
-                    });
-                    if task.next_unskipped_stage(current).is_some() {
-                        actions.push(StagePopoverAction::Skip {
-                            stage_id: current.id,
-                        });
-                    }
-                }
-                StageState::InProgress => {
-                    actions.push(StagePopoverAction::Complete {
-                        stage_id: current.id,
-                    });
-                    if let Some(next) = task.next_unskipped_stage(current)
-                        && matches!(next.state(), StageState::NotStarted | StageState::Waiting)
-                    {
-                        actions.push(StagePopoverAction::CompleteAndStart {
-                            stage_id: current.id,
-                            next_stage_id: next.id,
-                        });
-                        actions.push(StagePopoverAction::CompleteWithReason {
-                            stage_id: current.id,
-                        });
-                    }
-                }
-                StageState::Done | StageState::Skipped => {}
-            }
+            Self::push_current_stage_popover_actions(task, current, &mut actions);
         }
         let current_key = current.map(|stage| (stage.sort_order, stage.id.as_i64()));
         let current_in_progress =
@@ -981,6 +996,13 @@ impl WorkspaceView {
             StagePopoverAction::Initialize => {
                 window.focus(&self.focus_handle, cx);
                 self.initialize_task_pipeline(task_id, cx);
+            }
+            StagePopoverAction::BindRelease => {
+                let anchor = self
+                    .active_dropdown()
+                    .map_or_else(gpui::Point::default, |d| d.position);
+                self.close_stage_popover(window, cx);
+                self.open_release_picker(task_id, anchor, window, cx);
             }
             StagePopoverAction::Start { stage_id } => {
                 self.close_stage_popover(window, cx);

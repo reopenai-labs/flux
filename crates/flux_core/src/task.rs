@@ -394,6 +394,58 @@ pub fn derive_link_title(raw: &str) -> String {
         .to_string()
 }
 
+/// Scheduling state of a task: either unscheduled in the Backlog (需求池)
+/// or scheduled with an inclusive `[start_date, end_date]` range on the Gantt chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskSchedule {
+    /// Unscheduled task residing in the project's Backlog (需求池).
+    Backlog,
+    /// Scheduled task placed on the Gantt timeline.
+    Scheduled {
+        start_date: CivilDate,
+        end_date: CivilDate,
+    },
+}
+
+impl TaskSchedule {
+    /// Returns `true` when the task is in the Backlog (no start/end dates).
+    pub const fn is_backlog(self) -> bool {
+        matches!(self, Self::Backlog)
+    }
+
+    /// Returns `true` when the task has scheduled start/end dates.
+    pub const fn is_scheduled(self) -> bool {
+        matches!(self, Self::Scheduled { .. })
+    }
+
+    /// Returns the inclusive `(start_date, end_date)` pair when scheduled.
+    pub const fn dates(self) -> Option<(CivilDate, CivilDate)> {
+        match self {
+            Self::Backlog => None,
+            Self::Scheduled {
+                start_date,
+                end_date,
+            } => Some((start_date, end_date)),
+        }
+    }
+
+    /// Returns the scheduled start date, if any.
+    pub const fn start_date(self) -> Option<CivilDate> {
+        match self {
+            Self::Backlog => None,
+            Self::Scheduled { start_date, .. } => Some(start_date),
+        }
+    }
+
+    /// Returns the scheduled end date, if any.
+    pub const fn end_date(self) -> Option<CivilDate> {
+        match self {
+            Self::Backlog => None,
+            Self::Scheduled { end_date, .. } => Some(end_date),
+        }
+    }
+}
+
 /// Field-level patch for an existing task, used by the serialized task write queue.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TaskPatch {
@@ -401,6 +453,8 @@ pub struct TaskPatch {
     pub priority: Option<TaskPriority>,
     pub assignees: Option<Vec<String>>,
     pub release_id: Option<Option<ProjectReleaseId>>,
+    /// Atomic transition between `Backlog` and `Scheduled { start_date, end_date }`.
+    pub schedule: Option<TaskSchedule>,
     pub start_date: Option<CivilDate>,
     pub end_date: Option<CivilDate>,
     pub description: Option<String>,
@@ -413,8 +467,7 @@ pub struct TaskFieldSlice {
     pub task_id: TaskId,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    pub start_date: CivilDate,
-    pub end_date: CivilDate,
+    pub schedule: TaskSchedule,
     pub release_id: Option<ProjectReleaseId>,
     pub stage_planned_ends: Vec<(StageId, Option<CivilDate>)>,
 }
@@ -426,8 +479,7 @@ impl TaskFieldSlice {
             task_id: task.id,
             priority: task.priority,
             assignees: task.assignees.clone(),
-            start_date: task.start_date,
-            end_date: task.end_date,
+            schedule: task.schedule,
             release_id: task.release_id,
             stage_planned_ends: task
                 .stages
@@ -438,7 +490,7 @@ impl TaskFieldSlice {
     }
 }
 
-/// A scheduled task bar displayed on a project's Gantt chart.
+/// A task belonging to a project (either scheduled on the Gantt chart or in the Backlog).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -446,12 +498,12 @@ pub struct Task {
     pub title: String,
     pub priority: TaskPriority,
     pub assignees: Vec<String>,
-    /// Assigned project release version (`None` means unassigned / backlog).
+    /// Assigned project release version (`None` means unassigned).
     pub release_id: Option<ProjectReleaseId>,
     /// Calendar date when the task entered `TaskStatus::Done` (cleared if reopened).
     pub completed_at: Option<CivilDate>,
-    pub start_date: CivilDate,
-    pub end_date: CivilDate,
+    /// Scheduling state (`Backlog` or `Scheduled { start_date, end_date }`).
+    pub schedule: TaskSchedule,
     pub status: TaskStatus,
     pub sort_order: i64,
     pub group_id: Option<TaskGroupId>,
@@ -468,25 +520,61 @@ pub struct Task {
 }
 
 impl Task {
+    /// Returns `true` when this task has unscheduled (`Backlog`) dates.
+    pub const fn is_backlog(&self) -> bool {
+        self.schedule.is_backlog()
+    }
+
+    /// Returns `true` when this task belongs to the Backlog (需求池):
+    /// either unscheduled (`TaskSchedule::Backlog`) or unbound to any milestone
+    /// (`release_id.is_none()`) while unfinished.
+    pub const fn is_in_backlog(&self) -> bool {
+        self.schedule.is_backlog()
+            || (self.release_id.is_none() && !matches!(self.status, TaskStatus::Done))
+    }
+
+    /// Returns `true` when this task is scheduled on the Gantt chart.
+    pub const fn is_scheduled(&self) -> bool {
+        self.schedule.is_scheduled()
+    }
+
+    /// Returns `(start_date, end_date)` if this task is scheduled.
+    pub const fn scheduled_dates(&self) -> Option<(CivilDate, CivilDate)> {
+        self.schedule.dates()
+    }
+
+    /// Returns the scheduled start date, if any.
+    pub const fn start_date(&self) -> Option<CivilDate> {
+        self.schedule.start_date()
+    }
+
+    /// Returns the scheduled end date, if any.
+    pub const fn end_date(&self) -> Option<CivilDate> {
+        self.schedule.end_date()
+    }
+
     /// Inclusive duration in effective workdays, resolved through the shared
     /// [`crate::WorkCalendar`] (weekends, holidays and declared overtime days).
     ///
-    /// Both `start_date` and `end_date` are included, so a task starting and
-    /// ending on the same workday spans one workday.
+    /// Returns `0` for unscheduled backlog tasks.
     pub fn duration_workdays(&self, calendar: &crate::WorkCalendar) -> i64 {
-        let end = self.end_date.max(self.start_date);
+        let Some((start, end)) = self.schedule.dates() else {
+            return 0;
+        };
+        let end = end.max(start);
         let scope = crate::WorkScope::task(self.project_id, self.id);
-        calendar.workdays_inclusive(self.start_date, end, scope)
+        calendar.workdays_inclusive(start, end, scope)
     }
 
-    /// Returns the number of calendar days by which an unfinished task's schedule
-    /// exceeds its assigned release date, or `None` when on time / done / undated.
+    /// Returns the number of calendar days by which an unfinished scheduled task's
+    /// schedule exceeds its assigned release date, or `None` when on time / done / undated / backlog.
     pub fn release_overdue_days(&self, release_date: Option<CivilDate>) -> Option<i64> {
         if self.status == TaskStatus::Done {
             return None;
         }
+        let (_, end_date) = self.schedule.dates()?;
         let date = release_date?;
-        let overdue = date.days_between(self.end_date);
+        let overdue = date.days_between(end_date);
         (overdue > 0).then_some(overdue)
     }
 
@@ -511,7 +599,10 @@ impl Task {
         }) {
             return TaskLifecycleTier::Historical;
         }
-        let completed = self.completed_at.unwrap_or(self.end_date);
+        let completed = self
+            .completed_at
+            .or_else(|| self.schedule.end_date())
+            .unwrap_or(today);
         if completed.days_between(today) >= COOLING_OFF_DAYS {
             TaskLifecycleTier::Historical
         } else {
@@ -559,7 +650,7 @@ pub fn group_lifecycle_tier(
     }
 }
 
-/// Payload for creating a new Gantt task.
+/// Payload for creating a new scheduled Gantt task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
     pub project_id: ProjectId,
@@ -570,6 +661,16 @@ pub struct NewTask {
     pub start_date: CivilDate,
     pub end_date: CivilDate,
     pub status: TaskStatus,
+}
+
+/// Payload for creating an unscheduled Backlog (需求池) task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBacklogTask {
+    pub project_id: ProjectId,
+    pub title: String,
+    pub priority: TaskPriority,
+    pub assignees: Vec<String>,
+    pub release_id: Option<ProjectReleaseId>,
 }
 
 #[cfg(test)]
@@ -724,8 +825,10 @@ mod tests {
                 assignees: Vec::new(),
                 release_id: rid.map(ProjectReleaseId),
                 completed_at,
-                start_date: today.add_days(-10),
-                end_date: today.add_days(-2),
+                schedule: crate::TaskSchedule::Scheduled {
+                    start_date: today.add_days(-10),
+                    end_date: today.add_days(-2),
+                },
                 status,
                 sort_order: id,
                 group_id: None,

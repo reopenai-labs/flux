@@ -3,15 +3,21 @@ use super::layout::{
     timeline_date_at_x,
 };
 use crate::workspace::WorkspaceView;
-use flux_core::{CivilDate, StageState, Task};
+use flux_core::{CivilDate, ProjectRelease, StageKey, StageState, Task, TaskLifecycle};
 use gpui::{
     Context, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, div, prelude::*, px,
 };
 use std::rc::Rc;
 
-pub(super) fn compute_pipeline_bar_bounds(task: &Task, today: CivilDate) -> (CivilDate, CivilDate) {
-    let mut start = task.start_date;
-    let mut end = task.end_date.max(task.start_date);
+pub(super) fn compute_pipeline_bar_bounds(
+    task: &Task,
+    today: CivilDate,
+    bound_release: Option<&ProjectRelease>,
+) -> (CivilDate, CivilDate) {
+    let (mut start, mut end) = task
+        .scheduled_dates()
+        .map_or((today, today), |(s, e)| (s, e.max(s)));
+    let is_ready_to_ship = task.lifecycle() == TaskLifecycle::ReadyToShip;
     for stage in &task.stages {
         if stage.skipped {
             continue;
@@ -22,6 +28,11 @@ pub(super) fn compute_pipeline_bar_bounds(task: &Task, today: CivilDate) -> (Civ
             // to the previous stage's completion day.
             let wait_end = if let Some(started) = stage.started_date() {
                 started.add_days(-1)
+            } else if stage.stage_key == StageKey::Release
+                && is_ready_to_ship
+                && let Some(rel_date) = bound_release.and_then(|release| release.release_date)
+            {
+                rel_date.max(today)
             } else if stage.state() == StageState::Waiting {
                 today
             } else {
@@ -117,6 +128,7 @@ pub(super) fn build_pipeline_fills(
     bar_start: CivilDate,
     bar_left: f32,
     visible_left: f32,
+    bound_release: Option<&ProjectRelease>,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Vec<Stateful<Div>> {
     let TimelineRenderCtx {
@@ -144,11 +156,25 @@ pub(super) fn build_pipeline_fills(
             // Waiting starts the day after the previous stage completed and
             // ends the day before this stage started (or through today while waiting).
             let wait_start = ready.add_days(1);
+            let is_ready_to_ship_wait = stage.stage_key == StageKey::Release
+                && stage.started_date().is_none()
+                && task.lifecycle() == TaskLifecycle::ReadyToShip;
             // Geometry stays calendar-continuous across weekends; the label
-            // reports workdays only.
-            let calendar_days = stage.wait_calendar_days(today);
+            // reports workdays only (or milestone version for ReadyToShip).
+            let calendar_days = if is_ready_to_ship_wait
+                && let Some(rel_date) = bound_release.and_then(|release| release.release_date)
+            {
+                let target_end = rel_date.max(today);
+                if target_end >= wait_start {
+                    wait_start.days_between(target_end) + 1
+                } else {
+                    0
+                }
+            } else {
+                stage.wait_calendar_days(today)
+            };
             let workdays = stage.wait_workdays(today, calendar, task.project_id);
-            let rest_only = workdays <= 0;
+            let rest_only = !is_ready_to_ship_wait && workdays <= 0;
             if calendar_days > 0 {
                 let left = f32_from_i64(bar_start.days_between(wait_start)) * day_width
                     + GANTT_BAR_PADDING_X
@@ -160,18 +186,30 @@ pub(super) fn build_pipeline_fills(
                 let clipped_left = (visible_left - seg_abs_left).max(0.0);
                 let clipped_right = (seg_abs_left + width - visible_right).max(0.0);
                 let visible_width = (width - clipped_left - clipped_right).max(0.0);
-                let (wait_label, is_compact_wait): (Option<String>, bool) = if workdays <= 0 {
-                    (None, true)
-                } else if visible_width >= 64.0 {
-                    (Some(format!("等待{workdays}天")), false)
-                } else if visible_width >= 40.0 {
-                    (
-                        Some(format!("等{workdays}天")),
-                        clipped_left == 0.0 && clipped_right == 0.0,
-                    )
-                } else {
-                    (None, true)
-                };
+                let (wait_label, is_compact_wait): (Option<String>, bool) =
+                    if is_ready_to_ship_wait && let Some(release) = bound_release {
+                        if visible_width >= 88.0 {
+                            (Some(format!("待上线 · 等 {}", release.version)), false)
+                        } else if visible_width >= 48.0 {
+                            (
+                                Some(format!("等 {}", release.version)),
+                                clipped_left == 0.0 && clipped_right == 0.0,
+                            )
+                        } else {
+                            (None, true)
+                        }
+                    } else if workdays <= 0 {
+                        (None, true)
+                    } else if visible_width >= 64.0 {
+                        (Some(format!("等待{workdays}天")), false)
+                    } else if visible_width >= 40.0 {
+                        (
+                            Some(format!("等{workdays}天")),
+                            clipped_left == 0.0 && clipped_right == 0.0,
+                        )
+                    } else {
+                        (None, true)
+                    };
                 let stage_id = stage.id;
                 let fill_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
                 let origin_cell = Rc::clone(origin_x);
@@ -361,7 +399,7 @@ pub(super) fn build_pipeline_fills(
                 let label: SharedString = if is_active && visible_width >= 46.0 {
                     format!("{}中", stage.stage_key.label()).into()
                 } else {
-                    stage.stage_key.label().to_string().into()
+                    SharedString::new_static(stage.stage_key.label())
                 };
                 let label_wrap = div()
                     .absolute()

@@ -30,8 +30,6 @@ pub(super) const HEADER_HEIGHT: f32 = 46.0;
 
 pub(crate) const ROW_HEIGHT: f32 = 40.0;
 
-pub(crate) const HISTORY_DIVIDER_HEIGHT: f32 = 26.0;
-
 pub(crate) const HISTORY_RELEASE_HEADER_HEIGHT: f32 = 26.0;
 
 pub(super) const HISTORY_ANCHOR_BAR_HEIGHT: f32 = 32.0;
@@ -175,10 +173,6 @@ pub(crate) enum VisualBlock<'a> {
         group: &'a TaskGroup,
         tasks: Vec<&'a Task>,
     },
-    /// Light divider separating active/cooling-off work from historical tasks in viewport.
-    HistoryDivider {
-        count: usize,
-    },
     /// Lightweight release chapter header grouping historical tasks by release version.
     HistoryReleaseHeader {
         release_id: Option<ProjectReleaseId>,
@@ -186,7 +180,7 @@ pub(crate) enum VisualBlock<'a> {
         release_date: Option<CivilDate>,
         count: usize,
     },
-    /// Blank quick-add task row anchored at the end of the active iteration section (UX-5).
+    /// Blank quick-add task row anchored at the end of the active iteration section.
     ActiveQuickAddRow(usize),
 }
 
@@ -242,7 +236,6 @@ pub(super) fn visual_block_outer_height(block: &VisualBlock<'_>) -> f32 {
     match block {
         VisualBlock::Solo(_) | VisualBlock::ActiveQuickAddRow(_) => ROW_HEIGHT,
         VisualBlock::Group { tasks, .. } => group_box_height(tasks.len()) + GROUP_MARGIN_Y * 2.0,
-        VisualBlock::HistoryDivider { .. } => HISTORY_DIVIDER_HEIGHT,
         VisualBlock::HistoryReleaseHeader { .. } => HISTORY_RELEASE_HEADER_HEIGHT,
     }
 }
@@ -269,9 +262,6 @@ pub(crate) enum CachedVisualBlock {
         group_idx: usize,
         task_indices: Vec<usize>,
     },
-    HistoryDivider {
-        count: usize,
-    },
     HistoryReleaseHeader {
         release_id: Option<ProjectReleaseId>,
         version: SharedString,
@@ -285,25 +275,9 @@ pub(crate) enum CachedVisualBlock {
 pub(crate) struct CachedViewportPartition {
     pub(crate) key: PartitionCacheKey,
     pub(crate) blocks: Vec<CachedVisualBlock>,
+    pub(crate) prefix_heights: Vec<f32>,
     pub(crate) active_task_count: usize,
     pub(crate) collapse_active_to_sticky_bar: bool,
-}
-
-/// Computes a fast deterministic fingerprint over project releases for partition cache invalidation.
-pub(crate) fn hash_releases_for_cache(releases: &[ProjectRelease]) -> u64 {
-    let mut hash = flux_core::FNV1A_64_OFFSET_BASIS;
-    for release in releases {
-        hash = flux_core::fnv1a_64_feed(hash, &release.id.as_i64().to_le_bytes());
-        hash = flux_core::fnv1a_64_feed(hash, release.version.as_bytes());
-        hash = flux_core::fnv1a_64_feed(hash, &[u8::from(release.released)]);
-        hash = flux_core::fnv1a_64_feed(hash, release.notes.as_bytes());
-        if let Some(date) = release.release_date {
-            hash = flux_core::fnv1a_64_feed(hash, &date.to_epoch_days().to_le_bytes());
-        } else {
-            hash = flux_core::fnv1a_64_feed(hash, &[0xff]);
-        }
-    }
-    hash
 }
 
 impl CachedViewportPartition {
@@ -342,9 +316,6 @@ impl CachedViewportPartition {
                         task_indices,
                     })
                 }
-                VisualBlock::HistoryDivider { count } => {
-                    Some(CachedVisualBlock::HistoryDivider { count: *count })
-                }
                 VisualBlock::HistoryReleaseHeader {
                     release_id,
                     version,
@@ -361,9 +332,11 @@ impl CachedViewportPartition {
                 }
             })
             .collect();
+        let prefix_heights = build_block_prefix_heights(&partition.blocks);
         Self {
             key,
             blocks,
+            prefix_heights,
             active_task_count: partition.active_task_count,
             collapse_active_to_sticky_bar: partition.collapse_active_to_sticky_bar,
         }
@@ -390,9 +363,6 @@ impl CachedViewportPartition {
                         .filter_map(|&idx| visible_tasks.get(idx).copied())
                         .collect();
                     (!tasks.is_empty()).then_some(VisualBlock::Group { group, tasks })
-                }
-                CachedVisualBlock::HistoryDivider { count } => {
-                    Some(VisualBlock::HistoryDivider { count: *count })
                 }
                 CachedVisualBlock::HistoryReleaseHeader {
                     release_id,
@@ -424,42 +394,51 @@ pub(crate) struct ViewportPartition<'a> {
 
 fn block_date_span(block: &VisualBlock<'_>) -> Option<(CivilDate, CivilDate)> {
     match block {
-        VisualBlock::Solo(task) => Some((task.start_date, task.end_date.max(task.start_date))),
+        VisualBlock::Solo(task) => task
+            .scheduled_dates()
+            .map(|(start, end)| (start, end.max(start))),
         VisualBlock::Group { tasks, .. } => {
-            let min_start = tasks.iter().map(|t| t.start_date).min()?;
-            let max_end = tasks.iter().map(|t| t.end_date.max(t.start_date)).max()?;
+            let min_start = tasks.iter().filter_map(|t| t.start_date()).min()?;
+            let max_end = tasks
+                .iter()
+                .filter_map(|t| t.scheduled_dates().map(|(s, e)| e.max(s)))
+                .max()?;
             Some((min_start, max_end))
         }
-        VisualBlock::HistoryDivider { .. }
-        | VisualBlock::HistoryReleaseHeader { .. }
-        | VisualBlock::ActiveQuickAddRow(_) => None,
+        VisualBlock::HistoryReleaseHeader { .. } | VisualBlock::ActiveQuickAddRow(_) => None,
     }
 }
 
 fn block_primary_release_id(
     block: &VisualBlock<'_>,
-    release_dates: &std::collections::HashMap<flux_core::ProjectReleaseId, Option<CivilDate>>,
+    release_map: &std::collections::HashMap<flux_core::ProjectReleaseId, &ProjectRelease>,
 ) -> Option<ProjectReleaseId> {
     match block {
         VisualBlock::Solo(task) => task.release_id,
-        VisualBlock::Group { tasks, .. } => tasks
-            .iter()
-            .filter_map(|t| t.release_id)
-            .max_by_key(|rid| (release_dates.get(rid).copied().flatten(), rid.as_i64())),
-        VisualBlock::HistoryDivider { .. }
-        | VisualBlock::HistoryReleaseHeader { .. }
-        | VisualBlock::ActiveQuickAddRow(_) => None,
+        VisualBlock::Group { tasks, .. } => {
+            tasks.iter().filter_map(|t| t.release_id).max_by_key(|rid| {
+                (
+                    release_map.get(rid).and_then(|r| r.release_date),
+                    rid.as_i64(),
+                )
+            })
+        }
+        VisualBlock::HistoryReleaseHeader { .. } | VisualBlock::ActiveQuickAddRow(_) => None,
+    }
+}
+
+fn push_block_task_ids(block: &VisualBlock<'_>, out: &mut Vec<TaskId>) {
+    match block {
+        VisualBlock::Solo(task) => out.push(task.id),
+        VisualBlock::Group { tasks, .. } => out.extend(tasks.iter().map(|t| t.id)),
+        VisualBlock::HistoryReleaseHeader { .. } | VisualBlock::ActiveQuickAddRow(_) => {}
     }
 }
 
 fn block_task_ids(block: &VisualBlock<'_>) -> Vec<TaskId> {
-    match block {
-        VisualBlock::Solo(task) => vec![task.id],
-        VisualBlock::Group { tasks, .. } => tasks.iter().map(|t| t.id).collect(),
-        VisualBlock::HistoryDivider { .. }
-        | VisualBlock::HistoryReleaseHeader { .. }
-        | VisualBlock::ActiveQuickAddRow(_) => Vec::new(),
-    }
+    let mut out = Vec::new();
+    push_block_task_ids(block, &mut out);
+    out
 }
 
 fn block_is_historical(
@@ -483,15 +462,12 @@ fn block_is_historical(
             }
             group_lifecycle_tier(tasks, releases, today) == TaskLifecycleTier::Historical
         }
-        VisualBlock::HistoryDivider { .. }
-        | VisualBlock::HistoryReleaseHeader { .. }
-        | VisualBlock::ActiveQuickAddRow(_) => false,
+        VisualBlock::HistoryReleaseHeader { .. } | VisualBlock::ActiveQuickAddRow(_) => false,
     }
 }
 
 struct GroupedHistory<'a> {
     blocks: Vec<VisualBlock<'a>>,
-    total_task_count: usize,
     in_buffer_ids: HashSet<TaskId>,
     evict_keep_ids: HashSet<TaskId>,
 }
@@ -511,12 +487,9 @@ fn group_visible_history_by_release<'a>(
 
     let release_map: HashMap<ProjectReleaseId, &ProjectRelease> =
         releases.iter().map(|r| (r.id, r)).collect();
-    let release_date_map: HashMap<ProjectReleaseId, Option<CivilDate>> =
-        releases.iter().map(|r| (r.id, r.release_date)).collect();
 
     let mut in_buffer_ids = HashSet::new();
     let mut evict_keep_ids = HashSet::new();
-    let mut total_task_count = 0usize;
 
     // Step 1: Aggregate release-bound historical blocks by primary_release_id so
     // each release milestone activates/evicts atomically as a whole (UX-1 & UX-2),
@@ -526,16 +499,17 @@ fn group_visible_history_by_release<'a>(
     let mut unbound_blocks: Vec<VisualBlock<'a>> = Vec::new();
 
     for block in historical_blocks {
-        let rid = block_primary_release_id(&block, &release_date_map)
+        let rid = block_primary_release_id(&block, &release_map)
             .filter(|id| release_map.contains_key(id));
         if let Some(rid) = rid {
-            let ids = block_task_ids(&block);
             if let Some(&idx) = release_group_index.get(&rid) {
+                push_block_task_ids(&block, &mut release_groups[idx].2);
                 release_groups[idx].1.push(block);
-                release_groups[idx].2.extend(ids);
             } else {
                 let idx = release_groups.len();
                 release_group_index.insert(rid, idx);
+                let mut ids = Vec::new();
+                push_block_task_ids(&block, &mut ids);
                 release_groups.push((rid, vec![block], ids));
             }
         } else {
@@ -568,7 +542,6 @@ fn group_visible_history_by_release<'a>(
         let retained = in_evict && all_ids.iter().any(|id| retained_history_ids.contains(id));
         if in_buf || retained {
             let count = all_ids.len();
-            total_task_count += count;
             release_buckets.push((Some(rid), group_blocks, count));
         }
     }
@@ -591,7 +564,6 @@ fn group_visible_history_by_release<'a>(
         let retained = in_evict && ids.iter().any(|id| retained_history_ids.contains(id));
         if in_buf || retained {
             let count = ids.len();
-            total_task_count += count;
             visible_unbound_count += count;
             visible_unbound.push(block);
         }
@@ -630,7 +602,6 @@ fn group_visible_history_by_release<'a>(
 
     GroupedHistory {
         blocks,
-        total_task_count,
         in_buffer_ids,
         evict_keep_ids,
     }
@@ -663,9 +634,7 @@ pub(crate) fn partition_viewport_blocks<'a>(
             let count = match &block {
                 VisualBlock::Solo(_) => 1,
                 VisualBlock::Group { tasks, .. } => tasks.len(),
-                VisualBlock::HistoryDivider { .. }
-                | VisualBlock::HistoryReleaseHeader { .. }
-                | VisualBlock::ActiveQuickAddRow(_) => 0,
+                VisualBlock::HistoryReleaseHeader { .. } | VisualBlock::ActiveQuickAddRow(_) => 0,
             };
             active_task_count += count;
             if let Some((start, end)) = block_date_span(&block) {
@@ -698,12 +667,9 @@ pub(crate) fn partition_viewport_blocks<'a>(
     } else {
         blocks.extend(active_blocks);
         blocks.push(VisualBlock::ActiveQuickAddRow(0));
+        blocks.push(VisualBlock::ActiveQuickAddRow(1));
+        blocks.push(VisualBlock::ActiveQuickAddRow(2));
         if !grouped.blocks.is_empty() {
-            if active_task_count > 0 {
-                blocks.push(VisualBlock::HistoryDivider {
-                    count: grouped.total_task_count,
-                });
-            }
             blocks.extend(grouped.blocks);
         }
     }
@@ -733,9 +699,7 @@ pub(super) fn find_top_anchor_task(
                         return Some((first.id, y));
                     }
                 }
-                VisualBlock::HistoryDivider { .. }
-                | VisualBlock::HistoryReleaseHeader { .. }
-                | VisualBlock::ActiveQuickAddRow(_) => {}
+                VisualBlock::HistoryReleaseHeader { .. } | VisualBlock::ActiveQuickAddRow(_) => {}
             }
         }
         y += h;
@@ -769,36 +733,45 @@ pub(super) struct VisibleBlockRange {
     pub(super) bottom_spacer: f32,
 }
 
-pub(super) fn compute_visible_block_range(
-    blocks: &[VisualBlock<'_>],
-    content_height: f32,
+/// Precomputes cumulative outer heights (`prefix[0] = 0.0`, `prefix[i + 1] = prefix[i] + h_i`)
+/// for `O(log B)` visible block lookup.
+pub(super) fn build_block_prefix_heights(blocks: &[VisualBlock<'_>]) -> Vec<f32> {
+    let mut prefix = Vec::with_capacity(blocks.len() + 1);
+    let mut cursor = 0.0_f32;
+    prefix.push(0.0);
+    for block in blocks {
+        cursor += visual_block_outer_height(block);
+        prefix.push(cursor);
+    }
+    prefix
+}
+
+/// `O(log B)` visible block range lookup over precomputed block prefix heights.
+pub(super) fn compute_visible_block_range_indexed(
+    prefix_heights: &[f32],
     scroll_y: f32,
     viewport_height: f32,
 ) -> VisibleBlockRange {
+    let block_count = prefix_heights.len().saturating_sub(1);
+    let content_height = prefix_heights.last().copied().unwrap_or(0.0);
+    if block_count == 0 {
+        return VisibleBlockRange {
+            start: 0,
+            end: 0,
+            top_spacer: 0.0,
+            bottom_spacer: 0.0,
+        };
+    }
     let upper = (scroll_y - VERTICAL_OVERSCAN_PX).max(0.0);
     let lower = scroll_y + viewport_height.max(ROW_HEIGHT) + VERTICAL_OVERSCAN_PX;
-    let mut cursor = 0.0_f32;
-    let mut first: Option<(usize, f32)> = None;
-    let mut last_end = 0.0_f32;
-    let mut last_index = 0_usize;
-    for (index, block) in blocks.iter().enumerate() {
-        let height = visual_block_outer_height(block);
-        let end = cursor + height;
-        if end > upper && cursor < lower {
-            if first.is_none() {
-                first = Some((index, cursor));
-            }
-            last_end = end;
-            last_index = index;
-        }
-        cursor += height;
-    }
-    if let Some((start, top_spacer)) = first {
+    let start = prefix_heights[1..].partition_point(|&end_y| end_y <= upper);
+    let end = prefix_heights[..block_count].partition_point(|&start_y| start_y < lower);
+    if start < end {
         VisibleBlockRange {
             start,
-            end: last_index + 1,
-            top_spacer,
-            bottom_spacer: (content_height - last_end).max(0.0),
+            end,
+            top_spacer: prefix_heights[start],
+            bottom_spacer: (content_height - prefix_heights[end]).max(0.0),
         }
     } else {
         VisibleBlockRange {
@@ -807,6 +780,46 @@ pub(super) fn compute_visible_block_range(
             top_spacer: content_height.max(0.0),
             bottom_spacer: 0.0,
         }
+    }
+}
+
+/// Secondary row-level virtualization range inside a `VisualBlock::Group`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct VisibleGroupRows {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) top_spacer: f32,
+    pub(super) bottom_spacer: f32,
+}
+
+/// Clips the visible task row indices inside a group block so very large groups
+/// (hundreds or thousands of tasks) only mount rows overlapping the viewport.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(super) fn compute_visible_group_rows(
+    task_count: usize,
+    group_top_y: f32,
+    scroll_y: f32,
+    viewport_height: f32,
+) -> VisibleGroupRows {
+    if task_count == 0 {
+        return VisibleGroupRows {
+            start: 0,
+            end: 0,
+            top_spacer: 0.0,
+            bottom_spacer: 0.0,
+        };
+    }
+    let rows_origin_y = group_top_y + GROUP_MARGIN_Y + GROUP_HEADER_HEIGHT;
+    let upper = (scroll_y - VERTICAL_OVERSCAN_PX - rows_origin_y).max(0.0);
+    let lower = (scroll_y + viewport_height.max(ROW_HEIGHT) + VERTICAL_OVERSCAN_PX - rows_origin_y)
+        .max(0.0);
+    let start = ((upper / ROW_HEIGHT).floor() as usize).min(task_count);
+    let end = ((lower / ROW_HEIGHT).ceil() as usize).clamp(start, task_count);
+    VisibleGroupRows {
+        start,
+        end,
+        top_spacer: f32_from_usize(start) * ROW_HEIGHT,
+        bottom_spacer: f32_from_usize(task_count.saturating_sub(end)) * ROW_HEIGHT,
     }
 }
 
@@ -950,6 +963,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn viewport_partition_handles_history_band_sticky_bar_and_scroll_anchoring() {
         use super::{
             VisualBlock, build_visual_blocks, find_task_y_offset, find_top_anchor_task,
@@ -971,8 +985,10 @@ mod tests {
                 assignees: Vec::new(),
                 release_id: rid.map(ProjectReleaseId),
                 completed_at: (status == TaskStatus::Done).then(|| today.add_days(end_off)),
-                start_date: today.add_days(start_off),
-                end_date: today.add_days(end_off),
+                schedule: flux_core::TaskSchedule::Scheduled {
+                    start_date: today.add_days(start_off),
+                    end_date: today.add_days(end_off),
+                },
                 status,
                 sort_order: id,
                 group_id: None,
@@ -982,15 +998,25 @@ mod tests {
                 links: Vec::new(),
                 links_raw_corrupted: None,
             };
-        let releases = vec![ProjectRelease {
-            id: ProjectReleaseId(1),
-            project_id: ProjectId(1),
-            version: "v1.0".into(),
-            release_date: Some(today.add_days(-40)),
-            released: true,
-            notes: String::new(),
-        }];
-        let active_task = make(1, -2, 5, TaskStatus::InProgress, None);
+        let releases = vec![
+            ProjectRelease {
+                id: ProjectReleaseId(1),
+                project_id: ProjectId(1),
+                version: "v1.0".into(),
+                release_date: Some(today.add_days(-40)),
+                released: true,
+                notes: String::new(),
+            },
+            ProjectRelease {
+                id: ProjectReleaseId(2),
+                project_id: ProjectId(1),
+                version: "v1.1".into(),
+                release_date: Some(today.add_days(10)),
+                released: false,
+                notes: String::new(),
+            },
+        ];
+        let active_task = make(1, -2, 5, TaskStatus::InProgress, Some(2));
         let old_task = make(2, -45, -40, TaskStatus::Done, Some(1));
         let refs = vec![&active_task, &old_task];
 
@@ -1006,8 +1032,10 @@ mod tests {
         );
         assert!(!daily.collapse_active_to_sticky_bar);
         assert_eq!(daily.active_task_count, 1);
-        assert_eq!(daily.blocks.len(), 2);
+        assert_eq!(daily.blocks.len(), 4);
         assert!(matches!(daily.blocks[1], VisualBlock::ActiveQuickAddRow(0)));
+        assert!(matches!(daily.blocks[2], VisualBlock::ActiveQuickAddRow(1)));
+        assert!(matches!(daily.blocks[3], VisualBlock::ActiveQuickAddRow(2)));
 
         // 2. Dragged left into history: active collapses into sticky bar, release header + history appear at top.
         let history = partition_viewport_blocks(
@@ -1059,6 +1087,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn viewport_partition_tight_intersection_and_eviction() {
         use super::{VisualBlock, build_visual_blocks, partition_viewport_blocks};
         use flux_core::{
@@ -1077,8 +1106,10 @@ mod tests {
                 assignees: Vec::new(),
                 release_id: rid.map(ProjectReleaseId),
                 completed_at: (status == TaskStatus::Done).then(|| today.add_days(end_off)),
-                start_date: today.add_days(start_off),
-                end_date: today.add_days(end_off),
+                schedule: flux_core::TaskSchedule::Scheduled {
+                    start_date: today.add_days(start_off),
+                    end_date: today.add_days(end_off),
+                },
                 status,
                 sort_order: id,
                 group_id: None,
@@ -1105,8 +1136,16 @@ mod tests {
                 released: true,
                 notes: String::new(),
             },
+            ProjectRelease {
+                id: ProjectReleaseId(3),
+                project_id: ProjectId(1),
+                version: "v1.2".into(),
+                release_date: Some(today.add_days(10)),
+                released: false,
+                notes: String::new(),
+            },
         ];
-        let active_task = make(1, -2, 5, TaskStatus::InProgress, None);
+        let active_task = make(1, -2, 5, TaskStatus::InProgress, Some(3));
         let old_task = make(2, -45, -40, TaskStatus::Done, Some(1));
         let dec_early_task = make(3, -21, -12, TaskStatus::Done, Some(2));
         let all_refs = vec![&active_task, &old_task, &dec_early_task];
@@ -1121,11 +1160,19 @@ mod tests {
             &HashSet::new(),
             None,
         );
-        assert_eq!(clean_first_screen.blocks.len(), 2);
+        assert_eq!(clean_first_screen.blocks.len(), 4);
         assert!(matches!(clean_first_screen.blocks[0], VisualBlock::Solo(t) if t.id == TaskId(1)));
         assert!(matches!(
             clean_first_screen.blocks[1],
             VisualBlock::ActiveQuickAddRow(0)
+        ));
+        assert!(matches!(
+            clean_first_screen.blocks[2],
+            VisualBlock::ActiveQuickAddRow(1)
+        ));
+        assert!(matches!(
+            clean_first_screen.blocks[3],
+            VisualBlock::ActiveQuickAddRow(2)
         ));
 
         // Dragged left to old_task's month with dec_early_task still in retained_history_ids:
@@ -1151,5 +1198,31 @@ mod tests {
         ));
         assert!(matches!(switched_month.blocks[1], VisualBlock::Solo(t) if t.id == TaskId(2)));
         assert!(!switched_month.evict_keep_history_ids.contains(&TaskId(3)));
+    }
+
+    #[test]
+    fn indexed_visible_block_range_handles_100k_blocks_and_matches_linear() {
+        let count = 100_000_usize;
+        let mut prefix = Vec::with_capacity(count + 1);
+        prefix.push(0.0_f32);
+        for i in 1..=count {
+            prefix.push(super::f32_from_usize(i) * super::ROW_HEIGHT);
+        }
+        let scroll_y = 2_000_000.0_f32;
+        let viewport_h = 800.0_f32;
+        let range = super::compute_visible_block_range_indexed(&prefix, scroll_y, viewport_h);
+        assert!(range.end > range.start);
+        assert!(range.end - range.start < 64);
+        assert!((range.top_spacer - prefix[range.start]).abs() < 0.01);
+        assert!((range.bottom_spacer - (prefix[count] - prefix[range.end])).abs() < 0.01);
+    }
+
+    #[test]
+    fn group_row_virtualization_clips_10k_task_group_to_viewport() {
+        let rows = super::compute_visible_group_rows(10_000, 0.0, 40_000.0, 800.0);
+        assert!(rows.end > rows.start);
+        assert!(rows.end - rows.start < 64);
+        assert!(rows.top_spacer > 39_000.0);
+        assert!(rows.bottom_spacer > 300_000.0);
     }
 }

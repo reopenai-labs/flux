@@ -247,7 +247,12 @@ impl WorkspaceView {
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn scroll_timeline_to_default(&self) {
         let today = CivilDate::today();
-        let earliest_start = self.tasks.iter().map(|t| t.start_date).min();
+        let earliest_start = self
+            .tasks
+            .iter()
+            .filter(|task| !task.is_in_backlog())
+            .filter_map(flux_core::Task::start_date)
+            .min();
         let default_left = compute_default_left_date(today, earliest_start);
         let (timeline_start, _) = self.compute_timeline_window();
         let offset_days = timeline_start.days_between(default_left).max(0);
@@ -457,7 +462,11 @@ impl WorkspaceView {
             self.table_h_scroll
                 .set_offset(point(px(clamped_x), px(0.0)));
         }
-        cx.notify();
+        let prev_x = self.last_table_h_scroll_x.get();
+        if (clamped_x - prev_x).abs() > 0.5 {
+            self.last_table_h_scroll_x.set(clamped_x);
+            cx.notify();
+        }
     }
 
     /// Handles horizontal scrolling in the timeline pane so the sticky header
@@ -631,8 +640,10 @@ impl WorkspaceView {
         if task.status == TaskStatus::Done {
             return;
         }
-        let original_start = task.start_date;
-        let original_end = task.end_date.max(task.start_date);
+        let Some((original_start, original_end)) = task.scheduled_dates() else {
+            return;
+        };
+        let original_end = original_end.max(original_start);
         let original_workdays = self.calendar.workdays_inclusive(
             original_start,
             original_end,

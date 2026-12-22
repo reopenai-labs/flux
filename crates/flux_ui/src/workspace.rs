@@ -285,6 +285,7 @@ pub(crate) enum EditableField {
 pub(crate) enum CellEditTarget {
     Existing(TaskId, EditableField),
     NewRowTitle(usize),
+    NewBacklogRowTitle(usize),
 }
 
 pub(crate) struct ActiveCellEdit {
@@ -646,6 +647,7 @@ pub(crate) struct ColumnResizeState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StagePopoverAction {
     Initialize,
+    BindRelease,
     Start {
         stage_id: StageId,
     },
@@ -685,6 +687,7 @@ impl StagePopoverAction {
         matches!(
             self,
             Self::Initialize
+                | Self::BindRelease
                 | Self::Start { .. }
                 | Self::Skip { .. }
                 | Self::Complete { .. }
@@ -829,6 +832,7 @@ pub struct WorkspaceView {
     pub(crate) transparency_slider_bounds: Rc<Cell<Option<(f32, f32)>>>,
     pub(crate) table_pane_width: f32,
     pub(crate) table_h_scroll: ScrollHandle,
+    pub(crate) last_table_h_scroll_x: Cell<f32>,
     pub(crate) task_v_scroll: ScrollHandle,
     pub(crate) timeline_h_scroll: ScrollHandle,
     pub(crate) inspector_releases_scroll: ScrollHandle,
@@ -843,8 +847,10 @@ pub struct WorkspaceView {
     pub(crate) col_visible: [bool; 8],
     pub(crate) col_order: [usize; 8],
     pub(crate) timeline_origin_x: Rc<Cell<f32>>,
+    #[allow(dead_code)]
     pub(crate) status_message: Option<String>,
     pub(crate) timeline_scale: TimelineScale,
+    pub(crate) backlog_expanded: bool,
     pub(crate) calendar_only: bool,
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) search_query: String,
@@ -915,9 +921,6 @@ pub struct WorkspaceView {
     pub(crate) task_write_in_flight_project: Option<ProjectId>,
     pending_data_writes: Arc<AtomicUsize>,
     undo_stack: undo::UndoStack,
-    pub(crate) undo_notice: Option<SharedString>,
-    undo_notice_token: u64,
-    undo_notice_timer: Option<gpui::Task<()>>,
     pub(crate) markdown_cache: crate::markdown::MarkdownCache,
     pub(crate) markdown_edit: Option<MarkdownEditState>,
     pub(crate) assignee_picker: Option<crate::assignee_picker::AssigneePickerState>,

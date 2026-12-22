@@ -1,11 +1,10 @@
 use super::WorkspaceView;
 use flux_core::{ProjectId, Task, TaskFieldSlice, TaskGroup, TaskGroupId, TaskId, WorkdayOverride};
 use flux_storage::{CalendarRepository, StorageError, TaskOrderSlot, TaskRepository};
-use gpui::{Context, SharedString};
+use gpui::Context;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 use tracing::error;
 
 /// RAII guard for in-flight background data writes that block undo/redo.
@@ -475,12 +474,13 @@ impl WorkspaceView {
                 if outcome.reload_calendar {
                     self.reload_calendar(cx);
                 }
-                self.status_message = if outcome.release_fallback_used {
-                    Some("原里程碑已删除，已恢复为未关联".into())
-                } else {
-                    None
-                };
-                self.show_undo_notice(format!("已{}：{label}", direction.past_tense()), cx);
+                if outcome.release_fallback_used {
+                    tracing::info!(
+                        "undo/redo fell back to unassigned release because target release was deleted"
+                    );
+                }
+                self.status_message = None;
+                let _ = label;
             }
             Err(err) => {
                 error!(error = %err, "failed to apply undo/redo");
@@ -509,23 +509,6 @@ impl WorkspaceView {
         {
             self.selected_group_id = None;
         }
-    }
-
-    fn show_undo_notice(&mut self, message: impl Into<SharedString>, cx: &mut Context<'_, Self>) {
-        self.undo_notice_token = self.undo_notice_token.wrapping_add(1);
-        let token = self.undo_notice_token;
-        self.undo_notice = Some(message.into());
-        self.undo_notice_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1600))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.undo_notice_token == token {
-                    this.undo_notice = None;
-                    cx.notify();
-                }
-            });
-        }));
     }
 }
 
@@ -735,8 +718,10 @@ mod tests {
             assignees: Vec::new(),
             release_id: None,
             completed_at: None,
-            start_date: flux_core::CivilDate::from_epoch_days(20_000),
-            end_date: flux_core::CivilDate::from_epoch_days(20_003),
+            schedule: flux_core::TaskSchedule::Scheduled {
+                start_date: flux_core::CivilDate::from_epoch_days(20_000),
+                end_date: flux_core::CivilDate::from_epoch_days(20_003),
+            },
             status: TaskStatus::Pending,
             sort_order: id,
             group_id: None,

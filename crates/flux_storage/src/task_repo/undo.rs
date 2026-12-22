@@ -202,14 +202,7 @@ fn write_batch_task_fields(
                 project_id.as_i64()
             )));
         }
-        if slice.end_date < slice.start_date {
-            return Err(StorageError::InvalidData(format!(
-                "task {} end_date {} precedes start_date {}",
-                slice.task_id.as_i64(),
-                slice.end_date.format_iso(),
-                slice.start_date.format_iso()
-            )));
-        }
+        validate_schedule_order(slice.task_id, slice.schedule)?;
         let effective_release_id = if let Some(rid) = slice.release_id {
             if let Some(cached) = release_cache.get(&rid) {
                 if cached.is_none() {
@@ -236,6 +229,7 @@ fn write_batch_task_fields(
             None
         };
         let assignees_json = serialize_string_list(&slice.assignees, "assignees")?;
+        let (start_iso, end_iso) = schedule_to_iso_pair(slice.schedule);
         tx.prepare_cached(
             "UPDATE gantt_tasks
              SET priority = ?1,
@@ -249,8 +243,8 @@ fn write_batch_task_fields(
         .execute(params![
             slice.priority.as_str(),
             assignees_json,
-            slice.start_date.format_iso(),
-            slice.end_date.format_iso(),
+            start_iso,
+            end_iso,
             effective_release_id.map(ProjectReleaseId::as_i64),
             slice.task_id.as_i64(),
         ])?;
@@ -289,15 +283,38 @@ fn write_batch_task_fields(
     Ok(release_fallback_used)
 }
 
-fn validate_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), StorageError> {
-    if task.end_date < task.start_date {
+fn validate_schedule_order(
+    task_id: TaskId,
+    schedule: flux_core::TaskSchedule,
+) -> Result<(), StorageError> {
+    if let flux_core::TaskSchedule::Scheduled {
+        start_date,
+        end_date,
+    } = schedule
+        && end_date < start_date
+    {
         return Err(StorageError::InvalidData(format!(
             "task {} end_date {} precedes start_date {}",
-            task.id.as_i64(),
-            task.end_date.format_iso(),
-            task.start_date.format_iso()
+            task_id.as_i64(),
+            end_date.format_iso(),
+            start_date.format_iso()
         )));
     }
+    Ok(())
+}
+
+fn schedule_to_iso_pair(schedule: flux_core::TaskSchedule) -> (Option<String>, Option<String>) {
+    match schedule {
+        flux_core::TaskSchedule::Backlog => (None, None),
+        flux_core::TaskSchedule::Scheduled {
+            start_date,
+            end_date,
+        } => (Some(start_date.format_iso()), Some(end_date.format_iso())),
+    }
+}
+
+fn validate_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<(), StorageError> {
+    validate_schedule_order(task.id, task.schedule)?;
     let existing_owner: Option<i64> = conn
         .prepare_cached("SELECT project_id FROM gantt_tasks WHERE id = ?1")?
         .query_row(params![task.id.as_i64()], |row| row.get(0))
@@ -353,6 +370,7 @@ fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<bool,
     let assignees_json = serialize_string_list(&task.assignees, "assignees")?;
     let links_json = serialize_links(&task.links, task.links_raw_corrupted.as_deref())?;
     let completed_at = task.completed_at.map(CivilDate::format_iso);
+    let (start_iso, end_iso) = schedule_to_iso_pair(task.schedule);
     conn.execute(
         "INSERT INTO gantt_tasks
             (id, project_id, title, priority, assignees_json,
@@ -382,8 +400,8 @@ fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<bool,
             assignees_json,
             effective_release_id.map(ProjectReleaseId::as_i64),
             completed_at,
-            task.start_date.format_iso(),
-            task.end_date.format_iso(),
+            start_iso,
+            end_iso,
             task.status.as_str(),
             task.sort_order,
             task.group_id.map(TaskGroupId::as_i64),

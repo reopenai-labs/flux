@@ -10,54 +10,6 @@ use gpui::{
     prelude::*, px,
 };
 
-pub(super) fn render_status_banner(
-    message: String,
-    theme: Theme,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    div()
-        .px_3()
-        .py_1()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .bg(theme.danger.opacity(0.08))
-        .border_b_1()
-        .border_color(theme.danger.opacity(0.28))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(theme.font_px(12.0))
-                .text_color(theme.danger)
-                .child(message),
-        )
-        .child(
-            div()
-                .id("status-banner-dismiss")
-                .size(px(24.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.0))
-                .text_size(theme.font_px(13.0))
-                .text_color(theme.danger)
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.surface_hover))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.status_message = None;
-                        cx.notify();
-                    }),
-                )
-                .child("×"),
-        )
-}
-
 fn focus_ring(theme: Theme) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: theme.accent.opacity(0.38),

@@ -327,14 +327,8 @@ pub(crate) fn render_inspector(
         return div();
     };
     let window_h: f32 = window.viewport_size().height.into();
-    let status_banner_h = if view.status_message.is_some() {
-        34.0
-    } else {
-        0.0
-    };
-    // Toolbar (52px) + optional status banner + fixed footer (40px) + body vertical padding (24px).
-    let body_viewport_h =
-        (window_h - 52.0 - status_banner_h - INSPECTOR_FOOTER_H - 24.0).max(180.0);
+    // Toolbar (52px) + fixed footer (40px) + body vertical padding (24px).
+    let body_viewport_h = (window_h - 52.0 - INSPECTOR_FOOTER_H - 24.0).max(180.0);
     let (body, footer, needs_scroll) = match tab {
         InspectorTab::Task => render_task_panel(view, window, body_viewport_h, theme, cx),
         InspectorTab::Releases => render_releases_panel(view, theme, cx),
@@ -2623,64 +2617,55 @@ impl WorkspaceView {
             let Some(task) = self.tasks.iter().find(|task| task.id == slice.task_id) else {
                 continue;
             };
+            let Some((cur_start, cur_end)) = task.scheduled_dates() else {
+                continue;
+            };
             let scope = WorkScope::task(task.project_id, task.id);
             let mut next = slice.clone();
-            if workdays {
+            let (new_start, new_end) = if workdays {
                 let duration = self
                     .calendar
-                    .workdays_inclusive(task.start_date, task.end_date.max(task.start_date), scope)
+                    .workdays_inclusive(cur_start, cur_end.max(cur_start), scope)
                     .max(1);
-                let new_start = self.calendar.shift_workdays(task.start_date, delta, scope);
+                let new_start = self.calendar.shift_workdays(cur_start, delta, scope);
                 let new_end = self
                     .calendar
                     .shift_workdays(new_start, duration.saturating_sub(1), scope)
                     .max(new_start);
-                next.start_date = new_start;
-                next.end_date = new_end;
-                next.stage_planned_ends = task
-                    .stages
-                    .iter()
-                    .map(|stage| {
-                        if stage.skipped || stage.completed_at.is_some() {
-                            (stage.id, stage.planned_end)
-                        } else {
-                            let shifted = stage
-                                .planned_end
-                                .map(|date| self.calendar.shift_workdays(date, delta, scope));
-                            let clamped = shifted.map(|date| {
-                                let floor =
-                                    stage.started_date().map_or(next.start_date, |started| {
-                                        started.max(next.start_date)
-                                    });
-                                date.clamp(floor, next.end_date.max(floor))
-                            });
-                            (stage.id, clamped)
-                        }
-                    })
-                    .collect();
+                (new_start, new_end)
             } else {
-                next.start_date = task.start_date.add_days(delta);
-                next.end_date = task.end_date.add_days(delta).max(next.start_date);
-                next.stage_planned_ends = task
-                    .stages
-                    .iter()
-                    .map(|stage| {
-                        if stage.skipped || stage.completed_at.is_some() {
-                            (stage.id, stage.planned_end)
-                        } else {
-                            let shifted = stage.planned_end.map(|date| date.add_days(delta));
-                            let clamped = shifted.map(|date| {
-                                let floor =
-                                    stage.started_date().map_or(next.start_date, |started| {
-                                        started.max(next.start_date)
-                                    });
-                                date.clamp(floor, next.end_date.max(floor))
-                            });
-                            (stage.id, clamped)
-                        }
-                    })
-                    .collect();
-            }
+                let new_start = cur_start.add_days(delta);
+                let new_end = cur_end.add_days(delta).max(new_start);
+                (new_start, new_end)
+            };
+            next.schedule = flux_core::TaskSchedule::Scheduled {
+                start_date: new_start,
+                end_date: new_end,
+            };
+            next.stage_planned_ends = task
+                .stages
+                .iter()
+                .map(|stage| {
+                    if stage.skipped || stage.completed_at.is_some() {
+                        (stage.id, stage.planned_end)
+                    } else {
+                        let shifted = stage.planned_end.map(|date| {
+                            if workdays {
+                                self.calendar.shift_workdays(date, delta, scope)
+                            } else {
+                                date.add_days(delta)
+                            }
+                        });
+                        let clamped = shifted.map(|date| {
+                            let floor = stage
+                                .started_date()
+                                .map_or(new_start, |started| started.max(new_start));
+                            date.clamp(floor, new_end.max(floor))
+                        });
+                        (stage.id, clamped)
+                    }
+                })
+                .collect();
             after.push(next);
         }
         self.apply_batch_slices(before, after, "平移排期", cx)
@@ -2741,8 +2726,7 @@ impl WorkspaceView {
             if let Some(task) = self.tasks.iter_mut().find(|task| task.id == slice.task_id) {
                 task.priority = slice.priority;
                 task.assignees.clone_from(&slice.assignees);
-                task.start_date = slice.start_date;
-                task.end_date = slice.end_date;
+                task.schedule = slice.schedule;
                 task.release_id = slice.release_id;
                 for (stage_id, planned_end) in &slice.stage_planned_ends {
                     if let Some(stage) = task.stages.iter_mut().find(|stage| stage.id == *stage_id)

@@ -458,6 +458,14 @@ mod tests {
                 current_version: String::new(),
             })
             .expect("project created");
+        let default_release = project_repo
+            .create_release(
+                project.id,
+                "v0.1",
+                Some(flux_core::CivilDate::today().add_days(10)),
+                "",
+            )
+            .expect("default release");
         let make_task = |title: &str| {
             task_repo
                 .create(&NewTask {
@@ -465,7 +473,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    release_id: None,
+                    release_id: Some(default_release.id),
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -508,27 +516,40 @@ mod tests {
             .expect("complete design");
 
         let done_task = make_task("已完成");
-        let done_release = done_task.stages[5].id;
         task_repo
             .apply_stage_action(
                 done_task.id,
                 &StageAction::JumpTo {
-                    target_stage_id: done_release,
-                    start_immediately: true,
+                    target_stage_id: done_task.stages[5].id,
+                    start_immediately: false,
                 },
                 100,
             )
-            .expect("jump to release");
-        task_repo
-            .apply_stage_action(
-                done_task.id,
-                &StageAction::Complete {
-                    stage_id: done_release,
-                    next_wait_reason: None,
-                },
-                200,
+            .expect("jump to ready to ship");
+        let done_release_rec = project_repo
+            .create_release(
+                project.id,
+                "v1.0.0",
+                Some(flux_core::CivilDate::today()),
+                "",
             )
-            .expect("complete release");
+            .expect("create release");
+        task_repo
+            .patch_task(
+                done_task.id,
+                &flux_core::TaskPatch {
+                    release_id: Some(Some(done_release_rec.id)),
+                    ..flux_core::TaskPatch::default()
+                },
+            )
+            .expect("bind release");
+        project_repo
+            .publish_release(
+                project.id,
+                done_release_rec.id,
+                &flux_storage::UnfinishedReleasePolicy::KeepBound,
+            )
+            .expect("publish release");
 
         let skipped_task = make_task("全跳过");
         for stage in &skipped_task.stages {
@@ -776,27 +797,40 @@ mod tests {
 
         let done_task = make_task("已完成");
         let done_design = done_task.stages[0].id;
-        let done_release = done_task.stages[5].id;
         task_repo
             .apply_stage_action(
                 done_task.id,
                 &StageAction::JumpTo {
-                    target_stage_id: done_release,
-                    start_immediately: true,
+                    target_stage_id: done_task.stages[5].id,
+                    start_immediately: false,
                 },
                 100,
             )
-            .expect("jump to release");
-        task_repo
-            .apply_stage_action(
-                done_task.id,
-                &StageAction::Complete {
-                    stage_id: done_release,
-                    next_wait_reason: None,
-                },
-                200,
+            .expect("jump to ready to ship");
+        let done_release_rec = project_repo
+            .create_release(
+                project.id,
+                "v1.0.0",
+                Some(flux_core::CivilDate::today()),
+                "",
             )
-            .expect("complete release");
+            .expect("create release");
+        task_repo
+            .patch_task(
+                done_task.id,
+                &flux_core::TaskPatch {
+                    release_id: Some(Some(done_release_rec.id)),
+                    ..flux_core::TaskPatch::default()
+                },
+            )
+            .expect("bind release");
+        project_repo
+            .publish_release(
+                project.id,
+                done_release_rec.id,
+                &flux_storage::UnfinishedReleasePolicy::KeepBound,
+            )
+            .expect("publish release");
 
         let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-stage-confirm"));
         let handle = cx.add_window(|_window, cx| {
@@ -1312,6 +1346,7 @@ mod tests {
         visual.run_until_parked();
     }
     #[gpui::test]
+    #[allow(clippy::too_many_lines)]
     fn group_rename_invalidates_gantt_filter_cache(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_global(Theme::light()));
         let db = Database::open_in_memory().expect("in-memory database");
@@ -1325,6 +1360,14 @@ mod tests {
                 current_version: String::new(),
             })
             .expect("project created");
+        let default_release = project_repo
+            .create_release(
+                project.id,
+                "v0.1",
+                Some(flux_core::CivilDate::today().add_days(10)),
+                "",
+            )
+            .expect("default release");
         let make_task = |title: &str| {
             task_repo
                 .create(&NewTask {
@@ -1332,7 +1375,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    release_id: None,
+                    release_id: Some(default_release.id),
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -2290,6 +2333,14 @@ mod tests {
                 current_version: String::new(),
             })
             .expect("project created");
+        let default_release = project_repo
+            .create_release(
+                project.id,
+                "v0.1",
+                Some(flux_core::CivilDate::today().add_days(10)),
+                "",
+            )
+            .expect("default release");
         let make_task = |title: &str| {
             task_repo
                 .create(&NewTask {
@@ -2297,7 +2348,7 @@ mod tests {
                     title: title.into(),
                     priority: TaskPriority::P1,
                     assignees: Vec::new(),
-                    release_id: None,
+                    release_id: Some(default_release.id),
                     start_date: flux_core::CivilDate::today(),
                     end_date: flux_core::CivilDate::today().add_days(3),
                     status: TaskStatus::Pending,
@@ -2373,16 +2424,30 @@ mod tests {
                     )
                     .expect("complete done stage");
             } else {
-                task_repo
-                    .apply_stage_action(
-                        done.id,
-                        &StageAction::Complete {
-                            stage_id: stage.id,
-                            next_wait_reason: None,
-                        },
-                        now,
+                let done_release_rec = project_repo
+                    .create_release(
+                        project.id,
+                        "v1.0.0",
+                        Some(flux_core::CivilDate::today()),
+                        "",
                     )
-                    .expect("complete final stage");
+                    .expect("create release");
+                task_repo
+                    .patch_task(
+                        done.id,
+                        &flux_core::TaskPatch {
+                            release_id: Some(Some(done_release_rec.id)),
+                            ..flux_core::TaskPatch::default()
+                        },
+                    )
+                    .expect("bind release");
+                project_repo
+                    .publish_release(
+                        project.id,
+                        done_release_rec.id,
+                        &flux_storage::UnfinishedReleasePolicy::KeepBound,
+                    )
+                    .expect("publish release");
             }
             now += 100;
         }
@@ -2585,7 +2650,7 @@ mod tests {
                     .iter()
                     .find(|t| t.id == task_a.id)
                     .expect("task A present");
-                assert!(updated.end_date >= today);
+                assert!(updated.end_date().is_some_and(|end| end >= today));
                 view.calendar_only = false;
             });
             window.draw(cx).clear(cx);

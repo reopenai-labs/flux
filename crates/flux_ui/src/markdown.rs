@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -73,16 +73,18 @@ struct CacheEntry {
     last_used: u64,
 }
 
-/// Bounded O(1)-hit LRU cache of parsed Markdown documents and plain-text summaries.
+/// Bounded O(1)-hit, O(1)-eviction cache of parsed Markdown documents and plain-text summaries.
 #[derive(Default)]
 pub(crate) struct MarkdownCache {
     entries: RefCell<HashMap<CacheKey, CacheEntry>>,
+    order: RefCell<VecDeque<(CacheKey, u64)>>,
     access_tick: Cell<u64>,
 }
 
 impl MarkdownCache {
     pub(crate) fn clear(&mut self) {
         self.entries.borrow_mut().clear();
+        self.order.borrow_mut().clear();
         self.access_tick.set(0);
     }
 
@@ -101,24 +103,36 @@ impl MarkdownCache {
         let key = (entity, hash);
         {
             let mut entries = self.entries.borrow_mut();
-            if let Some(entry) = entries.get_mut(&key) {
-                entry.last_used = self.next_tick();
-                return Rc::clone(&entry.doc);
+            let hit = if let Some(entry) = entries.get_mut(&key) {
+                let tick = self.next_tick();
+                entry.last_used = tick;
+                Some((Rc::clone(&entry.doc), tick))
+            } else {
+                None
+            };
+            if let Some((doc, tick)) = hit {
+                let mut order = self.order.borrow_mut();
+                order.push_back((key, tick));
+                if order.len() > MARKDOWN_CACHE_CAPACITY * 4 {
+                    order.retain(|(k, t)| entries.get(k).is_some_and(|e| e.last_used == *t));
+                }
+                return doc;
             }
         }
         let doc = Rc::new(parse_markdown(source));
         let tick = self.next_tick();
         let mut entries = self.entries.borrow_mut();
+        let mut order = self.order.borrow_mut();
         while entries.len() >= MARKDOWN_CACHE_CAPACITY {
-            if let Some(oldest_key) = entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(k, _)| *k)
-            {
-                entries.remove(&oldest_key);
-            } else {
+            let Some((oldest_key, queued_tick)) = order.pop_front() else {
                 entries.clear();
                 break;
+            };
+            if entries
+                .get(&oldest_key)
+                .is_some_and(|entry| entry.last_used == queued_tick)
+            {
+                entries.remove(&oldest_key);
             }
         }
         entries.insert(
@@ -128,6 +142,7 @@ impl MarkdownCache {
                 last_used: tick,
             },
         );
+        order.push_back((key, tick));
         doc
     }
 
