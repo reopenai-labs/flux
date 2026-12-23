@@ -71,6 +71,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -103,6 +106,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
+        if self.filters_active() {
+            self.status_message =
+                Some("当前处于筛选模式，新建任务若不匹配条件可清除筛选查看".into());
+        }
         if self.history_mode_active.get() {
             self.jump_timeline_to_today(cx);
         }
@@ -125,13 +135,16 @@ impl WorkspaceView {
     }
 
     /// Starts inline editing inside one of the two blank rows at the bottom of
-    /// the expanded Backlog (需求池) section.
+    /// the expanded Planning Backlog (规划事项) section.
     pub(crate) fn begin_backlog_row_edit(
         &mut self,
         blank_row_index: usize,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -295,20 +308,8 @@ impl WorkspaceView {
                     return;
                 }
 
-                let Some(write_guard) = self.acquire_data_write_token() else {
-                    self.status_message = Some("正在保存其他变更，请稍后重试".into());
-                    cx.notify();
-                    return;
-                };
                 self.set_active_cell_edit(None);
-                self.create_task_and_maybe_focus_next(
-                    project_id,
-                    payload,
-                    forward,
-                    write_guard,
-                    window,
-                    cx,
-                );
+                self.create_task_and_maybe_focus_next(project_id, payload, forward, window, cx);
             }
             CellEditTarget::Existing(task_id, _) => {
                 self.commit_cell_edit(cx);
@@ -380,27 +381,25 @@ impl WorkspaceView {
         project_id: ProjectId,
         payload: NewTask,
         focus_created_title: bool,
-        write_guard: super::undo::DataWriteGuard,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         let task_repo = self.task_repo.clone();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
+        let window_handle = window.window_handle();
         self.status_message = None;
 
-        cx.spawn_in(window, async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let created = task_repo.create(&payload)?;
-                    let tasks = task_repo.list_by_project(project_id)?;
-                    Ok::<_, flux_storage::StorageError>((created, tasks))
-                })
-                .await;
-
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                let created = task_repo.create(&payload)?;
+                let tasks = task_repo.list_by_project(project_id)?;
+                Ok::<_, flux_storage::StorageError>((created, tasks))
+            },
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
@@ -412,10 +411,26 @@ impl WorkspaceView {
                                 snapshot: Box::new(created),
                             },
                         );
-                        this.apply_tasks_and_adapt_timeline(tasks);
+                        let merged: Vec<_> = tasks
+                            .into_iter()
+                            .map(|task| this.reapply_pending_task_ops(task))
+                            .collect();
+                        this.apply_tasks_and_adapt_timeline(merged);
                         this.status_message = None;
                         if focus_created_title {
-                            this.begin_task_cell_edit(created_id, EditableField::Title, window, cx);
+                            cx.spawn(async move |this, cx| {
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.begin_task_cell_edit(
+                                            created_id,
+                                            EditableField::Title,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            })
+                            .detach();
                         }
                     }
                     Err(err) => {
@@ -423,10 +438,9 @@ impl WorkspaceView {
                         this.status_message = Some("创建任务失败，请重试".into());
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -500,7 +514,7 @@ impl WorkspaceView {
                     let assignees_str = format_assignees(&task.assignees);
                     estimate_text_width(&assignees_str) * scale + 28.0
                 }
-                3 => estimate_text_width(&task.stage_display_label()) * scale + 40.0,
+                3 => estimate_text_width(&task.stage_display_label()) * scale + 54.0,
                 4 => {
                     let label_w = task
                         .release_id
@@ -755,6 +769,9 @@ impl WorkspaceView {
     /// Cancels adding a duplicate task and locates + highlights the existing task.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn cancel_duplicate_and_locate(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         let Some(prompt) = self.take_duplicate_prompt() else {
             return;
         };
@@ -766,6 +783,11 @@ impl WorkspaceView {
         self.sync_inspector_inputs(cx);
 
         if let Some(task) = self.tasks.iter().find(|t| t.id == target_id).cloned() {
+            if task.is_backlog() {
+                self.backlog_expanded = true;
+                cx.notify();
+                return;
+            }
             let visible = self.visible_tasks();
             let blocks = crate::gantt::layout::build_visual_blocks(&visible, &self.task_groups);
             let mut row_y = 0.0_f32;

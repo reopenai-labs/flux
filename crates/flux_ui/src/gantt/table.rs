@@ -85,21 +85,21 @@ fn render_release_cell(
                 .child(div().min_w_0().truncate().child(text_label))
                 .into_any_element()
         } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
-            // Overdue milestone: light red tint + red border/text + (+Xd) delta.
+            // Overdue milestone: opaque surface pill + danger border/text for >= 4.5:1 even on selected rows.
             div()
                 .max_w_full()
                 .h(px(21.0))
                 .px_1p5()
                 .rounded(px(4.0))
-                .bg(theme.danger.opacity(0.10))
+                .bg(theme.surface)
                 .border_1()
-                .border_color(theme.danger.opacity(0.55))
+                .border_color(theme.danger_text.opacity(0.65))
                 .flex()
                 .items_center()
                 .gap_0p5()
                 .text_size(theme.font_px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.danger)
+                .text_color(theme.danger_text)
                 .child(div().min_w_0().truncate().child(rel.version.clone()))
                 .child(div().flex_shrink_0().child(format!("(+{overdue}d)")))
                 .into_any_element()
@@ -111,8 +111,7 @@ fn render_release_cell(
                     .then_some(delta)
             })
         {
-            // Near-due (0..=3d): soft rose outline echoing the timeline release flag
-            // with a compact semantic countdown tag.
+            // Near-due (0..=3d): opaque surface pill + rose outline so contrast stays >= 4.5:1 on selected rows.
             let up_tokens = theme.release_flag_upcoming;
             let countdown = if days == 0 {
                 "· 今".to_string()
@@ -124,9 +123,9 @@ fn render_release_cell(
                 .h(px(21.0))
                 .px_1p5()
                 .rounded(px(4.0))
-                .bg(up_tokens.bg)
+                .bg(theme.surface)
                 .border_1()
-                .border_color(up_tokens.pole.opacity(0.45))
+                .border_color(up_tokens.pole.opacity(0.65))
                 .flex()
                 .items_center()
                 .gap_0p5()
@@ -156,7 +155,7 @@ fn render_release_cell(
     } else {
         div()
             .text_size(theme.font_px(12.0))
-            .text_color(theme.text_muted.opacity(0.65))
+            .text_color(theme.text_muted)
             .child("—")
             .into_any_element()
     };
@@ -572,12 +571,14 @@ pub(super) fn render_table_group_box(
                 )
                 .child(
                     div()
-                        .px_1()
+                        .px_1p5()
                         .rounded_full()
-                        .bg(group_color.opacity(0.2))
+                        .bg(group_color.opacity(if theme.is_dark { 0.16 } else { 0.10 }))
+                        .border_1()
+                        .border_color(group_color.opacity(0.45))
                         .text_size(theme.font_px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(group_color)
+                        .text_color(theme.text_primary)
                         .child(format!("{}", tasks.len())),
                 )
                 .into_any_element()
@@ -1160,13 +1161,13 @@ fn render_title_link_pill(
                     .path("link.svg")
                     .size(px(12.0))
                     .flex_shrink_0()
-                    .text_color(theme.text_muted.opacity(0.55))
+                    .text_color(theme.text_muted)
                     .group_hover("title-link-icon-group", move |s| {
                         s.text_color(theme.text_primary)
                     }),
             )
     } else {
-        let tooltip_text: SharedString = format!("{total_links} 个关联单据").into();
+        let tooltip_text: SharedString = format!("{total_links} 个关联链接").into();
         div()
             .id(("task-link-pill", raw_id))
             .group("title-link-icon-group")
@@ -1199,7 +1200,7 @@ fn render_title_link_pill(
                     .path("link.svg")
                     .size(px(12.0))
                     .flex_shrink_0()
-                    .text_color(theme.text_muted.opacity(0.60))
+                    .text_color(theme.text_muted)
                     .group_hover("title-link-icon-group", move |s| {
                         s.text_color(theme.text_primary)
                     }),
@@ -1208,7 +1209,7 @@ fn render_title_link_pill(
                 div()
                     .text_size(theme.font_px(10.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_muted.opacity(0.60))
+                    .text_color(theme.text_muted)
                     .group_hover("title-link-icon-group", move |s| {
                         s.text_color(theme.text_primary)
                     })
@@ -1427,7 +1428,7 @@ fn render_assignees_cell(
                             .px_1()
                             .rounded(px(3.0))
                             .bg(theme.surface_hover)
-                            .text_size(theme.font_px(9.5))
+                            .text_size(theme.font_px(10.0))
                             .text_color(theme.text_muted)
                             .child("离职"),
                     )
@@ -1596,8 +1597,23 @@ pub(super) fn render_stage_dropdown_cell(
 ) -> Stateful<Div> {
     let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
+    let lifecycle = task.lifecycle();
     let color: Hsla = theme.task_stage_pair(task).text;
     let label: SharedString = task.stage_display_label().into();
+    let (pill_bg, pill_border, dot_prefix) = match lifecycle {
+        flux_core::TaskLifecycle::NotStarted => (theme.surface_hover, theme.border, None),
+        flux_core::TaskLifecycle::WaitingForStage(_) => {
+            (theme.surface, color.opacity(0.60), Some("○"))
+        }
+        flux_core::TaskLifecycle::ActiveStage(_) => {
+            (color.opacity(0.15), color.opacity(0.28), Some("●"))
+        }
+        flux_core::TaskLifecycle::ReadyToShip | flux_core::TaskLifecycle::Shipped { .. } => (
+            theme.stage_release.fill.opacity(0.15),
+            theme.stage_release.text.opacity(0.35),
+            Some("●"),
+        ),
+    };
     let open_dropdown = view
         .active_dropdown()
         .copied()
@@ -1639,11 +1655,19 @@ pub(super) fn render_stage_dropdown_cell(
                 .px_2()
                 .py_0p5()
                 .rounded(px(5.0))
-                .bg(color.opacity(0.15))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .flex()
+                .items_center()
+                .gap_1()
                 .text_size(theme.font_px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
                 .whitespace_nowrap()
+                .when_some(dot_prefix, |el, dot| {
+                    el.child(div().text_size(theme.font_px(10.0)).child(dot))
+                })
                 .child(format!("{label} ▾")),
         )
         .when_some(open_dropdown, |el, dropdown| {

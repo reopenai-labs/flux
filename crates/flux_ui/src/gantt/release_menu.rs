@@ -179,13 +179,6 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            if let Some(ed) = self.timeline_release_editor.as_mut() {
-                ed.error = Some("正在执行其他操作，请稍后重试".into());
-            }
-            cx.notify();
-            return;
-        };
         if let Some(ed) = self.timeline_release_editor.as_mut() {
             ed.submitting = true;
             ed.error = None;
@@ -198,27 +191,27 @@ impl WorkspaceView {
         });
         let project_repo = self.project_repo.clone();
         let focus = self.focus_handle.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(release_id) = editing_id {
-                        project_repo.update_release(
-                            project_id,
-                            release_id,
-                            &version,
-                            release_date,
-                            released,
-                            &notes,
-                        )
-                    } else {
-                        project_repo.create_release(project_id, &version, release_date, &notes)
-                    }
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let same_project = this.selected_project_id == Some(project_id);
+        let switch_epoch = self.project_switch_epoch;
+        let window_handle = window.window_handle();
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                if let Some(release_id) = editing_id {
+                    project_repo.update_release(
+                        project_id,
+                        release_id,
+                        &version,
+                        release_date,
+                        released,
+                        &notes,
+                    )
+                } else {
+                    project_repo.create_release(project_id, &version, release_date, &notes)
+                }
+            },
+            move |this, result, cx| {
+                let same_project = this.selected_project_id == Some(project_id)
+                    && this.project_switch_epoch == switch_epoch;
                 match result {
                     Ok(saved) => {
                         if same_project {
@@ -236,7 +229,12 @@ impl WorkspaceView {
                                     date.day()
                                 ));
                             }
-                            window.focus(&focus, cx);
+                            cx.spawn(async move |_, cx| {
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    window.focus(&focus, cx);
+                                });
+                            })
+                            .detach();
                         }
                         this.refresh_project_releases_for(project_id, cx);
                     }
@@ -250,10 +248,10 @@ impl WorkspaceView {
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
+        cx.notify();
     }
 }
 
@@ -403,7 +401,14 @@ pub(super) fn render_timeline_release_menu(
             ));
     } else {
         // Scenario C: merged multi-release flag right-click
-        let count = release_ids.len();
+        let live_releases: Vec<_> = release_ids
+            .into_iter()
+            .filter_map(|rid| view.project_releases.iter().find(|r| r.id == rid).cloned())
+            .collect();
+        if live_releases.is_empty() {
+            return None;
+        }
+        let count = live_releases.len();
         card = card.child(
             div()
                 .px_2p5()
@@ -412,8 +417,9 @@ pub(super) fn render_timeline_release_menu(
                 .text_color(theme.text_muted)
                 .child(format!("该位置包含 {count} 个里程碑")),
         );
-        for (idx, rid) in release_ids.into_iter().enumerate() {
-            if let Some(release) = view.project_releases.iter().find(|r| r.id == rid).cloned() {
+        for (idx, release) in live_releases.into_iter().enumerate() {
+            let rid = release.id;
+            {
                 let date_str = release
                     .release_date
                     .map_or_else(|| "待定".to_string(), CivilDate::format_short);
@@ -737,33 +743,23 @@ impl WorkspaceView {
         {
             return false;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            if let Some(dialog) = self.publish_release_dialog.as_mut() {
-                dialog.error = Some("正在执行其他操作，请稍后重试".into());
-            } else {
-                self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            }
-            cx.notify();
-            return false;
-        };
         if let Some(dialog) = self.publish_release_dialog.as_mut() {
             dialog.submitting = true;
             dialog.error = None;
         }
         let project_repo = self.project_repo.clone();
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let outcome = project_repo.publish_release(project_id, release_id, &policy)?;
-                    let tasks = task_repo.list_by_project(project_id)?;
-                    Ok::<_, flux_storage::StorageError>((outcome, tasks))
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let same_project = this.selected_project_id == Some(project_id);
+        let switch_epoch = self.project_switch_epoch;
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                let outcome = project_repo.publish_release(project_id, release_id, &policy)?;
+                let tasks = task_repo.list_by_project(project_id)?;
+                Ok::<_, flux_storage::StorageError>((outcome, tasks))
+            },
+            move |this, result, cx| {
+                let same_project = this.selected_project_id == Some(project_id)
+                    && this.project_switch_epoch == switch_epoch;
                 let dialog_matches = this
                     .publish_release_dialog
                     .as_ref()
@@ -775,7 +771,11 @@ impl WorkspaceView {
                         }
                         if same_project {
                             let _ = this.next_tasks_epoch();
-                            this.apply_tasks_and_adapt_timeline(tasks);
+                            let merged: Vec<_> = tasks
+                                .into_iter()
+                                .map(|task| this.reapply_pending_task_ops(task))
+                                .collect();
+                            this.apply_tasks_and_adapt_timeline(merged);
                             this.clear_undo_stack();
                             this.trigger_inspector_save_feedback(cx);
                         }
@@ -791,10 +791,10 @@ impl WorkspaceView {
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
+        cx.notify();
         true
     }
 
@@ -809,20 +809,14 @@ impl WorkspaceView {
         if !self.project_releases.iter().any(|r| r.id == release_id) {
             return;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let project_repo = self.project_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { project_repo.unpublish_release(project_id, release_id) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let same_project = this.selected_project_id == Some(project_id);
+        let switch_epoch = self.project_switch_epoch;
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || project_repo.unpublish_release(project_id, release_id),
+            move |this, result, cx| {
+                let same_project = this.selected_project_id == Some(project_id)
+                    && this.project_switch_epoch == switch_epoch;
                 match result {
                     Ok(_) => {
                         this.refresh_project_releases_for(project_id, cx);
@@ -837,10 +831,10 @@ impl WorkspaceView {
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
+        cx.notify();
     }
 }
 
@@ -1260,7 +1254,8 @@ pub(super) fn render_publish_release_dialog(
                     .when(submitting, |el| el.opacity(0.55))
                     .when(!submitting, |el| {
                         el.cursor_pointer()
-                            .hover(move |s| s.opacity(0.9))
+                            .hover(move |s| s.bg(theme.accent_fill_hover))
+                            .active(move |s| s.bg(theme.accent_fill_active))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, window, cx| {
@@ -1291,6 +1286,13 @@ pub(super) fn render_publish_release_dialog(
                     MouseButton::Left,
                     cx.listener(|this, _ev, window, cx| {
                         cx.stop_propagation();
+                        if this
+                            .publish_release_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.submitting)
+                        {
+                            return;
+                        }
                         if this.active_date_picker().is_some() {
                             this.set_active_date_picker(None);
                             cx.notify();
@@ -1323,6 +1325,7 @@ pub(super) fn render_timeline_release_editor(
         .release_date
         .map_or_else(|| "选择日期（待定）".into(), |d| d.format_iso().into());
     let has_date = editor.release_date.is_some();
+    let submitting = editor.submitting;
     let error = editor.error.clone();
 
     let card = div()
@@ -1388,12 +1391,24 @@ pub(super) fn render_timeline_release_editor(
                 )
                 .child(date_label),
         )
-        .child(notes_input)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(theme.font_px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child("备注"),
+                )
+                .child(notes_input),
+        )
         .when_some(error, |el, err| {
             el.child(
                 div()
                     .text_size(theme.font_px(11.0))
-                    .text_color(theme.danger)
+                    .text_color(theme.danger_text)
                     .child(err),
             )
         })
@@ -1434,18 +1449,23 @@ pub(super) fn render_timeline_release_editor(
                         .bg(theme.accent_fill)
                         .flex()
                         .items_center()
-                        .cursor_pointer()
                         .text_size(theme.font_px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.on_accent)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, window, cx| {
-                                cx.stop_propagation();
-                                this.submit_timeline_release_editor(window, cx);
-                            }),
-                        )
-                        .child("保存"),
+                        .when(submitting, |el| el.opacity(0.6))
+                        .when(!submitting, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(theme.accent_fill_hover))
+                                .active(move |s| s.bg(theme.accent_fill_active))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, window, cx| {
+                                        cx.stop_propagation();
+                                        this.submit_timeline_release_editor(window, cx);
+                                    }),
+                                )
+                        })
+                        .child(if submitting { "保存中…" } else { "保存" }),
                 ),
         );
 

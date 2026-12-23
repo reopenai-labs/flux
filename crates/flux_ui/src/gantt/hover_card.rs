@@ -468,10 +468,10 @@ pub(super) fn render_timeline_hover_card(
     let (release_text, release_color): (SharedString, Hsla) = if let Some(rel) = release {
         if rel.released {
             let text = match rel.release_date {
-                Some(d) => format!("{} · 已于 {} 上线", rel.version, d.format_iso()),
+                Some(d) => format!("{} · {} 已上线", rel.version, d.format_short()),
                 None => format!("{} · 已上线", rel.version),
             };
-            (text.into(), theme.success)
+            (text.into(), theme.success_text)
         } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
             let date_part = rel
                 .release_date
@@ -645,7 +645,7 @@ pub(super) fn render_timeline_hover_card(
         });
 
     let mut card = div()
-        .w(px(316.0))
+        .w(px(336.0))
         .p_3()
         .rounded(px(10.0))
         .bg(theme.surface_elevated)
@@ -740,7 +740,7 @@ pub(super) fn render_timeline_hover_card(
                                         end.format_short(),
                                         task.duration_workdays(calendar)
                                     ),
-                                    None => "需求池（未排期）".to_string(),
+                                    None => "规划事项（未排期）".to_string(),
                                 }
                                 .into(),
                                 theme.text_primary,
@@ -815,7 +815,7 @@ pub(super) fn render_timeline_hover_card(
                         .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
-                        .child("关联单据"),
+                        .child("关联链接"),
                 )
                 .child(pills),
         );
@@ -1481,7 +1481,7 @@ impl HoverCardKey {
         let Some(hovered_id) = view.hovered_timeline_task else {
             return Self::Hidden;
         };
-        if !view.tasks.iter().any(|task| task.id == hovered_id) {
+        if !view.is_task_rendered_on_timeline(hovered_id) {
             return Self::Hidden;
         }
         let today = CivilDate::today();
@@ -1514,6 +1514,19 @@ impl HoverCardView {
         let subscription = cx.observe(workspace, |this, entity, cx| {
             let theme = *cx.global::<Theme>();
             let key = entity.read_with(cx, |view, _app| HoverCardKey::capture(view, theme));
+            if key == HoverCardKey::Hidden
+                && entity.read_with(cx, |view, _app| view.hovered_timeline_task.is_some())
+            {
+                let weak = entity.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.clear_timeline_hover() {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
             if this.last_key.as_ref() == Some(&key) {
                 return;
             }
@@ -1542,6 +1555,9 @@ impl Render for HoverCardView {
             let Some(hovered_id) = view.hovered_timeline_task else {
                 return div().into_any_element();
             };
+            if !view.is_task_rendered_on_timeline(hovered_id) {
+                return div().into_any_element();
+            }
             let Some(task) = view.tasks.iter().find(|task| task.id == hovered_id) else {
                 return div().into_any_element();
             };

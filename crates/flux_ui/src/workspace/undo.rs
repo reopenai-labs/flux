@@ -4,23 +4,7 @@ use flux_storage::{CalendarRepository, StorageError, TaskOrderSlot, TaskReposito
 use gpui::Context;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::error;
-
-/// RAII guard for in-flight background data writes that block undo/redo.
-pub(crate) struct DataWriteGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl Drop for DataWriteGuard {
-    fn drop(&mut self) {
-        let _ = self
-            .counter
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_sub(1))
-            });
-    }
-}
 
 const UNDO_STACK_LIMIT: usize = 10;
 
@@ -75,7 +59,7 @@ pub(super) struct UndoEntry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum UndoDirection {
+pub(crate) enum UndoDirection {
     Undo,
     Redo,
 }
@@ -215,22 +199,6 @@ pub(super) struct DeleteUndoSnapshot {
 }
 
 impl WorkspaceView {
-    /// Acquires permission for a normal (non-undo) async data write.
-    /// Acquires an RAII guard for a background data write.
-    ///
-    /// Refused while an undo/redo transaction is in flight so the two cannot
-    /// race on SQLite. Automatically releases when dropped (including on task
-    /// cancellation or early return).
-    pub(crate) fn acquire_data_write_token(&self) -> Option<DataWriteGuard> {
-        if self.undo_stack.is_in_flight() {
-            return None;
-        }
-        self.pending_data_writes.fetch_add(1, Ordering::SeqCst);
-        Some(DataWriteGuard {
-            counter: Arc::clone(&self.pending_data_writes),
-        })
-    }
-
     pub(crate) fn is_undo_in_flight(&self) -> bool {
         self.undo_stack.is_in_flight()
     }
@@ -315,19 +283,10 @@ impl WorkspaceView {
         self.run_undo_redo(UndoDirection::Redo, cx);
     }
 
-    fn can_handle_undo_redo(&self) -> bool {
-        let Some(project_id) = self.selected_project_id else {
+    pub(super) fn can_handle_undo_redo(&self) -> bool {
+        let Some(_project_id) = self.selected_project_id else {
             return false;
         };
-        let has_pending_stage_for_project = self
-            .tasks
-            .iter()
-            .any(|task| self.pending_stage_tasks.contains(&task.id));
-        let has_queued_write_for_project = self
-            .task_write_queue
-            .iter()
-            .any(|op| op.project_id() == project_id);
-        let has_in_flight_write_for_project = self.task_write_in_flight_project == Some(project_id);
         !self.settings_open
             && self.confirm_dialog().is_none()
             && self.project_form().is_none()
@@ -352,10 +311,6 @@ impl WorkspaceView {
             && self.inspector_release_notes_edit.is_none()
             && self.inspector_member_rename.is_none()
             && self.active_drag.is_none()
-            && !has_pending_stage_for_project
-            && !has_queued_write_for_project
-            && !has_in_flight_write_for_project
-            && self.pending_data_writes.load(Ordering::SeqCst) == 0
             && !self.undo_stack.is_in_flight()
     }
 
@@ -366,16 +321,35 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
+        self.enqueue_undo_barrier(project_id, direction, cx);
+    }
+
+    /// Starts an Undo/Redo operation popped from the unified FIFO write queue.
+    ///
+    /// Returns `true` when an async background transaction was spawned.
+    pub(super) fn start_queued_undo_redo(
+        &mut self,
+        project_id: ProjectId,
+        direction: UndoDirection,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
         let generation = self.undo_stack.generation();
         let Some((op_token, entry)) = self.undo_stack.begin(direction) else {
-            return;
+            return false;
         };
+        self.task_write_in_flight = true;
+        self.task_write_in_flight_project = Some(project_id);
+        let signal = Arc::clone(&self.write_in_flight_signal);
+        if let Ok(mut guard) = signal.0.lock() {
+            *guard = true;
+        }
         let epoch = self.next_tasks_epoch();
         self.clear_all_popovers();
         self.status_message = None;
         let task_repo = self.task_repo.clone();
         let calendar_repo = self.calendar_repo.clone();
         cx.spawn(async move |this, cx| {
+            let signal_bg = Arc::clone(&signal);
             let (entry, result) = cx
                 .background_executor()
                 .spawn(async move {
@@ -386,17 +360,26 @@ impl WorkspaceView {
                         &entry.op,
                         direction,
                     );
+                    if let Ok(mut guard) = signal_bg.0.lock() {
+                        *guard = false;
+                        signal_bg.1.notify_all();
+                    }
                     (entry, result)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.task_write_in_flight = false;
+                this.task_write_in_flight_project = None;
                 this.finish_undo_redo(
                     direction, op_token, generation, epoch, project_id, entry, result, cx,
                 );
+                this.pump_write_queue(cx);
+                cx.notify();
             });
         })
         .detach();
         cx.notify();
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -418,11 +401,19 @@ impl WorkspaceView {
             return;
         }
         if self.tasks_epoch != epoch {
-            if result.is_ok() {
-                self.undo_stack.finish_success(op_token, direction, entry);
-                self.resync_tasks_preserving_view(project_id, cx);
-            } else {
-                self.undo_stack.finish_failure(op_token, direction, entry);
+            match result {
+                Ok(outcome) => {
+                    self.undo_stack.finish_success(op_token, direction, entry);
+                    if outcome.reload_calendar {
+                        self.reload_calendar(cx);
+                    }
+                    self.resync_tasks_preserving_view(project_id, cx);
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to apply undo/redo");
+                    self.undo_stack.finish_failure(op_token, direction, entry);
+                    self.status_message = Some(format!("{}失败，请重试", direction.past_tense()));
+                }
             }
             return;
         }

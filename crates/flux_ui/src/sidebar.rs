@@ -454,7 +454,7 @@ fn render_project_row(
                     })
                     .when_some(release_badge, |row, (label, tone)| {
                         let color = match tone {
-                            ReleaseTone::Overdue => theme.danger,
+                            ReleaseTone::Overdue => theme.danger_text,
                             ReleaseTone::Soon => theme.warning.text,
                             ReleaseTone::Normal => theme.accent_text,
                         };
@@ -509,10 +509,12 @@ fn render_project_progress_footer(summary: ProjectTaskSummary, accent: Hsla, the
                     .px_1p5()
                     .py_0p5()
                     .rounded(px(4.0))
-                    .bg(theme.danger.opacity(0.14))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.danger_text.opacity(0.45))
                     .text_size(theme.font_px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.danger)
+                    .text_color(theme.danger_text)
                     .child(format!("P0 ×{}", summary.open_p0_tasks)),
             )
         })
@@ -674,7 +676,7 @@ fn render_expanded_project_card(
                                 window.focus(&this.focus_handle, cx);
                             }),
                         )
-                        .child("收起"),
+                        .child("取消"),
                 ),
         )
         .child(render_form_field(

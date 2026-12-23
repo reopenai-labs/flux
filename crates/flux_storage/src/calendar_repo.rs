@@ -369,8 +369,30 @@ fn parse_override_row(row: RawOverrideRow) -> Result<WorkdayOverride, StorageErr
     })?;
     let (project_id, task_id) = match row.scope.as_str() {
         "global" => (None, None),
-        "project" => (row.project_id.map(ProjectId), None),
-        "task" => (row.project_id.map(ProjectId), row.task_id.map(TaskId)),
+        "project" => {
+            let pid = row.project_id.ok_or_else(|| {
+                StorageError::InvalidData(format!(
+                    "override {} with scope 'project' is missing project_id",
+                    row.id
+                ))
+            })?;
+            (Some(ProjectId(pid)), None)
+        }
+        "task" => {
+            let pid = row.project_id.ok_or_else(|| {
+                StorageError::InvalidData(format!(
+                    "override {} with scope 'task' is missing project_id",
+                    row.id
+                ))
+            })?;
+            let tid = row.task_id.ok_or_else(|| {
+                StorageError::InvalidData(format!(
+                    "override {} with scope 'task' is missing task_id",
+                    row.id
+                ))
+            })?;
+            (Some(ProjectId(pid)), Some(TaskId(tid)))
+        }
         _ => {
             return Err(StorageError::InvalidData(format!(
                 "invalid override scope: {}",

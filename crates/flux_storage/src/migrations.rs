@@ -40,6 +40,9 @@ pub fn migrations() -> Migrations<'static> {
             "migrations/020_workday_overrides_project_integrity.sql"
         )),
         M::up(include_str!("migrations/021_task_backlog_schedule.sql")),
+        M::up(include_str!(
+            "migrations/022_task_constraints_and_triggers.sql"
+        )),
     ])
 }
 

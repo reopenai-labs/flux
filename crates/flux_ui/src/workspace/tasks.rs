@@ -701,6 +701,9 @@ impl WorkspaceView {
         clicked_wait_stage_id: Option<StageId>,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
@@ -713,6 +716,7 @@ impl WorkspaceView {
             self.selected_task_ids = vec![task_id];
         }
         self.selected_task_id = Some(task_id);
+        self.sync_inspector_inputs(cx);
         self.set_context_menu(Some(TaskContextMenu {
             task_id,
             date,
@@ -745,22 +749,16 @@ impl WorkspaceView {
         undo_label: &'static str,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            return false;
-        };
         let task_repo = self.task_repo.clone();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         self.status_message = None;
-
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { task_repo.create(&payload) })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || task_repo.create(&payload),
+            move |this, result, _cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
@@ -787,10 +785,9 @@ impl WorkspaceView {
                         this.status_message = Some("创建任务失败，请重试".into());
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
         true
     }
@@ -835,7 +832,7 @@ impl WorkspaceView {
             release_id: task.release_id,
             start_date,
             end_date,
-            status: task.status,
+            status: flux_core::TaskStatus::Pending,
         };
         self.create_task_async(project_id, payload, "复制任务", cx);
     }
@@ -847,24 +844,16 @@ impl WorkspaceView {
         undo_label: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(write_token) = self.acquire_data_write_token() else {
-            return;
-        };
         let task_repo = self.task_repo.clone();
-        let executor = cx.background_executor().clone();
-        let tasks_epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         self.status_message = None;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = executor
-                .spawn(async move {
-                    let _token = write_token;
-                    task_repo.create_backlog(&payload)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != tasks_epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || task_repo.create_backlog(&payload),
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
@@ -879,20 +868,19 @@ impl WorkspaceView {
                         this.apply_task_update_and_adapt_timeline(created);
                         this.set_single_selected_task(Some(created_id));
                         this.sync_inspector_inputs(cx);
-                        cx.notify();
                     }
                     Err(err) => {
                         error!(error = %err, "failed to create backlog task");
-                        this.status_message = Some(format!("创建需求失败：{err}"));
-                        cx.notify();
+                        this.status_message = Some(format!("创建规划事项失败：{err}"));
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
+        cx.notify();
     }
 
-    /// Moves an unfinished scheduled task back into the Backlog (需求池) by
+    /// Moves an unfinished scheduled task back into the Planning Backlog (规划事项) by
     /// unbinding its milestone and clearing its scheduled dates.
     pub(crate) fn move_task_to_backlog(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
         let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
@@ -907,7 +895,7 @@ impl WorkspaceView {
             schedule: Some(flux_core::TaskSchedule::Backlog),
             ..TaskPatch::default()
         };
-        self.queue_task_patch(task_id, patch, "退回需求池", cx);
+        self.queue_task_patch(task_id, patch, "移入规划事项", cx);
     }
 
     pub(crate) fn delete_task(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
@@ -975,9 +963,6 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
-        };
         let delete_snapshot = self.capture_delete_undo_snapshot(&task_ids);
         let undo_label: &'static str = if task_ids.len() > 1 {
             "删除多个任务"
@@ -987,35 +972,29 @@ impl WorkspaceView {
         // Mark tasks as tombstoned immediately so in-flight single-task writes
         // cannot resurrect them or push stale Undo snapshots on top of DeleteTasks.
         self.deleting_task_ids.extend(task_ids.iter().copied());
-        // Drop any queued writes targeting tasks being deleted so stale patches
-        // never execute against removed rows.
-        self.task_write_queue
-            .retain(|op| !op.targets_any_task(&task_ids));
-        for id in &task_ids {
-            self.pending_stage_tasks.remove(id);
-        }
+        // Prune queued writes targeting tasks being deleted (preserving healthy sibling
+        // tasks inside BatchFields per r6-P1-2).
+        let _ = self.prune_pending_task_ops(&task_ids);
         self.clear_deleted_task_ui_state(&task_ids, project_id, cx);
         let task_repo = self.task_repo.clone();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let cleanup_ids = task_ids.clone();
 
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.delete_many(&task_ids)?;
-                    let tasks = task_repo.list_by_project(project_id)?;
-                    let groups = task_repo.list_groups_by_project(project_id)?;
-                    Ok::<_, flux_storage::StorageError>((tasks, groups))
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                task_repo.delete_many(&task_ids)?;
+                let tasks = task_repo.list_by_project(project_id)?;
+                let groups = task_repo.list_groups_by_project(project_id)?;
+                Ok::<_, flux_storage::StorageError>((tasks, groups))
+            },
+            move |this, result, cx| {
                 for id in &cleanup_ids {
                     this.deleting_task_ids.remove(id);
                 }
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
@@ -1031,7 +1010,11 @@ impl WorkspaceView {
                         }
                         this.selected_task_ids
                             .retain(|id| !cleanup_ids.contains(id));
-                        this.apply_tasks_and_adapt_timeline(tasks);
+                        let merged: Vec<_> = tasks
+                            .into_iter()
+                            .map(|task| this.reapply_pending_task_ops(task))
+                            .collect();
+                        this.apply_tasks_and_adapt_timeline(merged);
                         this.sync_inspector_inputs(cx);
                         this.push_undo(
                             undo_label,
@@ -1048,12 +1031,12 @@ impl WorkspaceView {
                     Err(err) => {
                         error!(error = %err, "failed to delete task");
                         this.status_message = Some("删除任务失败，请重试".into());
+                        this.resync_tasks_preserving_view(project_id, cx);
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 }

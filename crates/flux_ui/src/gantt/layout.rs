@@ -10,7 +10,7 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const INSPECTOR_RAIL_WIDTH: f32 = 36.0;
-pub(crate) const INSPECTOR_RAIL_WIDTH_LABELED: f32 = 46.0;
+pub(crate) const INSPECTOR_RAIL_WIDTH_LABELED: f32 = 54.0;
 pub(crate) const INSPECTOR_DRAWER_WIDTH: f32 = 340.0;
 pub(crate) const MIN_INSPECTOR_WIDTH: f32 = 280.0;
 pub(crate) const MAX_INSPECTOR_WIDTH: f32 = 640.0;

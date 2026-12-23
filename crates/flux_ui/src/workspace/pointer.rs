@@ -189,6 +189,96 @@ impl WorkspaceView {
         }
     }
 
+    /// Clears all timeline hover, pending-timer, and stage/expected-marker hover states.
+    ///
+    /// Returns `true` when any hover field was previously populated.
+    pub(crate) fn clear_timeline_hover(&mut self) -> bool {
+        let had_any = self.hovered_timeline_task.is_some()
+            || self.hover_pending_task.is_some()
+            || self.hover_task_timer.is_some()
+            || self.bar_hovered_task.is_some()
+            || self.hovered_stage.is_some()
+            || self.hovered_wait_stage.is_some()
+            || self.hovered_expected_stage.is_some();
+        self.hovered_timeline_task = None;
+        self.hover_pending_task = None;
+        self.hover_task_timer = None;
+        self.bar_hovered_task = None;
+        self.hovered_stage = None;
+        self.hovered_wait_stage = None;
+        self.hovered_expected_stage = None;
+        had_any
+    }
+
+    /// Dismisses any visible or pending hover card during active scrolling while
+    /// preserving `bar_hovered_task` and stage hover state so moving slightly over
+    /// the same bar after scrolling stops re-triggers the card smoothly.
+    pub(crate) fn dismiss_hover_card_on_scroll(&mut self) -> bool {
+        let had_any = self.hovered_timeline_task.is_some()
+            || self.hover_pending_task.is_some()
+            || self.hover_task_timer.is_some();
+        self.hovered_timeline_task = None;
+        self.hover_pending_task = None;
+        self.hover_task_timer = None;
+        had_any
+    }
+
+    /// Lightweight re-trigger on mouse move over a task bar after scrolling dismissed
+    /// the hover card: starts a fresh 150ms timer only when no card is visible or pending.
+    pub(crate) fn retrigger_hover_card_on_bar_move(
+        &mut self,
+        task_id: TaskId,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.hovered_timeline_task.is_some()
+            || self.hover_pending_task.is_some()
+            || self.active_drag.is_some()
+            || !self.is_task_rendered_on_timeline(task_id)
+        {
+            return;
+        }
+        self.bar_hovered_task = Some(task_id);
+        self.hover_anchor = position;
+        self.hover_pending_task = Some(task_id);
+        self.hover_task_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.hover_pending_task == Some(task_id) {
+                    this.hover_pending_task = None;
+                    if this.bar_hovered_task == Some(task_id)
+                        && this.is_task_rendered_on_timeline(task_id)
+                    {
+                        this.hovered_timeline_task = Some(task_id);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    /// Returns `true` when `task_id` is currently eligible to be rendered as a
+    /// timeline bar (passes active filters and is not an unmounted historical or
+    /// sticky-collapsed row).
+    pub(crate) fn is_task_rendered_on_timeline(&self, task_id: TaskId) -> bool {
+        let visible = self.visible_tasks_cached_or_computed();
+        let Some(task) = visible.into_iter().find(|task| task.id == task_id) else {
+            return false;
+        };
+        if self.filters_active() {
+            return true;
+        }
+        if self.history_mode_active.get() {
+            return self.retained_history_tasks.contains(&task_id);
+        }
+        let today = CivilDate::today();
+        task.lifecycle_tier(&self.project_releases, today)
+            != flux_core::TaskLifecycleTier::Historical
+            || self.retained_history_tasks.contains(&task_id)
+    }
+
     pub(crate) fn set_hovered_timeline_task(
         &mut self,
         task_id: TaskId,
@@ -197,37 +287,48 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if hovered {
+            if !self.is_task_rendered_on_timeline(task_id) {
+                return;
+            }
+            let bar_changed = self.bar_hovered_task != Some(task_id);
             self.bar_hovered_task = Some(task_id);
             if self.hovered_timeline_task == Some(task_id)
                 || self.hover_pending_task == Some(task_id)
             {
                 return;
             }
+            let had_visible_card = self.hovered_timeline_task.is_some();
             self.hover_pending_task = Some(task_id);
             self.hovered_timeline_task = None;
             self.hover_anchor = window.mouse_position();
             self.hover_task_timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(220))
+                    .timer(Duration::from_millis(150))
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.hover_pending_task == Some(task_id) {
                         this.hover_pending_task = None;
-                        this.hovered_timeline_task = Some(task_id);
-                        cx.notify();
+                        if this.bar_hovered_task == Some(task_id)
+                            && this.is_task_rendered_on_timeline(task_id)
+                        {
+                            this.hovered_timeline_task = Some(task_id);
+                            cx.notify();
+                        }
                     }
                 });
             }));
-            cx.notify();
+            if had_visible_card || bar_changed {
+                cx.notify();
+            }
         } else {
+            let mut changed = false;
             if self.bar_hovered_task == Some(task_id) {
                 self.bar_hovered_task = None;
+                changed = true;
             }
-            let mut changed = false;
             if self.hover_pending_task == Some(task_id) {
                 self.hover_pending_task = None;
                 self.hover_task_timer = None;
-                changed = true;
             }
             if self.hovered_timeline_task == Some(task_id)
                 && self
@@ -258,9 +359,13 @@ impl WorkspaceView {
         let offset_days = timeline_start.days_between(default_left).max(0);
         let scroll_x = (offset_days as f32) * self.day_width();
         self.set_timeline_horizontal_scroll(scroll_x);
+        let needs_deferred_reapply =
+            scroll_x > 0.0 && f32::from(self.timeline_h_scroll.max_offset().x) <= 0.0;
+        self.pending_default_scroll.set(needs_deferred_reapply);
     }
 
     pub(crate) fn start_timeline_pan(&mut self, start_x: f32, cx: &mut Context<'_, Self>) {
+        self.dismiss_hover_card_on_scroll();
         let current_scroll = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
         self.set_panning_timeline(Some((start_x, current_scroll)));
         cx.notify();
@@ -271,12 +376,14 @@ impl WorkspaceView {
         start_x: f32,
         cx: &mut Context<'_, Self>,
     ) {
+        self.dismiss_hover_card_on_scroll();
         let current_scroll = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
         self.set_dragging_timeline_scrollbar(Some((start_x, current_scroll)));
         cx.notify();
     }
 
     pub(crate) fn jump_timeline_to_today(&mut self, cx: &mut Context<'_, Self>) {
+        self.clear_timeline_hover();
         self.retained_history_tasks.clear();
         self.retained_history_revision = self.retained_history_revision.wrapping_add(1);
         self.cached_history_view_range = None;
@@ -319,6 +426,7 @@ impl WorkspaceView {
         self.timeline_h_scroll
             .set_offset(point(px(clamped_x), px(0.0)));
         if (self.last_history_scroll_x.get() - clamped_x).abs() > 0.5 {
+            self.dismiss_hover_card_on_scroll();
             self.last_history_scroll_x.set(clamped_x);
             if self.timeline_release_menu().is_some() {
                 self.active_overlay = None;
@@ -484,6 +592,7 @@ impl WorkspaceView {
         }
         let delta_x = (self.last_history_scroll_x.get() - clamped_x).abs();
         if delta_x > 0.5 {
+            self.dismiss_hover_card_on_scroll();
             self.last_history_scroll_x.set(clamped_x);
             if self.timeline_release_menu().is_some() {
                 self.active_overlay = None;
@@ -509,6 +618,7 @@ impl WorkspaceView {
         if self.cached_history_view_range == Some((view_start, view_end)) {
             return;
         }
+        self.dismiss_hover_card_on_scroll();
         self.cached_history_view_range = Some((view_start, view_end));
 
         let dragged_task_id = self.active_dragged_task_id();
@@ -605,6 +715,17 @@ impl WorkspaceView {
         };
         if self.retained_history_tasks == next_retained {
             return;
+        }
+        let hovered_pruned = [
+            self.hovered_timeline_task,
+            self.hover_pending_task,
+            self.bar_hovered_task,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|id| self.retained_history_tasks.contains(&id) && !next_retained.contains(&id));
+        if hovered_pruned {
+            self.clear_timeline_hover();
         }
         self.retained_history_tasks = next_retained;
         self.retained_history_revision = self.retained_history_revision.wrapping_add(1);
@@ -1047,17 +1168,23 @@ impl WorkspaceView {
         }
         if let Some(drag) = self.take_expected_marker_drag() {
             if drag.current_date != drag.original_date {
+                let mut proceed = true;
                 if !self.selected_task_ids.contains(&drag.task_id) {
-                    let _ = self.flush_inspector_drafts(cx);
-                    self.set_single_selected_task(Some(drag.task_id));
-                    self.sync_inspector_inputs(cx);
+                    if self.flush_inspector_drafts(cx) {
+                        self.set_single_selected_task(Some(drag.task_id));
+                        self.sync_inspector_inputs(cx);
+                    } else {
+                        proceed = false;
+                    }
                 }
-                self.update_stage_plan_async(
-                    drag.task_id,
-                    drag.stage_id,
-                    Some(drag.current_date),
-                    cx,
-                );
+                if proceed {
+                    self.update_stage_plan_async(
+                        drag.task_id,
+                        drag.stage_id,
+                        Some(drag.current_date),
+                        cx,
+                    );
+                }
             }
             changed = true;
         }

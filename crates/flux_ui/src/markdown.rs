@@ -830,43 +830,53 @@ fn render_block(
                 let range = marker.byte_range.clone();
                 let checked = marker.checked;
                 let checkbox_el = div()
-                    .mt(px(3.0))
-                    .size(px(11.0))
+                    .size(px(20.0))
                     .flex_shrink_0()
-                    .rounded(px(2.0))
-                    .border_1()
-                    .border_color(if checked {
-                        theme.accent
-                    } else {
-                        theme.text_muted
-                    })
-                    .bg(if checked {
-                        theme.accent
-                    } else {
-                        gpui::transparent_black()
-                    })
+                    .rounded(px(4.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(theme.font_px(8.0))
-                    .text_color(theme.on_accent)
-                    .when(checked, |el| el.child("✓"))
                     .when(task_id.is_some(), |el| {
-                        el.cursor_pointer().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                if let Some(task_id) = task_id {
-                                    this.queue_toggle_checklist(
-                                        task_id,
-                                        range.clone(),
-                                        !checked,
-                                        cx,
-                                    );
-                                }
-                            }),
-                        )
-                    });
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(task_id) = task_id {
+                                        this.queue_toggle_checklist(
+                                            task_id,
+                                            range.clone(),
+                                            !checked,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                    })
+                    .child(
+                        div()
+                            .size(px(13.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(if checked {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            })
+                            .bg(if checked {
+                                theme.accent
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(theme.font_px(10.0))
+                            .line_height(px(10.0))
+                            .text_color(theme.on_accent)
+                            .when(checked, |el| el.child("✓")),
+                    );
                 row = row.child(checkbox_el);
             } else if let Some(marker) = marker {
                 row = row.child(

@@ -51,20 +51,6 @@ pub(super) fn conversion_error(
     )
 }
 
-pub(crate) fn parse_lenient_string_list(raw: &str, field: &str) -> Vec<String> {
-    match serde_json::from_str::<Vec<String>>(raw) {
-        Ok(items) => items,
-        Err(err) => {
-            tracing::warn!(
-                field,
-                error = %err,
-                "failed to parse JSON string list; falling back to empty list"
-            );
-            Vec::new()
-        }
-    }
-}
-
 fn parse_string_list_strict(
     raw: &str,
     column: usize,
@@ -133,9 +119,16 @@ pub(super) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<Task> {
                     format!("invalid end_date `{end_str}`"),
                 )
             })?;
+            if end_date < start_date {
+                return Err(conversion_error(
+                    8,
+                    rusqlite::types::Type::Text,
+                    format!("end_date `{end_str}` precedes start_date `{start_str}`"),
+                ));
+            }
             TaskSchedule::Scheduled {
                 start_date,
-                end_date: end_date.max(start_date),
+                end_date,
             }
         }
         _ => {

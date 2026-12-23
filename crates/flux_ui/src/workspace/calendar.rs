@@ -610,9 +610,6 @@ impl WorkspaceView {
         else {
             return;
         };
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
-        };
         self.set_date_cell_menu(None);
         let (start, end) = if start <= end {
             (start, end)
@@ -621,25 +618,25 @@ impl WorkspaceView {
         };
         let note_for_repo = note.clone();
         let repo = self.calendar_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    repo.add_override(
-                        Some(project_id),
-                        Some(task_id),
-                        start,
-                        end,
-                        effect,
-                        &note_for_repo,
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+        let switch_epoch = self.project_switch_epoch;
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                repo.add_override(
+                    Some(project_id),
+                    Some(task_id),
+                    start,
+                    end,
+                    effect,
+                    &note_for_repo,
+                )
+            },
+            move |this, result, cx| {
+                let same_project = this.selected_project_id == Some(project_id)
+                    && this.project_switch_epoch == switch_epoch;
                 match result {
                     Ok(id) => {
-                        if this.selected_project_id == Some(project_id) {
+                        if same_project {
                             let item = WorkdayOverride {
                                 id,
                                 project_id: Some(project_id),
@@ -656,42 +653,36 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to add workday override");
-                        if this.selected_project_id == Some(project_id) {
+                        if same_project {
                             this.status_message = Some("保存工作日覆盖失败，请重试".into());
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
     /// Deletes a manual workday override and refreshes the calendar.
     pub(crate) fn delete_workday_override(&mut self, id: i64, cx: &mut Context<'_, Self>) {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
-        };
         let origin_project_id = self.selected_project_id;
+        let switch_epoch = self.project_switch_epoch;
         let item = self
             .calendar_overrides
             .iter()
             .find(|item| item.id == id)
             .cloned();
         let repo = self.calendar_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { repo.delete_override(id) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+        self.enqueue_workspace_write(
+            origin_project_id,
+            move || repo.delete_override(id),
+            move |this, result, cx| {
+                let same_project = this.selected_project_id == origin_project_id
+                    && this.project_switch_epoch == switch_epoch;
                 match result {
                     Ok(()) => {
-                        if this.selected_project_id == origin_project_id
-                            && let Some(item) = item
-                        {
+                        if same_project && let Some(item) = item {
                             this.push_undo(
                                 "删除工作日覆盖",
                                 UndoOp::DeleteWorkdayOverride { item },
@@ -701,15 +692,14 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to delete workday override");
-                        if this.selected_project_id == origin_project_id {
+                        if same_project {
                             this.status_message = Some("删除工作日覆盖失败，请重试".into());
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 }

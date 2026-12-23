@@ -1658,12 +1658,8 @@ impl Render for TextInput {
                 }
             }))
             .on_action(cx.listener(|this, _: &PasteAction, window, cx| {
-                if let Some(range) = this.marked_range.take() {
-                    let start = clamp_char_boundary(&this.value, range.start);
-                    let end = clamp_char_boundary(&this.value, range.end.max(start));
-                    this.value.replace_range(start..end, "");
-                    this.selected_range = start..start;
-                    this.selection_reversed = false;
+                if this.marked_range.is_some() {
+                    return;
                 }
                 if this.paste_clipboard(cx) {
                     window.notify_text_input_changed(&this.focus_handle);

@@ -144,6 +144,9 @@ pub(crate) fn render_releases_panel(
                                 if this.inspector_adding_release {
                                     this.cancel_new_release_draft(cx);
                                 } else {
+                                    if !this.flush_inspector_drafts(cx) {
+                                        return;
+                                    }
                                     this.dismiss_inspector_transient_state(cx);
                                     this.inspector_adding_release = true;
                                     this.inspector_error = None;
@@ -406,7 +409,7 @@ fn render_section_label(title: &'static str, count: usize, theme: Theme) -> Div 
             div()
                 .text_size(theme.font_px(10.5))
                 .font_features(tabular_nums())
-                .text_color(theme.text_muted.opacity(0.8))
+                .text_color(theme.text_muted)
                 .child(count.to_string()),
         )
 }
@@ -526,7 +529,7 @@ fn render_release_card(
                         .flex()
                         .items_center()
                         .flex_shrink_0()
-                        .text_size(theme.font_px(9.5))
+                        .text_size(theme.font_px(10.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.accent_text)
                         .child("下一个"),

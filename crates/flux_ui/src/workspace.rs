@@ -2,7 +2,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use flux_config::{AppConfig, AppState};
 use flux_core::{
@@ -28,10 +27,10 @@ use crate::text_input::TextInput;
 /// Default widths (in logical px) for the 8 Gantt table columns:
 /// `[任务名称, 优先级, 负责人, 当前阶段, 预计上线, 开始日期, 结束日期, 备注]`.
 pub(crate) const DEFAULT_COL_WIDTHS: [f32; 8] =
-    [120.0, 72.0, 120.0, 104.0, 112.0, 108.0, 108.0, 120.0];
+    [120.0, 72.0, 120.0, 124.0, 112.0, 108.0, 108.0, 120.0];
 
 /// Minimum allowed width (in logical px) for each column when dragging dividers.
-pub(crate) const MIN_COL_WIDTHS: [f32; 8] = [96.0, 56.0, 76.0, 84.0, 96.0, 96.0, 96.0, 76.0];
+pub(crate) const MIN_COL_WIDTHS: [f32; 8] = [96.0, 56.0, 76.0, 112.0, 96.0, 96.0, 96.0, 76.0];
 
 /// Default visibility for the 8 Gantt table columns (`备注` hidden by default).
 pub(crate) const DEFAULT_COL_VISIBLE: [bool; 8] = [true, true, true, true, true, true, true, false];
@@ -907,6 +906,7 @@ pub struct WorkspaceView {
     active_cell_edit: Option<ActiveCellEdit>,
     group_name_edit: Option<GroupNameEditState>,
     tasks_epoch: u64,
+    pub(crate) project_switch_epoch: u64,
     pub(crate) projects_epoch: u64,
     calendar_epoch: u64,
     pub(crate) members_epoch: u64,
@@ -918,8 +918,9 @@ pub struct WorkspaceView {
     pub(crate) pending_stage_tasks: HashSet<TaskId>,
     pub(crate) deleting_task_ids: HashSet<TaskId>,
     pub(crate) task_write_queue: VecDeque<task_queue::TaskWriteOp>,
+    pub(crate) task_write_in_flight: bool,
     pub(crate) task_write_in_flight_project: Option<ProjectId>,
-    pending_data_writes: Arc<AtomicUsize>,
+    pub(crate) write_in_flight_signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     undo_stack: undo::UndoStack,
     pub(crate) markdown_cache: crate::markdown::MarkdownCache,
     pub(crate) markdown_edit: Option<MarkdownEditState>,
@@ -939,9 +940,12 @@ pub struct WorkspaceView {
     pub(crate) history_fade_in: HashMap<TaskId, std::time::Instant>,
     pub(crate) history_fade_task: Option<gpui::Task<()>>,
     pub(crate) last_history_scroll_x: std::cell::Cell<f32>,
+    pub(crate) last_body_scroll_y: std::cell::Cell<f32>,
     pub(crate) history_prune_task: Option<gpui::Task<()>>,
     pub(crate) history_anchor_row: std::cell::Cell<Option<(TaskId, f32)>>,
     pub(crate) history_mode_active: std::cell::Cell<bool>,
+    /// Set when `scroll_timeline_to_default` runs before the timeline container has laid out (`max_offset.x == 0`).
+    pub(crate) pending_default_scroll: std::cell::Cell<bool>,
     pub(crate) inspector_project_name_input: Entity<TextInput>,
     pub(crate) inspector_project_version_input: Entity<TextInput>,
     pub(crate) inspector_project_task_space_input: Entity<TextInput>,

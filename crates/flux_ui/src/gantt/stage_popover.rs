@@ -117,13 +117,13 @@ fn render_stage_confirm_card(
                         .flex()
                         .items_center()
                         .rounded(px(7.0))
-                        .bg(theme.danger)
+                        .bg(theme.danger_fill)
                         .text_size(theme.font_px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.on_accent)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(theme.danger.opacity(0.86)))
-                        .active(move |s| s.bg(theme.danger.opacity(0.78)))
+                        .hover(move |s| s.bg(theme.danger_fill.opacity(0.90)))
+                        .active(move |s| s.bg(theme.danger_fill.opacity(0.82)))
                         .when(confirm.confirm_focused, |el| {
                             el.shadow(confirm_focus_ring(theme))
                         })
@@ -601,11 +601,7 @@ pub(super) fn render_stage_menu(
             .iter()
             .any(|stage| stage.state() == StageState::Done);
         let (bg, fg, label) = if any_done {
-            (
-                theme.success.opacity(0.12),
-                theme.success,
-                "✓ 全部阶段已完成",
-            )
+            (theme.surface, theme.success_text, "✓ 全部阶段已完成")
         } else {
             (theme.surface_hover, theme.text_muted, "⊘ 流水线已结束")
         };
@@ -646,7 +642,7 @@ pub(super) fn render_stage_menu(
         let is_current = current_id == Some(stage_id);
         let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
         let (icon, icon_color) = match state {
-            StageState::Done => ("✓", theme.success),
+            StageState::Done => ("✓", theme.success_text),
             StageState::Skipped => ("⊘", theme.text_muted),
             StageState::InProgress => ("●", stage_color),
             StageState::Waiting => ("◌", theme.warning.text),
@@ -666,7 +662,7 @@ pub(super) fn render_stage_menu(
         let status_color = match state {
             StageState::InProgress => stage_color,
             StageState::Waiting => theme.warning.text,
-            StageState::Done => theme.success,
+            StageState::Done => theme.success_text,
             StageState::Skipped | StageState::NotStarted => theme.text_muted,
         };
         let label_color = if state == StageState::Skipped {
@@ -848,33 +844,16 @@ pub(super) fn render_stage_menu(
                     }),
                 )
                 .child("开始");
-            let status_layer = div()
-                .text_size(theme.font_px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_muted)
-                .whitespace_nowrap()
-                .child("未开始");
-            let right_slot = if is_jump_focused {
-                div()
-                    .w(px(jump_actions_width))
-                    .h(px(22.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_1()
-                    .child(secondary_button)
-                    .child(primary_button)
-            } else {
-                div()
-                    .w(px(jump_actions_width))
-                    .h(px(22.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .child(status_layer)
-            };
+            let right_slot = div()
+                .w(px(jump_actions_width))
+                .h(px(22.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .child(secondary_button)
+                .child(primary_button);
             row = row.child(right_slot);
         } else {
             row = row.child(

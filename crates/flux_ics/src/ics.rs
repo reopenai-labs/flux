@@ -485,11 +485,6 @@ fn tzid_offset_seconds(tzid: &str) -> Option<i64> {
     Some(minutes * 60)
 }
 
-fn parse_date_token(value: &str) -> Option<CivilDate> {
-    let empty = HashMap::new();
-    parse_event_time(value, &empty).map(|parsed| parsed.date)
-}
-
 fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
     let mut uid = String::new();
     let mut summary = String::new();
@@ -501,7 +496,7 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
     let mut recurrence_id = None;
     let mut cancelled = false;
     let mut special_day: Option<String> = None;
-    let mut duration_days: Option<i64> = None;
+    let mut duration_seconds: Option<i64> = None;
 
     for (name, params, value) in block {
         match name.as_str() {
@@ -528,7 +523,7 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
                 recurrence_id = parse_event_time(value, params).map(|parsed| parsed.date);
             }
             "STATUS" => cancelled = value.trim().eq_ignore_ascii_case("CANCELLED"),
-            "DURATION" => duration_days = parse_duration_days(value),
+            "DURATION" => duration_seconds = parse_duration_seconds(value),
             "X-APPLE-SPECIAL-DAY" => {
                 special_day = Some(value.trim().to_ascii_uppercase());
             }
@@ -546,8 +541,22 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
             let exclusive = end.is_date_only || end.seconds_of_day == 0;
             if exclusive { diff - 1 } else { diff }
         }
-    } else if let Some(days) = duration_days {
-        (days - 1).max(0)
+    } else if let Some(dur_secs) = duration_seconds {
+        if dur_secs <= 0 {
+            0
+        } else if start.is_date_only {
+            let days = dur_secs.saturating_add(86_399) / 86_400;
+            (days - 1).max(0)
+        } else {
+            let total_secs = i64::from(start.seconds_of_day).saturating_add(dur_secs);
+            let day_span = total_secs / 86_400;
+            let rem_secs = total_secs % 86_400;
+            if rem_secs == 0 {
+                (day_span - 1).max(0)
+            } else {
+                day_span.max(0)
+            }
+        }
     } else {
         0
     };
@@ -606,7 +615,7 @@ fn fallback_event_uid(
     format!("flux-{hash:016x}")
 }
 
-fn parse_duration_days(value: &str) -> Option<i64> {
+fn parse_duration_seconds(value: &str) -> Option<i64> {
     let owned = value.trim().to_ascii_uppercase();
     let trimmed = owned.strip_prefix('+').unwrap_or(&owned);
     let rest = trimmed.strip_prefix('P')?;
@@ -657,11 +666,7 @@ fn parse_duration_days(value: &str) -> Option<i64> {
     if !recognized {
         return None;
     }
-    if total_seconds == 0 {
-        Some(0)
-    } else {
-        Some((total_seconds.saturating_add(86_399)) / 86_400)
-    }
+    Some(total_seconds)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,16 +683,84 @@ struct ByDay {
     weekday: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UntilBound {
+    /// Date-only `UNTIL=YYYYMMDD`.
+    Date(CivilDate),
+    /// UTC timestamp `UNTIL=YYYYMMDDTHHMMSSZ` (epoch seconds).
+    UtcTimestamp(i64),
+    /// Floating local date-time `UNTIL=YYYYMMDDTHHMMSS`.
+    FloatingDateTime {
+        date: CivilDate,
+        seconds_of_day: u32,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct RRule {
     freq: Freq,
     interval: i64,
     count: Option<i64>,
-    until: Option<CivilDate>,
+    until: Option<UntilBound>,
     wkst: u8,
     by_month: Vec<u8>,
     by_month_day: Vec<i32>,
     by_day: Vec<ByDay>,
+}
+
+fn parse_until_bound(value: &str) -> Option<UntilBound> {
+    let empty = HashMap::new();
+    let parsed = parse_event_time(value, &empty)?;
+    if parsed.is_date_only {
+        return Some(UntilBound::Date(parsed.source_date));
+    }
+    match parsed.source_tz {
+        EventTimeZone::Utc => {
+            let utc_epoch = parsed
+                .source_date
+                .to_epoch_days()
+                .saturating_mul(86_400)
+                .saturating_add(i64::from(parsed.source_seconds));
+            Some(UntilBound::UtcTimestamp(utc_epoch))
+        }
+        EventTimeZone::Floating | EventTimeZone::Tzid(_) => Some(UntilBound::FloatingDateTime {
+            date: parsed.source_date,
+            seconds_of_day: parsed.source_seconds,
+        }),
+    }
+}
+
+fn source_instance_to_utc(date: CivilDate, seconds_of_day: u32, tz: &EventTimeZone) -> Option<i64> {
+    match tz {
+        EventTimeZone::Utc => Some(
+            date.to_epoch_days()
+                .saturating_mul(86_400)
+                .saturating_add(i64::from(seconds_of_day)),
+        ),
+        EventTimeZone::Tzid(tzid) => {
+            let trimmed = tzid.trim().trim_matches('"');
+            if let Some(datetime) = civil_datetime_from_parts(date, seconds_of_day)
+                && let Ok(time_zone) = jiff::tz::TimeZone::get(trimmed)
+                && let Ok(zoned) = time_zone.to_zoned(datetime)
+            {
+                return Some(zoned.timestamp().as_second());
+            }
+            let offset = tzid_offset_seconds(trimmed)?;
+            let naive_epoch = date
+                .to_epoch_days()
+                .saturating_mul(86_400)
+                .saturating_add(i64::from(seconds_of_day));
+            Some(naive_epoch.saturating_sub(offset))
+        }
+        EventTimeZone::Floating => {
+            let naive_epoch = date
+                .to_epoch_days()
+                .saturating_mul(86_400)
+                .saturating_add(i64::from(seconds_of_day));
+            let offset = flux_core::date::local_offset_seconds(naive_epoch);
+            Some(naive_epoch.saturating_sub(offset))
+        }
+    }
 }
 
 fn parse_weekday_code(code: &str) -> Option<u8> {
@@ -730,7 +803,7 @@ fn parse_rrule(raw: &str) -> Option<RRule> {
             }
             "INTERVAL" => interval = value.parse().ok().map_or(1, |v: i64| v.clamp(1, 10_000)),
             "COUNT" => count = value.parse().ok(),
-            "UNTIL" => until = parse_date_token(&value),
+            "UNTIL" => until = parse_until_bound(&value),
             "WKST" => {
                 if let Some(day) = parse_weekday_code(&value) {
                     wkst = day;
@@ -798,7 +871,11 @@ fn parse_by_day(token: &str) -> Option<ByDay> {
     let ordinal = if prefix.is_empty() {
         None
     } else {
-        Some(prefix.parse::<i32>().ok()?)
+        let parsed: i32 = prefix.parse().ok()?;
+        if parsed == 0 || !(-53..=53).contains(&parsed) {
+            return None;
+        }
+        Some(parsed)
     };
     Some(ByDay { ordinal, weekday })
 }
@@ -816,6 +893,8 @@ fn expand_event_dates(
             let expanded_source = expand_rrule(
                 rule,
                 event.source_dtstart,
+                event.source_seconds,
+                &event.source_tz,
                 accept_start.add_days(-1),
                 accept_end.add_days(1),
                 remaining_budget,
@@ -831,6 +910,8 @@ fn expand_event_dates(
             expand_rrule(
                 rule,
                 event.dtstart,
+                event.source_seconds,
+                &EventTimeZone::Floating,
                 accept_start,
                 accept_end,
                 remaining_budget,
@@ -852,6 +933,8 @@ fn expand_event_dates(
 fn expand_rrule(
     rule: &RRule,
     dtstart: CivilDate,
+    source_seconds: u32,
+    source_tz: &EventTimeZone,
     accept_start: CivilDate,
     accept_end: CivilDate,
     remaining_budget: &mut usize,
@@ -863,6 +946,8 @@ fn expand_rrule(
     let mut expander = RruleExpander {
         rule,
         dtstart,
+        source_seconds,
+        source_tz,
         accept_start,
         accept_end,
         max_generated,
@@ -883,6 +968,8 @@ fn expand_rrule(
 struct RruleExpander<'a> {
     rule: &'a RRule,
     dtstart: CivilDate,
+    source_seconds: u32,
+    source_tz: &'a EventTimeZone,
     accept_start: CivilDate,
     accept_end: CivilDate,
     max_generated: i64,
@@ -893,6 +980,33 @@ struct RruleExpander<'a> {
 }
 
 impl RruleExpander<'_> {
+    fn exceeds_until(&self, candidate: CivilDate) -> bool {
+        let Some(until) = self.rule.until else {
+            return false;
+        };
+        match until {
+            UntilBound::Date(until_date) => candidate > until_date,
+            UntilBound::UtcTimestamp(until_utc) => {
+                if let Some(instance_utc) =
+                    source_instance_to_utc(candidate, self.source_seconds, self.source_tz)
+                {
+                    instance_utc > until_utc
+                } else {
+                    let until_date = convert_utc_to_local(
+                        CivilDate::from_epoch_days(until_utc.div_euclid(86_400)),
+                        u32::try_from(until_utc.rem_euclid(86_400)).unwrap_or(0),
+                    )
+                    .0;
+                    candidate > until_date
+                }
+            }
+            UntilBound::FloatingDateTime {
+                date,
+                seconds_of_day,
+            } => (candidate, self.source_seconds) > (date, seconds_of_day),
+        }
+    }
+
     fn consume_iteration(&mut self) -> bool {
         if *self.remaining_budget == 0 {
             self.budget_exhausted = true;
@@ -906,9 +1020,7 @@ impl RruleExpander<'_> {
         if candidate < self.dtstart {
             return false;
         }
-        if let Some(until) = self.rule.until
-            && candidate > until
-        {
+        if self.exceeds_until(candidate) {
             return true;
         }
         if candidate > self.accept_end {
@@ -1502,5 +1614,43 @@ END:VCALENDAR\n";
         assert_ne!(occurrences[0].uid, occurrences[1].uid);
         assert!(occurrences[0].uid.starts_with("flux-"));
         assert!(occurrences[1].uid.starts_with("flux-"));
+    }
+
+    #[test]
+    fn rrule_until_utc_respects_source_timezone_across_midnight() {
+        // UTC+8 (Asia/Shanghai): event at 01:00 CST = 17:00Z previous day.
+        // Instances: Mar 1 01:00 CST (Feb 28 17:00Z), Mar 2 01:00 CST (Mar 1 17:00Z), Mar 3 01:00 CST (Mar 2 17:00Z).
+        // UNTIL=20260301T170000Z should include Mar 1 and Mar 2 (CST), and exclude Mar 3 (CST).
+        let ics_shanghai = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:cst-until\nSUMMARY:CST\n\
+DTSTART;TZID=Asia/Shanghai:20260301T010000\n\
+DTEND;TZID=Asia/Shanghai:20260301T020000\n\
+RRULE:FREQ=DAILY;UNTIL=20260301T170000Z\n\
+END:VEVENT\nEND:VCALENDAR\n";
+        let occ_cst =
+            parse_ics(ics_shanghai, day("2026-02-25"), day("2026-03-10")).expect("parse cst");
+        assert_eq!(occ_cst.len(), 2);
+
+        // UTC-5 (America/New_York): event at 22:00 EST = 03:00Z next day.
+        // Instances: Jan 1 22:00 EST (Jan 2 03:00Z), Jan 2 22:00 EST (Jan 3 03:00Z), Jan 3 22:00 EST (Jan 4 03:00Z).
+        // UNTIL=20260103T030000Z should include Jan 1 and Jan 2 (EST), and exclude Jan 3 (EST).
+        let ics_ny = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:est-until\nSUMMARY:EST\n\
+DTSTART;TZID=America/New_York:20260101T220000\n\
+DTEND;TZID=America/New_York:20260101T230000\n\
+RRULE:FREQ=DAILY;UNTIL=20260103T030000Z\n\
+END:VEVENT\nEND:VCALENDAR\n";
+        let occ_ny = parse_ics(ics_ny, day("2025-12-30"), day("2026-01-10")).expect("parse est");
+        assert_eq!(occ_ny.len(), 2);
+    }
+
+    #[test]
+    fn duration_timed_event_crosses_midnight_into_next_day() {
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:overnight-dur\nSUMMARY:Overnight\n\
+DTSTART:20260501T230000\n\
+DURATION:PT2H\n\
+END:VEVENT\nEND:VCALENDAR\n";
+        let occ = parse_ics(ics, day("2026-05-01"), day("2026-05-05")).expect("parse");
+        assert_eq!(occ.len(), 1);
+        assert_eq!(occ[0].start, day("2026-05-01"));
+        assert_eq!(occ[0].end, day("2026-05-02"));
     }
 }

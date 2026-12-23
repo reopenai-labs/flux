@@ -1,5 +1,5 @@
 use flux_config::{AppConfig, DEFAULT_SIDEBAR_TRANSPARENCY, FontSizePreset, ThemeMode};
-use flux_core::{CalendarSpanKind, DayKind, StageKey, Task, TaskPriority, TaskStatus};
+use flux_core::{CalendarSpanKind, DayKind, StageKey, Task, TaskPriority};
 use gpui::{Global, Hsla, Pixels, WindowAppearance, px, rgb};
 
 /// A semantic color pair distinguishing decorative fills from accessible text colors.
@@ -52,6 +52,8 @@ pub struct Theme {
     pub font_delta: f32,
     pub background: Hsla,
     pub sidebar: Hsla,
+    /// Subtle recessed surface for the Planning Backlog (规划事项) tray.
+    pub backlog_surface: Hsla,
     /// Translucent tint layered over the native macOS sidebar material.
     ///
     /// Its opacity is controlled continuously by `sidebar_transparency`
@@ -90,7 +92,10 @@ pub struct Theme {
     pub accent_text: Hsla,
     pub on_accent: Hsla,
     pub danger: Hsla,
+    pub danger_text: Hsla,
+    pub danger_fill: Hsla,
     pub success: Hsla,
+    pub success_text: Hsla,
     pub stage_design: ColorPair,
     pub stage_dev: ColorPair,
     pub stage_integration: ColorPair,
@@ -120,6 +125,7 @@ impl Theme {
             font_delta: 0.0,
             background: rgb(0x00F5_F5F7).into(),
             sidebar,
+            backlog_surface: rgb(0x00FC_FCFD).into(),
             sidebar_vibrant: sidebar_vibrant_for(sidebar, DEFAULT_SIDEBAR_TRANSPARENCY),
             sidebar_control: gpui::white().opacity(0.62),
             sidebar_hover: gpui::black().opacity(0.06),
@@ -142,15 +148,18 @@ impl Theme {
             calendar_event: pair(0x0064_748B, 0x0047_5569),
             text_primary: rgb(0x001D_1D1F).into(),
             text_secondary: rgb(0x0048_484A).into(),
-            text_muted: rgb(0x0058_585E).into(),
+            text_muted: rgb(0x0059_5D66).into(),
             accent: rgb(0x0000_7AFF).into(),
             accent_fill: rgb(0x0000_71EC).into(),
             accent_fill_hover: rgb(0x0000_62CE).into(),
             accent_fill_active: rgb(0x0000_51AC).into(),
-            accent_text: rgb(0x0000_62CE).into(),
+            accent_text: rgb(0x0000_55B8).into(),
             on_accent: rgb(0x00FF_FFFF).into(),
-            danger: rgb(0x00C9_2A2A).into(),
-            success: rgb(0x0015_803D).into(),
+            danger: rgb(0x00B4_2318).into(),
+            danger_text: rgb(0x00B4_2318).into(),
+            danger_fill: rgb(0x00B4_2318).into(),
+            success: rgb(0x000F_6A30).into(),
+            success_text: rgb(0x000F_6A30).into(),
             stage_design: pair(0x000D_7A72, 0x000F_5E58),
             stage_dev: pair(0x0025_63EB, 0x001D_4ED8),
             stage_integration: pair(0x0003_69A1, 0x0007_5985),
@@ -193,21 +202,22 @@ impl Theme {
 
     /// macOS Dark appearance palette.
     pub fn dark() -> Self {
-        let sidebar: Hsla = rgb(0x001A_1A1D).into();
+        let sidebar: Hsla = rgb(0x0019_1A1E).into();
         Self {
             is_dark: true,
             font_delta: 0.0,
             background: rgb(0x0014_1416).into(),
             sidebar,
+            backlog_surface: rgb(0x001B_1B1F).into(),
             sidebar_vibrant: sidebar_vibrant_for(sidebar, DEFAULT_SIDEBAR_TRANSPARENCY),
             sidebar_control: gpui::white().opacity(0.08),
             sidebar_hover: gpui::white().opacity(0.07),
             sidebar_active: gpui::white().opacity(0.13),
             sidebar_selected: Hsla::from(rgb(0x000A_84FF)).opacity(0.22),
-            surface: rgb(0x001F_1F23).into(),
-            surface_elevated: rgb(0x0026_272C).into(),
-            surface_hover: rgb(0x002A_2A2F).into(),
-            surface_active: rgb(0x0033_3339).into(),
+            surface: rgb(0x001E_1F24).into(),
+            surface_elevated: rgb(0x002A_2B31).into(),
+            surface_hover: rgb(0x002A_2B31).into(),
+            surface_active: rgb(0x0032_343C).into(),
             surface_selected: rgb(0x001B_3252).into(),
             border: gpui::white().opacity(0.11),
             grid_line: gpui::white().opacity(0.06),
@@ -221,15 +231,18 @@ impl Theme {
             calendar_event: pair(0x0094_A3B8, 0x00CB_D5E1),
             text_primary: rgb(0x00F5_F5F7).into(),
             text_secondary: rgb(0x00C7_C7CC).into(),
-            text_muted: rgb(0x0098_989F).into(),
+            text_muted: rgb(0x00A1_A1AA).into(),
             accent: rgb(0x000A_84FF).into(),
             accent_fill: rgb(0x0009_74DF).into(),
             accent_fill_hover: rgb(0x000B_6FD6).into(),
             accent_fill_active: rgb(0x0007_5EB6).into(),
-            accent_text: rgb(0x005A_B0FF).into(),
+            accent_text: rgb(0x0060_B3FF).into(),
             on_accent: rgb(0x00FF_FFFF).into(),
-            danger: rgb(0x00FF_6961).into(),
-            success: rgb(0x0032_D74B).into(),
+            danger: rgb(0x00FF_7B72).into(),
+            danger_text: rgb(0x00FF_7B72).into(),
+            danger_fill: rgb(0x00C9_2A2A).into(),
+            success: rgb(0x004A_D963).into(),
+            success_text: rgb(0x004A_D963).into(),
             stage_design: pair(0x000D_7A72, 0x005E_EAD4),
             stage_dev: pair(0x0025_63EB, 0x0093_C5FD),
             stage_integration: pair(0x0003_69A1, 0x007D_D3FC),
@@ -326,21 +339,15 @@ impl Theme {
         }
     }
 
-    /// Returns the stage color pair representing a task's current display stage.
+    /// Returns the stage color pair representing a task's current lifecycle state (v7-P2-7).
     pub fn task_stage_pair(&self, task: &Task) -> ColorPair {
-        if task.stages.is_empty() {
-            match task.status {
-                TaskStatus::Pending => self.priority_p2,
-                TaskStatus::InProgress => self.stage_dev,
-                TaskStatus::Testing => self.stage_test,
-                TaskStatus::Uat => self.stage_uat,
-                TaskStatus::Done => self.stage_release,
+        match task.lifecycle() {
+            flux_core::TaskLifecycle::NotStarted => self.priority_p2,
+            flux_core::TaskLifecycle::ActiveStage(key)
+            | flux_core::TaskLifecycle::WaitingForStage(key) => self.stage_pair(key),
+            flux_core::TaskLifecycle::ReadyToShip | flux_core::TaskLifecycle::Shipped { .. } => {
+                self.stage_release
             }
-        } else {
-            let key = task
-                .current_stage()
-                .map_or(StageKey::Release, |stage| stage.stage_key);
-            self.stage_pair(key)
         }
     }
 
@@ -473,9 +480,27 @@ mod tests {
         ]
     }
 
+    fn composite_over(fg: Hsla, bg: Hsla) -> Hsla {
+        let fg_rgb = fg.to_rgb();
+        let bg_rgb = bg.to_rgb();
+        let alpha = fg_rgb.a.clamp(0.0, 1.0);
+        let red = fg_rgb.r * alpha + bg_rgb.r * (1.0 - alpha);
+        let green = fg_rgb.g * alpha + bg_rgb.g * (1.0 - alpha);
+        let blue = fg_rgb.b * alpha + bg_rgb.b * (1.0 - alpha);
+        gpui::Rgba {
+            r: red,
+            g: green,
+            b: blue,
+            a: 1.0,
+        }
+        .into()
+    }
+
     #[test]
     fn semantic_color_pairs_meet_wcag_aa() {
         for (mode, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let sidebar_hover_bg = composite_over(theme.sidebar_hover, theme.sidebar);
+            let sidebar_selected_bg = composite_over(theme.sidebar_selected, theme.sidebar);
             for (name, pair) in semantic_pairs(&theme) {
                 assert_aa(
                     &format!("{mode} {name}.text on surface"),
@@ -487,6 +512,11 @@ mod tests {
                     pair.text,
                     theme.background,
                 );
+                assert_aa(
+                    &format!("{mode} {name}.text on backlog_surface"),
+                    pair.text,
+                    theme.backlog_surface,
+                );
             }
             for (name, fill) in [
                 ("stage_design", theme.stage_design.fill),
@@ -497,7 +527,7 @@ mod tests {
                 ("stage_release", theme.stage_release.fill),
             ] {
                 assert_aa(
-                    &format!("{mode} on_accent on {name}.fill"),
+                    &format!("{mode} on_accent on {name}.fill (pin/pill)"),
                     theme.on_accent,
                     fill,
                 );
@@ -507,29 +537,53 @@ mod tests {
                 ("text_secondary", theme.text_secondary),
                 ("text_muted", theme.text_muted),
                 ("accent_text", theme.accent_text),
-                ("danger", theme.danger),
-                ("success", theme.success),
+                ("danger_text", theme.danger_text),
+                ("success_text", theme.success_text),
             ] {
-                assert_aa(
-                    &format!("{mode} {name} on surface"),
-                    foreground,
-                    theme.surface,
-                );
-                assert_aa(
-                    &format!("{mode} {name} on background"),
-                    foreground,
-                    theme.background,
-                );
+                for (bg_name, bg) in [
+                    ("surface", theme.surface),
+                    ("background", theme.background),
+                    ("backlog_surface", theme.backlog_surface),
+                    ("surface_hover", theme.surface_hover),
+                    ("surface_active", theme.surface_active),
+                    ("surface_selected", theme.surface_selected),
+                    ("sidebar_hover", sidebar_hover_bg),
+                    ("sidebar_selected", sidebar_selected_bg),
+                ] {
+                    // text_muted on surface_active / surface_selected is only used for
+                    // primary/secondary/semantic roles, while semantic roles must pass everywhere.
+                    if name == "text_muted"
+                        && matches!(
+                            bg_name,
+                            "surface_active" | "surface_selected" | "sidebar_selected"
+                        )
+                    {
+                        continue;
+                    }
+                    assert_aa(&format!("{mode} {name} on {bg_name}"), foreground, bg);
+                }
             }
             for (name, fill) in [
                 ("accent_fill", theme.accent_fill),
                 ("accent_fill_hover", theme.accent_fill_hover),
                 ("accent_fill_active", theme.accent_fill_active),
+                ("danger_fill", theme.danger_fill),
             ] {
                 assert_aa(
                     &format!("{mode} on_accent on {name}"),
                     theme.on_accent,
                     fill,
+                );
+            }
+            // Group badge contrast check: neutral text_primary on group tinted surface.
+            for (idx, &hex) in flux_core::GROUP_COLORS.iter().enumerate() {
+                let tint =
+                    Hsla::from(gpui::rgb(hex)).opacity(if theme.is_dark { 0.16 } else { 0.10 });
+                let badge_bg = composite_over(tint, theme.surface);
+                assert_aa(
+                    &format!("{mode} group_badge[{idx}] text_primary"),
+                    theme.text_primary,
+                    badge_bg,
                 );
             }
         }

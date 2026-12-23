@@ -646,11 +646,23 @@ fn render_gantt_body(
     let visible = view.col_visible;
     let total_cols_width = view.total_table_columns_width();
     let pane_width = view.table_pane_width.min(total_cols_width);
-    let max_timeline_scroll = f32::from(view.timeline_h_scroll.max_offset().x).max(0.0);
-    let timeline_scroll_left =
-        f32::from(view.timeline_h_scroll.offset().x).clamp(-max_timeline_scroll, 0.0);
     let timeline_viewport_width =
         (gantt_width - if view.calendar_only { 0.0 } else { pane_width }).max(day_width);
+    let computed_max_scroll = (total_timeline_width - timeline_viewport_width).max(0.0);
+    let handle_max_scroll = f32::from(view.timeline_h_scroll.max_offset().x).max(0.0);
+    if handle_max_scroll > 0.0 && view.pending_default_scroll.get() {
+        view.pending_default_scroll.set(false);
+        if f32::from(view.timeline_h_scroll.offset().x) >= 0.0 {
+            view.scroll_timeline_to_default();
+        }
+    }
+    let max_timeline_scroll = if handle_max_scroll > 0.0 {
+        handle_max_scroll
+    } else {
+        computed_max_scroll
+    };
+    let timeline_scroll_left =
+        f32::from(view.timeline_h_scroll.offset().x).clamp(-max_timeline_scroll, 0.0);
     #[allow(clippy::cast_possible_truncation)]
     let view_start_offset = ((-timeline_scroll_left).max(0.0) / day_width).floor() as i64;
     #[allow(clippy::cast_possible_truncation)]
@@ -770,11 +782,27 @@ fn render_gantt_body(
     let bottom_chrome_h = H_SCROLLBAR_HEIGHT + CALENDAR_TRACK_HEIGHT;
     let available_body_h =
         (window_height - 52.0 - header_h - sticky_bar_h - bottom_chrome_h).max(0.0);
-    let (blank_rows, rows_height) = vertical_scroll_metrics(
+    let backlog_max_body_h = (available_body_h * 0.42).clamp(80.0, 260.0);
+    let backlog_count = view.tasks.iter().filter(|t| t.is_backlog()).count();
+    let backlog_reserved_h = if view.calendar_only {
+        0.0
+    } else if view.backlog_expanded {
+        #[allow(clippy::cast_precision_loss)]
+        let est_rows_h = ((backlog_count + 2) as f32) * ROW_HEIGHT;
+        HISTORY_RELEASE_HEADER_HEIGHT + 1.0 + est_rows_h.min(backlog_max_body_h)
+    } else {
+        HISTORY_RELEASE_HEADER_HEIGHT + 1.0
+    };
+    let (blank_rows, base_rows_height) = vertical_scroll_metrics(
         content_height,
         available_body_h,
         filters_active || collapse_active_to_sticky_bar,
     );
+    let rows_height = if content_height + backlog_reserved_h > available_body_h {
+        (content_height + backlog_reserved_h).max(base_rows_height)
+    } else {
+        base_rows_height
+    };
     view.last_rendered_blank_rows.set(blank_rows);
 
     let summary_available_width = (pane_width - BOTTOM_SUMMARY_HORIZONTAL_INSET).max(0.0);
@@ -998,6 +1026,15 @@ fn render_gantt_body(
                         .overflow_y_scroll()
                         .restrict_scroll_to_axis()
                         .track_scroll(&view.task_v_scroll)
+                        .on_scroll(cx.listener(|this, _event, _window, cx| {
+                            let cur_y = f32::from(this.task_v_scroll.offset().y);
+                            if (this.last_body_scroll_y.get() - cur_y).abs() > 0.5 {
+                                this.last_body_scroll_y.set(cur_y);
+                                if this.dismiss_hover_card_on_scroll() {
+                                    cx.notify();
+                                }
+                            }
+                        }))
                         .child(
                             div()
                                 .w_full()
@@ -1159,7 +1196,7 @@ fn render_gantt_body(
                                                                             .when(rid.is_some(), |el| {
                                                                                 el.child(
                                                                                     div()
-                                                                                        .text_size(px(9.0))
+                                                                                        .text_size(theme.font_px(10.0))
                                                                                         .child("✓"),
                                                                                 )
                                                                             })
@@ -1234,6 +1271,13 @@ fn render_gantt_body(
                                         .restrict_scroll_to_axis()
                                         .track_scroll(&view.timeline_h_scroll)
                                         .cursor_grab()
+                                        .on_hover(cx.listener(
+                                            |this, hovered: &bool, _window, cx| {
+                                                if !*hovered && this.clear_timeline_hover() {
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
                                         .on_scroll(cx.listener(|this, _event, _window, cx| {
                                             this.on_timeline_scroll(cx);
                                         }))
@@ -1498,21 +1542,38 @@ fn render_gantt_body(
                 ),
         )
         .when(!view.calendar_only, |el| {
-            let backlog_tasks = view.backlog_tasks();
-            let backlog_count = backlog_tasks.len();
             let expanded = view.backlog_expanded;
             let arrow = if expanded { "▾" } else { "▸" };
-            let max_drawer_body_h = (available_body_h * 0.55).clamp(120.0, 300.0);
+            let backlog_tasks = if expanded {
+                view.backlog_tasks()
+            } else {
+                Vec::new()
+            };
             let backlog_drawer = div()
                 .id("pinned-backlog-drawer")
                 .absolute()
                 .left_0()
                 .bottom(px(bottom_chrome_h))
                 .w(px(pane_width))
-                .bg(theme.surface)
+                .bg(theme.backlog_surface)
                 .border_t_1()
                 .border_r_1()
                 .border_color(theme.border)
+                .shadow(vec![BoxShadow {
+                    color: gpui::black().opacity(if theme.is_dark { 0.24 } else { 0.06 }),
+                    offset: point(px(0.0), px(-2.0)),
+                    blur_radius: px(6.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+                .drag_over::<DraggedTask>(move |style, _, _, _| {
+                    style.border_t_2().border_color(theme.accent)
+                })
+                .on_drop(cx.listener(|this, dragged: &DraggedTask, _window, cx| {
+                    for &tid in dragged.task_ids.iter() {
+                        this.move_task_to_backlog(tid, cx);
+                    }
+                }))
                 .flex()
                 .flex_col()
                 .child(
@@ -1549,7 +1610,7 @@ fn render_gantt_body(
                                 .text_size(theme.font_px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_secondary)
-                                .child("需求池"),
+                                .child("规划事项"),
                         )
                         .child(
                             div()
@@ -1566,10 +1627,10 @@ fn render_gantt_body(
                         div()
                             .id("pinned-backlog-scroll")
                             .w_full()
-                            .max_h(px(max_drawer_body_h))
+                            .max_h(px(backlog_max_body_h))
                             .overflow_y_scroll()
                             .overflow_x_hidden()
-                            .bg(theme.surface)
+                            .bg(theme.backlog_surface)
                             .child(
                                 div()
                                     .relative()
@@ -1738,7 +1799,7 @@ impl ProgressBucket {
             Self::Dev => "开",
             Self::Integration => "联",
             Self::Test => "测",
-            Self::Uat => "U",
+            Self::Uat => "UAT",
             Self::Waiting => "等",
             Self::Delayed => "延",
             Self::Release => "上",
@@ -1921,9 +1982,10 @@ fn footer_text_button(
 }
 
 const PROGRESS_BLOCK_PADDING_X: f32 = 6.0;
-const PROGRESS_BLOCK_COMPACT_PADDING_X: f32 = 2.0;
-const PROGRESS_BLOCK_CONTENT_GAP: f32 = 4.0;
-const PROGRESS_BLOCK_COMPACT_GAP: f32 = 1.0;
+const PROGRESS_BLOCK_COMPACT_PADDING_X: f32 = 3.0;
+const PROGRESS_BLOCK_CONTENT_GAP: f32 = 5.0;
+const PROGRESS_BLOCK_COMPACT_GAP: f32 = 3.0;
+const PROGRESS_BAR_OUTER_GAP: f32 = 4.0;
 const PROGRESS_BLOCK_BORDER_X: f32 = 2.0;
 const PROGRESS_BLOCK_MIN_DIGITS: usize = 2;
 const PROGRESS_BLOCK_COMPACT_MIN_DIGITS: usize = 1;
@@ -2034,8 +2096,8 @@ fn progress_bar_total_width(
     theme: &Theme,
     compact: bool,
 ) -> f32 {
-    let gap = if compact {
-        PROGRESS_BLOCK_COMPACT_GAP
+    let outer_gap = if compact {
+        PROGRESS_BAR_OUTER_GAP
     } else {
         PROGRESS_BLOCK_CONTENT_GAP
     };
@@ -2051,7 +2113,7 @@ fn progress_bar_total_width(
         .sum();
     let separator_width = progress_bar_separator_width(compact);
     // Eight blocks plus one separator produce eight flex gaps.
-    blocks_width + separator_width + gap * f32_from_usize(VISIBLE_PROGRESS_BUCKETS.len())
+    blocks_width + separator_width + outer_gap * f32_from_usize(VISIBLE_PROGRESS_BUCKETS.len())
 }
 
 fn progress_bar_density(
@@ -2097,6 +2159,11 @@ fn render_stage_progress_bar(
     } else {
         PROGRESS_BLOCK_MIN_DIGITS
     };
+    let outer_gap = if compact {
+        PROGRESS_BAR_OUTER_GAP
+    } else {
+        PROGRESS_BLOCK_CONTENT_GAP
+    };
     let number_width = progress_block_number_width(counts, &theme, min_digits);
     let background_alpha = if theme.is_dark { 0.18 } else { 0.10 };
     let selected_alpha = if theme.is_dark { 0.34 } else { 0.24 };
@@ -2106,7 +2173,7 @@ fn render_stage_progress_bar(
         .min_w_0()
         .flex()
         .items_center()
-        .gap(px(gap))
+        .gap(px(outer_gap))
         .h(px(20.0))
         .flex_shrink_0()
         .children(visible_progress_buckets().into_iter().flat_map(|bucket| {
@@ -2138,12 +2205,17 @@ fn render_stage_progress_bar(
             } else {
                 progress_block_number_only_basis(number_width)
             };
+            let pill_text_color = if dimmed || zero_muted {
+                theme.text_muted
+            } else {
+                theme.text_primary
+            };
             let number_text = div()
                 .text_size(theme.font_px(10.5))
                 .line_height(theme.font_px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_features(tabular_nums_features())
-                .text_color(theme.text_primary)
+                .text_color(pill_text_color)
                 .child(count.to_string());
             let content = if show_labels {
                 div()
@@ -2167,7 +2239,7 @@ fn render_stage_progress_bar(
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(theme.text_primary)
+                            .text_color(pill_text_color)
                             .child(label),
                     )
                     .child(
@@ -2200,16 +2272,21 @@ fn render_stage_progress_bar(
                 .border_1()
                 .border_color(if is_selected {
                     theme.accent
+                } else if dimmed || zero_muted {
+                    theme.border
                 } else {
                     tint.opacity(border_alpha)
                 })
-                .when(dimmed || zero_muted, |el| el.opacity(0.42))
-                .when(zero_muted, |el| el.hover(|s| s.opacity(1.0)))
-                .bg(tint.opacity(if is_selected {
-                    selected_alpha
+                .hover(move |s| s.bg(theme.surface_hover))
+                .bg(if (zero_muted || dimmed) && !is_selected {
+                    theme.surface
                 } else {
-                    background_alpha
-                }))
+                    tint.opacity(if is_selected {
+                        selected_alpha
+                    } else {
+                        background_alpha
+                    })
+                })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2512,7 +2589,7 @@ mod tests {
             progress_bar_density(&counts, &theme, compact - 1.0),
             ProgressBarDensity::NumbersOnly
         );
-        assert!(compact <= 260.0);
+        assert!(compact < full && compact <= 340.0);
         counts[ProgressBucket::Dev.index()] = 123;
         assert!(progress_bar_total_width(&counts, &theme, false) > full);
     }

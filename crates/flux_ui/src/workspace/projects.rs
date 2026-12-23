@@ -178,9 +178,6 @@ impl WorkspaceView {
         let Some(form) = self.project_form() else {
             return;
         };
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
-        };
         let description = form.desc_input.read(cx).value().to_string();
         let color_hex = form.color_hex;
         let project_repo = self.project_repo.clone();
@@ -193,30 +190,25 @@ impl WorkspaceView {
         let projects_epoch = self.next_projects_epoch();
         let _ = self.next_releases_epoch();
         let _ = self.next_members_epoch();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let created = project_repo.create(&payload)?;
-                    let list = project_repo.list()?;
-                    let summaries = project_repo.list_task_summaries()?;
-                    Ok::<_, flux_storage::StorageError>((created, list, summaries))
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok((created, list, summaries)) => {
-                        if this.projects_epoch == projects_epoch {
-                            this.projects = list;
-                            this.project_summaries = summaries;
-                            this.bump_sidebar_version();
-                        }
+        self.enqueue_workspace_write(
+            None,
+            move || {
+                let created = project_repo.create(&payload)?;
+                let list = project_repo.list()?;
+                let summaries = project_repo.list_task_summaries()?;
+                Ok::<_, flux_storage::StorageError>((created, list, summaries))
+            },
+            move |this, result, cx| match result {
+                Ok((created, list, summaries)) => {
+                    if this.projects_epoch == projects_epoch {
+                        this.projects = list;
+                        this.project_summaries = summaries;
+                        this.bump_sidebar_version();
                         let _ = this.next_tasks_epoch();
                         let _ = this.next_releases_epoch();
                         let _ = this.next_members_epoch();
                         this.selected_project_id = Some(created.id);
+                        this.project_switch_epoch = this.project_switch_epoch.wrapping_add(1);
                         this.set_project_form(None);
                         this.reset_project_view_state();
                         this.sync_inspector_inputs(cx);
@@ -224,120 +216,113 @@ impl WorkspaceView {
                         this.reload_calendar(cx);
                         this.load_project_metadata(created.id, cx);
                     }
-                    Err(err) => {
-                        error!(error = %err, "failed to create project");
-                        let message = "创建项目失败，请重试".to_string();
-                        if let Some(form) = this.project_form_mut() {
-                            form.error = Some(message);
-                        } else {
-                            this.status_message = Some(message);
-                        }
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to create project");
+                    let message = "创建项目失败，请重试".to_string();
+                    if let Some(form) = this.project_form_mut() {
+                        form.error = Some(message);
+                    } else {
+                        this.status_message = Some(message);
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
     pub(crate) fn delete_project(&mut self, project_id: ProjectId, cx: &mut Context<'_, Self>) {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
-        };
         let project_repo = self.project_repo.clone();
         let task_repo = self.task_repo.clone();
         let projects_epoch = self.next_projects_epoch();
         let _ = self.next_releases_epoch();
         let _ = self.next_members_epoch();
 
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    project_repo.delete(project_id)?;
-                    let list = project_repo.list()?;
-                    let summaries = project_repo.list_task_summaries()?;
-                    let all_releases = project_repo.list_all_releases()?;
-                    let fallback_id = list.first().map(|p| p.id);
-                    let (tasks, groups, members, releases) = match fallback_id {
-                        Some(id) => (
-                            task_repo.list_by_project(id)?,
-                            task_repo.list_groups_by_project(id)?,
-                            project_repo.list_members(id)?,
-                            project_repo.list_releases(id)?,
-                        ),
-                        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-                    };
-                    Ok::<_, flux_storage::StorageError>((
-                        list,
-                        summaries,
-                        all_releases,
-                        fallback_id,
-                        tasks,
-                        groups,
-                        members,
-                        releases,
-                    ))
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok((
-                        list,
-                        summaries,
-                        all_releases,
-                        fallback_id,
-                        tasks,
-                        groups,
-                        members,
-                        releases,
-                    )) => {
-                        let currently_selected = this.selected_project_id == Some(project_id);
-                        if this.projects_epoch == projects_epoch {
-                            this.projects = list;
-                            this.project_summaries = summaries;
-                            this.releases_by_project = all_releases;
-                            this.project_meta_version = this.project_meta_version.wrapping_add(1);
-                            this.bump_sidebar_version();
-                        }
-                        let _ = this.next_releases_epoch();
-                        let _ = this.next_members_epoch();
-                        if currently_selected {
-                            this.set_project_form(None);
-                            let _ = this.next_tasks_epoch();
-                            this.selected_project_id = fallback_id;
-                            this.reset_project_view_state();
-                            this.project_members = members;
-                            this.project_releases = releases;
-                            this.tasks = tasks;
-                            this.task_groups = groups;
-                            this.bump_tasks_version();
-                            this.sync_inspector_inputs(cx);
-                            this.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
-                            this.scroll_releases_to_current_version(cx);
-                            if let Some(id) = fallback_id {
-                                this.persist_selected_project(id, cx);
-                            } else {
-                                this.state.last_project_id = None;
-                                this.persist_ui_state(cx);
-                            }
+        self.enqueue_workspace_write(
+            None,
+            move || {
+                project_repo.delete(project_id)?;
+                let list = project_repo.list()?;
+                let summaries = project_repo.list_task_summaries()?;
+                let all_releases = project_repo.list_all_releases()?;
+                let fallback_id = list.first().map(|p| p.id);
+                let (tasks, groups, members, releases) = match fallback_id {
+                    Some(id) => (
+                        task_repo.list_by_project(id)?,
+                        task_repo.list_groups_by_project(id)?,
+                        project_repo.list_members(id)?,
+                        project_repo.list_releases(id)?,
+                    ),
+                    None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                };
+                Ok::<_, flux_storage::StorageError>((
+                    list,
+                    summaries,
+                    all_releases,
+                    fallback_id,
+                    tasks,
+                    groups,
+                    members,
+                    releases,
+                ))
+            },
+            move |this, result, cx| match result {
+                Ok((
+                    list,
+                    summaries,
+                    all_releases,
+                    fallback_id,
+                    tasks,
+                    groups,
+                    members,
+                    releases,
+                )) => {
+                    let currently_selected = this.selected_project_id == Some(project_id);
+                    if this.projects_epoch == projects_epoch {
+                        this.projects = list;
+                        this.project_summaries = summaries;
+                        this.releases_by_project = all_releases;
+                        this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                        this.bump_sidebar_version();
+                    } else {
+                        this.reload_projects_async(cx);
+                    }
+                    let _ = this.next_releases_epoch();
+                    let _ = this.next_members_epoch();
+                    if currently_selected {
+                        this.set_project_form(None);
+                        let _ = this.next_tasks_epoch();
+                        this.selected_project_id = fallback_id;
+                        this.project_switch_epoch = this.project_switch_epoch.wrapping_add(1);
+                        this.reset_project_view_state();
+                        this.project_members = members;
+                        this.project_releases = releases;
+                        this.tasks = tasks;
+                        this.task_groups = groups;
+                        this.bump_tasks_version();
+                        this.sync_inspector_inputs(cx);
+                        this.task_v_scroll.set_offset(point(px(0.0), px(0.0)));
+                        this.scroll_timeline_for_loaded_project(cx);
+                        this.scroll_releases_to_current_version(cx);
+                        if let Some(id) = fallback_id {
+                            this.persist_selected_project(id, cx);
                         } else {
-                            this.status_message = None;
+                            this.state.last_project_id = None;
+                            this.persist_ui_state(cx);
                         }
-                        this.reload_calendar(cx);
+                    } else {
+                        this.status_message = None;
                     }
-                    Err(err) => {
-                        error!(error = %err, "failed to delete project");
-                        this.status_message = Some("删除项目失败，请重试".into());
-                    }
+                    this.reload_calendar(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(err) => {
+                    error!(error = %err, "failed to delete project");
+                    this.status_message = Some("删除项目失败，请重试".into());
+                }
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -383,9 +368,6 @@ impl WorkspaceView {
         if source_id == target_id {
             return;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            return;
-        };
         let Some(from_idx) = self.projects.iter().position(|p| p.id == source_id) else {
             return;
         };
@@ -401,23 +383,18 @@ impl WorkspaceView {
         let project_repo = self.project_repo.clone();
         let _ = self.next_projects_epoch();
 
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { project_repo.reorder(&ordered_ids) })
-                .await;
-
-            if let Err(err) = result {
-                error!(error = %err, "failed to persist project order");
-                let _ = this.update(cx, |this, cx| {
+        self.enqueue_workspace_write(
+            None,
+            move || project_repo.reorder(&ordered_ids),
+            move |this, result, cx| {
+                if let Err(err) = result {
+                    error!(error = %err, "failed to persist project order");
                     this.status_message = Some("保存排序失败，请重试".into());
                     this.reload_projects_async(cx);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+                }
+            },
+            cx,
+        );
         cx.notify();
     }
 }

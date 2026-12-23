@@ -147,6 +147,8 @@ impl MultilineInput {
     pub fn select_all_text(&mut self, cx: &mut Context<'_, Self>) {
         self.selected_range = 0..self.value.len();
         self.selection_reversed = false;
+        self.marked_range = None;
+        self.preferred_x = None;
         cx.notify();
     }
 
@@ -184,6 +186,8 @@ impl MultilineInput {
         self.selected_range = start..end;
         self.selection_reversed = snapshot.selection_reversed;
         self.marked_range = None;
+        self.last_edit_kind = None;
+        self.needs_follow_cursor = true;
         self.layout_key = None;
     }
 
@@ -191,6 +195,7 @@ impl MultilineInput {
         let Some(previous) = self.undo_stack.pop() else {
             return false;
         };
+        self.last_edit_kind = None;
         self.redo_stack.push(self.snapshot());
         self.restore_snapshot(previous);
         true
@@ -200,6 +205,7 @@ impl MultilineInput {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
+        self.last_edit_kind = None;
         self.undo_stack.push(self.snapshot());
         self.restore_snapshot(next);
         true
@@ -406,30 +412,34 @@ impl MultilineInput {
         }
         let start = if word {
             let line_start = self.line_start(cursor);
-            let mut index = line_start;
-            for (offset, _) in self.value[line_start..cursor].char_indices().rev() {
-                let pos = line_start + offset;
-                if self.value[pos..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_whitespace)
-                {
-                    index = pos + self.value[pos..].chars().next().map_or(0, char::len_utf8);
-                    break;
-                }
-            }
-            if index == line_start {
-                if cursor == line_start && line_start > 0 {
-                    line_start - 1
-                } else {
-                    line_start
-                }
+            if cursor == line_start && line_start > 0 {
+                line_start - 1
             } else {
+                // First skip any trailing whitespace before the cursor so Option+Backspace
+                // never stalls on whitespace (r4-P2-2).
+                let mut scan_end = cursor;
+                for (offset, ch) in self.value[line_start..cursor].char_indices().rev() {
+                    if ch.is_whitespace() {
+                        scan_end = line_start + offset;
+                    } else {
+                        break;
+                    }
+                }
+                let mut index = line_start;
+                for (offset, ch) in self.value[line_start..scan_end].char_indices().rev() {
+                    if ch.is_whitespace() {
+                        index = line_start + offset + ch.len_utf8();
+                        break;
+                    }
+                }
                 index
             }
         } else {
             prev_char_boundary(&self.value, cursor)
         };
+        if start >= cursor {
+            return;
+        }
         self.record_undo_kind(EditKind::Delete);
         self.replace_utf8_range(start..cursor, "");
     }
@@ -463,6 +473,9 @@ impl MultilineInput {
     }
 
     fn paste_clipboard(&mut self, cx: &mut App) -> bool {
+        if self.marked_range.is_some() {
+            return false;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };

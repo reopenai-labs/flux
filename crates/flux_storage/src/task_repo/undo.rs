@@ -86,6 +86,13 @@ impl TaskRepository {
             }
             apply_slots(tx, project_id, slots)?;
             for item in overrides {
+                if item.project_id != Some(project_id) {
+                    return Err(StorageError::InvalidData(format!(
+                        "override {} does not belong to project {}",
+                        item.id,
+                        project_id.as_i64()
+                    )));
+                }
                 crate::calendar_repo::write_override_row(tx, item)?;
             }
             Ok(release_fallback_used)
@@ -145,6 +152,11 @@ impl TaskRepository {
         color_hex: u32,
     ) -> Result<(), StorageError> {
         let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidData(
+                "task group name cannot be empty".into(),
+            ));
+        }
         self.db.with_transaction(|tx| {
             let affected = tx.execute(
                 "UPDATE task_groups
@@ -175,10 +187,13 @@ fn resolve_restorable_release_id(
         .prepare_cached("SELECT project_id FROM project_releases WHERE id = ?1")?
         .query_row(params![rid.as_i64()], |row| row.get(0))
         .optional()?;
-    if exists == Some(project_id.as_i64()) {
-        Ok((Some(rid), false))
-    } else {
-        Ok((None, true))
+    match exists {
+        Some(owner) if owner == project_id.as_i64() => Ok((Some(rid), false)),
+        Some(_) => Err(StorageError::InvalidData(format!(
+            "release {} belongs to another project",
+            rid.as_i64()
+        ))),
+        None => Ok((None, true)),
     }
 }
 
@@ -191,16 +206,33 @@ fn write_batch_task_fields(
     let mut release_fallback_used = false;
     let mut release_cache: HashMap<ProjectReleaseId, Option<ProjectReleaseId>> = HashMap::new();
     for slice in slices {
-        let owner: Option<i64> = tx
-            .prepare_cached("SELECT project_id FROM gantt_tasks WHERE id = ?1")?
-            .query_row(params![slice.task_id.as_i64()], |row| row.get(0))
+        let row_meta: Option<(i64, String)> = tx
+            .prepare_cached("SELECT project_id, status FROM gantt_tasks WHERE id = ?1")?
+            .query_row(params![slice.task_id.as_i64()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
-        if owner != Some(project_id.as_i64()) {
+        let Some((owner, current_status)) = row_meta else {
             return Err(StorageError::InvalidData(format!(
                 "task {} does not belong to project {}",
                 slice.task_id.as_i64(),
                 project_id.as_i64()
             )));
+        };
+        if owner != project_id.as_i64() {
+            return Err(StorageError::InvalidData(format!(
+                "task {} does not belong to project {}",
+                slice.task_id.as_i64(),
+                project_id.as_i64()
+            )));
+        }
+        if !allow_deleted_release_fallback
+            && slice.schedule.is_backlog()
+            && current_status != "pending"
+        {
+            return Err(StorageError::InvalidData(
+                "进行中或已上线任务不能批量设为未排期规划事项".into(),
+            ));
         }
         validate_schedule_order(slice.task_id, slice.schedule)?;
         let effective_release_id = if let Some(rid) = slice.release_id {
@@ -249,38 +281,48 @@ fn write_batch_task_fields(
             slice.task_id.as_i64(),
         ])?;
         upsert_members_active(tx, project_id, &slice.assignees)?;
-        let mut stage_stmt = tx.prepare_cached(
-            "UPDATE task_stages SET planned_end = ?1 WHERE id = ?2 AND task_id = ?3",
-        )?;
-        let mut stage_key_stmt =
-            tx.prepare_cached("SELECT stage_key FROM task_stages WHERE id = ?1 AND task_id = ?2")?;
-        for (stage_id, planned_end) in &slice.stage_planned_ends {
-            let affected = stage_stmt.execute(params![
-                planned_end.map(CivilDate::format_iso),
-                stage_id.as_i64(),
-                slice.task_id.as_i64(),
-            ])?;
-            if affected == 0 {
-                return Err(StorageError::NotFound(format!(
-                    "stage {}",
-                    stage_id.as_i64()
-                )));
-            }
-            let stage_key_raw: String = stage_key_stmt
-                .query_row(params![stage_id.as_i64(), slice.task_id.as_i64()], |row| {
-                    row.get(0)
-                })?;
-            if flux_core::StageKey::parse(&stage_key_raw) == Some(flux_core::StageKey::Release) {
-                super::stages::upsert_milestone_planned(
-                    tx,
-                    slice.task_id,
-                    flux_core::MilestoneKey::Release,
-                    *planned_end,
-                )?;
-            }
-        }
+        update_batch_stage_planned_ends(tx, slice.task_id, &slice.stage_planned_ends)?;
     }
     Ok(release_fallback_used)
+}
+
+fn update_batch_stage_planned_ends(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: TaskId,
+    stage_planned_ends: &[(flux_core::StageId, Option<CivilDate>)],
+) -> Result<(), StorageError> {
+    let mut stage_stmt = tx.prepare_cached(
+        "UPDATE task_stages SET planned_end = ?1 WHERE id = ?2 AND task_id = ?3 AND skipped = 0",
+    )?;
+    let mut stage_key_stmt = tx.prepare_cached(
+        "SELECT stage_key FROM task_stages WHERE id = ?1 AND task_id = ?2 AND skipped = 0",
+    )?;
+    for (stage_id, planned_end) in stage_planned_ends {
+        let affected = stage_stmt.execute(params![
+            planned_end.map(CivilDate::format_iso),
+            stage_id.as_i64(),
+            task_id.as_i64(),
+        ])?;
+        if affected == 0 {
+            return Err(StorageError::InvalidData(format!(
+                "stage {} is missing or skipped",
+                stage_id.as_i64()
+            )));
+        }
+        let stage_key_raw: String = stage_key_stmt
+            .query_row(params![stage_id.as_i64(), task_id.as_i64()], |row| {
+                row.get(0)
+            })?;
+        if flux_core::StageKey::parse(&stage_key_raw) == Some(flux_core::StageKey::Release) {
+            super::stages::upsert_milestone_planned(
+                tx,
+                task_id,
+                flux_core::MilestoneKey::Release,
+                *planned_end,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_schedule_order(
@@ -358,6 +400,25 @@ fn validate_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<()
                 stage.id.as_i64(),
                 task.id.as_i64()
             )));
+        }
+    }
+    let mut ordered_stages: Vec<&flux_core::TaskStage> =
+        task.stages.iter().filter(|stage| !stage.skipped).collect();
+    ordered_stages.sort_by_key(|stage| (stage.sort_order, stage.id.as_i64()));
+    let mut prev_completed: Option<i64> = None;
+    for stage in ordered_stages {
+        if let Some(started) = stage.started_at
+            && let Some(prev) = prev_completed
+            && started < prev
+        {
+            return Err(StorageError::InvalidData(format!(
+                "stage {} started_at precedes previous stage completion in task {} snapshot",
+                stage.id.as_i64(),
+                task.id.as_i64()
+            )));
+        }
+        if let Some(completed) = stage.completed_at {
+            prev_completed = Some(prev_completed.map_or(completed, |prev| prev.max(completed)));
         }
     }
     Ok(())
@@ -460,15 +521,33 @@ fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<bool,
             milestone.actual_at,
         ])?;
     }
+    drop(milestone_stmt);
+    if !task.stages.is_empty() {
+        super::stages::sync_task_status(conn, task.id, flux_core::now_unix_seconds())?;
+    }
     Ok(release_fallback_used)
 }
 
 fn upsert_group(conn: &rusqlite::Connection, group: &TaskGroup) -> Result<(), StorageError> {
+    let existing_owner: Option<i64> = conn
+        .query_row(
+            "SELECT project_id FROM task_groups WHERE id = ?1",
+            params![group.id.as_i64()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(owner) = existing_owner
+        && owner != group.project_id.as_i64()
+    {
+        return Err(StorageError::InvalidData(format!(
+            "task group {} belongs to another project",
+            group.id.as_i64()
+        )));
+    }
     conn.execute(
         "INSERT INTO task_groups (id, project_id, name, color_hex)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET
-             project_id = excluded.project_id,
              name = excluded.name,
              color_hex = excluded.color_hex,
              updated_at = unixepoch()",

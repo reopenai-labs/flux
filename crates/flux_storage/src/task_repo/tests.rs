@@ -481,11 +481,292 @@ fn skip_and_jump_to_later_stages() -> Result<(), Box<dyn std::error::Error>> {
         Some(StageState::Waiting)
     );
 
-    // Skipping the final release stage finishes the pipeline as 已完成 (not 已上线).
-    let finished = delete_stage_action(&task_repo, task.id, release, day_ts(4))?;
-    assert_eq!(finished.stage_display_label(), "已完成");
-    assert!(finished.is_pipeline_done());
-    assert_eq!(finished.status, TaskStatus::Done);
+    // Deleting the final Release stage is forbidden (r5-P1-2): delivery must go through milestone publish.
+    assert!(delete_stage_action(&task_repo, task.id, release, day_ts(4)).is_err());
+
+    // Direct manual edit of Release stage timestamps is also forbidden (r5-P1-1).
+    assert!(
+        task_repo
+            .update_stage(
+                task.id,
+                release,
+                &UpdateStage {
+                    started_at: Some(day_ts(4)),
+                    completed_at: Some(day_ts(4)),
+                    note: None,
+                    assignees: Vec::new(),
+                },
+                day_ts(4),
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn in_progress_task_keeps_schedule_on_unbind_and_synthesizes_min_stage_start()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "ScheduleGuard".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+    let rel1 = project_repo.create_release(project.id, "v1.0", Some(day(10)), "")?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "Started Task".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        release_id: Some(rel1.id),
+        start_date: day(-3),
+        end_date: day(10),
+        status: TaskStatus::Pending,
+    })?;
+    let design = stage_by_key(&task, StageKey::Design)?.id;
+    let started = start_stage(&task_repo, task.id, design, day_ts(-2))?;
+    assert_eq!(started.status, TaskStatus::InProgress);
+
+    // Unbinding release on an already-started task must NOT wipe its schedule (v7-P1-1).
+    let unbound = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            release_id: Some(None),
+            ..TaskPatch::default()
+        },
+    )?;
+    assert_eq!(unbound.release_id, None);
+    assert_eq!(unbound.scheduled_dates(), Some((day(-3), day(10))));
+
+    // Backlog task whose stage started earlier: binding a new release synthesizes min(today, earliest_started).
+    let backlog = task_repo.create_backlog(&flux_core::NewBacklogTask {
+        project_id: project.id,
+        title: "Backlog With Progress".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        release_id: None,
+    })?;
+    let b_design = stage_by_key(&backlog, StageKey::Design)?.id;
+    let _ = start_stage(&task_repo, backlog.id, b_design, day_ts(-5))?;
+    let rel2 = project_repo.create_release_and_bind_task(
+        project.id,
+        backlog.id,
+        "v2.0",
+        Some(day(7)),
+        "",
+    )?;
+    let rebound = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|t| t.id == backlog.id)
+        .ok_or("missing rebound task")?;
+    assert_eq!(rebound.release_id, Some(rel2.id));
+    let (s, e) = rebound
+        .scheduled_dates()
+        .ok_or("expected scheduled dates")?;
+    assert!(s <= day(-5));
+    assert_eq!(e, day(7));
+    Ok(())
+}
+
+#[test]
+fn restore_organization_rejects_cross_project_group_hijack()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let p1 = project_repo.create(&NewProject {
+        name: "P1".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+    let p2 = project_repo.create(&NewProject {
+        name: "P2".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[1],
+        current_version: String::new(),
+    })?;
+    let t1 = task_repo.create(&NewTask {
+        project_id: p1.id,
+        title: "A".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        release_id: None,
+        start_date: day(0),
+        end_date: day(3),
+        status: TaskStatus::Pending,
+    })?;
+    let t2 = task_repo.create(&NewTask {
+        project_id: p1.id,
+        title: "B".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        release_id: None,
+        start_date: day(0),
+        end_date: day(3),
+        status: TaskStatus::Pending,
+    })?;
+    let g1 = task_repo.create_group(
+        p1.id,
+        "P1 Group",
+        0x003b_82f6,
+        &[t1.id, t2.id],
+        &[t1.id, t2.id],
+    )?;
+
+    // Attempt to restore p1's group ID under p2 must be rejected (r7-P1-1).
+    let mut forged = g1.clone();
+    forged.project_id = p2.id;
+    assert!(
+        task_repo
+            .restore_project_organization(p2.id, &[forged], &[])
+            .is_err()
+    );
+
+    // Original group in p1 remains intact.
+    let p1_groups = task_repo.list_groups_by_project(p1.id)?;
+    assert_eq!(p1_groups.len(), 1);
+    assert_eq!(p1_groups[0].project_id, p1.id);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase2_storage_and_state_machine_regressions() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+
+    // r4-P2-6: empty project name rejected.
+    assert!(
+        project_repo
+            .create(&NewProject {
+                name: "   ".into(),
+                description: String::new(),
+                color_hex: PROJECT_COLORS[0],
+                current_version: String::new(),
+            })
+            .is_err()
+    );
+
+    let project = project_repo.create(&NewProject {
+        name: "Phase2".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+
+    // r6-P2-1: empty task title rejected on create & create_backlog.
+    assert!(
+        task_repo
+            .create(&NewTask {
+                project_id: project.id,
+                title: "  ".into(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                release_id: None,
+                start_date: day(0),
+                end_date: day(2),
+                status: TaskStatus::Pending,
+            })
+            .is_err()
+    );
+    assert!(
+        task_repo
+            .create_backlog(&flux_core::NewBacklogTask {
+                project_id: project.id,
+                title: String::new(),
+                priority: TaskPriority::P1,
+                assignees: Vec::new(),
+                release_id: None,
+            })
+            .is_err()
+    );
+
+    // r4-P2-5: add_member case-change cascades to assignees_json.
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "Cascade".into(),
+        priority: TaskPriority::P1,
+        assignees: vec!["alice".into()],
+        release_id: None,
+        start_date: day(0),
+        end_date: day(2),
+        status: TaskStatus::Pending,
+    })?;
+    let _ = project_repo.add_member(project.id, "Alice")?;
+    let reloaded = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|t| t.id == task.id)
+        .ok_or("task missing")?;
+    assert_eq!(reloaded.assignees, vec!["Alice".to_string()]);
+
+    // r4-P2-4 & r7-P3-1: published release with shipped task cannot be unpublished via update_release,
+    // cannot be moved to future date, and cannot be deleted.
+    let rel = project_repo.create_release(project.id, "v1.0", Some(day(0)), "")?;
+    let _ = task_repo.patch_task(
+        task.id,
+        &TaskPatch {
+            release_id: Some(Some(rel.id)),
+            ..TaskPatch::default()
+        },
+    )?;
+    // Complete pre-release stages via jump to Release.
+    let release_stage = stage_by_key(&reloaded, StageKey::Release)?.id;
+    let _ = jump_to_stage(&task_repo, task.id, release_stage, day_ts(0))?;
+    let _ = project_repo.publish_release(
+        project.id,
+        rel.id,
+        &crate::UnfinishedReleasePolicy::KeepBound,
+    )?;
+    assert!(
+        project_repo
+            .update_release(project.id, rel.id, "v1.0", Some(day(0)), false, "")
+            .is_err()
+    );
+    assert!(
+        project_repo
+            .update_release(
+                project.id,
+                rel.id,
+                "v1.0",
+                Some(flux_core::CivilDate::today().add_days(10)),
+                true,
+                "",
+            )
+            .is_err()
+    );
+    assert!(project_repo.delete_release(project.id, rel.id).is_err());
+
+    // r5-P2-3: rollback completed Release clears started_at so it returns to Waiting (待上线).
+    let rolled = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::RollbackTo {
+            target_stage_id: release_stage,
+        },
+        day_ts(1),
+    )?;
+    let rel_st = stage_by_key(&rolled, StageKey::Release)?;
+    assert_ne!(rel_st.state(), StageState::InProgress);
+    assert_eq!(rel_st.started_at, None);
+    assert_eq!(rel_st.completed_at, None);
+    assert_eq!(rolled.stage_display_label(), "待上线");
+
+    // r6-P2-3: migration 022 trigger blocks end_date < start_date at SQLite level.
+    let bad_sql = db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO gantt_tasks (project_id, title, start_date, end_date, sort_order)
+             VALUES (?1, 'Bad', '2026-05-10', '2026-05-01', 99)",
+            rusqlite::params![project.id.as_i64()],
+        )
+        .map_err(crate::StorageError::from)
+    });
+    assert!(bad_sql.is_err());
     Ok(())
 }
 

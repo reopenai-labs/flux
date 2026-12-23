@@ -21,7 +21,6 @@ use crate::project_repo::upsert_members_active;
 use groups::prune_undersized_groups;
 use mapping::fetch_task_with_pipeline;
 use mapping::map_task_row;
-pub(crate) use mapping::parse_lenient_string_list;
 use mapping::query_milestones_for_project;
 use mapping::query_stages_for_project;
 use mapping::serialize_links;
@@ -58,6 +57,9 @@ impl TaskRepository {
 
     pub fn create(&self, input: &NewTask) -> Result<Task, StorageError> {
         let title = input.title.trim();
+        if title.is_empty() {
+            return Err(StorageError::InvalidData("任务名称不能为空".into()));
+        }
         let start = input.start_date;
         let end = input.end_date.max(start);
         let assignees = normalize_assignees(&input.assignees);
@@ -99,9 +101,12 @@ impl TaskRepository {
         })
     }
 
-    /// Creates an unscheduled Backlog (需求池) task with `start_date = NULL, end_date = NULL`.
+    /// Creates an unscheduled Planning Backlog (规划事项) task with `start_date = NULL, end_date = NULL`.
     pub fn create_backlog(&self, input: &NewBacklogTask) -> Result<Task, StorageError> {
         let title = input.title.trim();
+        if title.is_empty() {
+            return Err(StorageError::InvalidData("任务名称不能为空".into()));
+        }
         let assignees = normalize_assignees(&input.assignees);
         let assignees_json = serialize_string_list(&assignees, "assignees")?;
 
@@ -163,12 +168,7 @@ impl TaskRepository {
                 bound_release_date =
                     ensure_release_belongs_to_project(tx, existing.project_id, rid)?;
             }
-            let schedule = resolve_patched_schedule(
-                existing.schedule,
-                existing.status,
-                bound_release_date,
-                patch,
-            )?;
+            let schedule = resolve_patched_schedule(&existing, bound_release_date, patch)?;
             let (start_iso, end_iso) = match schedule {
                 TaskSchedule::Backlog => (None, None),
                 TaskSchedule::Scheduled {
@@ -183,7 +183,7 @@ impl TaskRepository {
             let links_json = if let Some(links) = &patch.links {
                 if existing.links_raw_corrupted.is_some() {
                     return Err(StorageError::InvalidData(
-                        "关联单据数据损坏，当前为只读状态".into(),
+                        "关联链接数据损坏，当前为只读状态".into(),
                     ));
                 }
                 if links.len() > MAX_TASK_LINKS {
@@ -366,21 +366,30 @@ impl TaskRepository {
 }
 
 fn resolve_patched_schedule(
-    existing: TaskSchedule,
-    existing_status: flux_core::TaskStatus,
+    existing: &Task,
     bound_release_date: Option<flux_core::CivilDate>,
     patch: &TaskPatch,
 ) -> Result<TaskSchedule, StorageError> {
+    let has_started_stage = existing.stages.iter().any(|stage| {
+        !stage.skipped && (stage.started_at.is_some() || stage.completed_at.is_some())
+    });
     if patch.schedule.is_none() && patch.start_date.is_none() && patch.end_date.is_none() {
         match patch.release_id {
-            Some(None) if existing_status != flux_core::TaskStatus::Done => {
+            Some(None) if existing.status != flux_core::TaskStatus::Done && !has_started_stage => {
                 return Ok(TaskSchedule::Backlog);
             }
-            Some(Some(_)) if existing.is_backlog() => {
-                let start_date = flux_core::CivilDate::today();
+            Some(Some(_)) if existing.schedule.is_backlog() => {
+                let today = flux_core::CivilDate::today();
+                let earliest_started = existing
+                    .stages
+                    .iter()
+                    .filter(|stage| !stage.skipped)
+                    .filter_map(flux_core::TaskStage::started_date)
+                    .min();
+                let start_date = earliest_started.map_or(today, |d| d.min(today));
                 let end_date = bound_release_date
                     .filter(|&d| d >= start_date)
-                    .unwrap_or_else(|| start_date.add_days(4));
+                    .unwrap_or_else(|| today.add_days(4).max(start_date));
                 return Ok(TaskSchedule::Scheduled {
                     start_date,
                     end_date,
@@ -390,6 +399,11 @@ fn resolve_patched_schedule(
         }
     }
     if let Some(explicit) = patch.schedule {
+        if explicit.is_backlog() && existing.status == flux_core::TaskStatus::Done {
+            return Err(StorageError::InvalidData(
+                "已上线任务不能移入规划事项".into(),
+            ));
+        }
         return Ok(match explicit {
             TaskSchedule::Backlog => TaskSchedule::Backlog,
             TaskSchedule::Scheduled {
@@ -402,7 +416,7 @@ fn resolve_patched_schedule(
         });
     }
     if patch.start_date.is_some() || patch.end_date.is_some() {
-        return match existing {
+        return match existing.schedule {
             TaskSchedule::Scheduled {
                 start_date: cur_start,
                 end_date: cur_end,
@@ -417,7 +431,7 @@ fn resolve_patched_schedule(
             TaskSchedule::Backlog => {
                 let Some(start_date) = patch.start_date.or(patch.end_date) else {
                     return Err(StorageError::InvalidData(
-                        "需求池任务排期需要同时提供起止日期".into(),
+                        "规划事项排期需要同时提供起止日期".into(),
                     ));
                 };
                 let end_date = patch.end_date.unwrap_or(start_date).max(start_date);
@@ -428,7 +442,7 @@ fn resolve_patched_schedule(
             }
         };
     }
-    Ok(existing)
+    Ok(existing.schedule)
 }
 
 fn ensure_release_belongs_to_project(

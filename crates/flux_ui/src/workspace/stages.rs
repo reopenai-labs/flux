@@ -45,7 +45,9 @@ impl WorkspaceView {
             self.calendar.next_workday_on_or_after(date, scope)
         });
         if planned_end.is_some() {
-            let _ = self.flush_inspector_drafts(cx);
+            if !self.flush_inspector_drafts(cx) {
+                return;
+            }
             self.set_single_selected_task(Some(task_id));
             self.sync_inspector_inputs(cx);
         }
@@ -424,22 +426,31 @@ impl WorkspaceView {
             self.set_stage_editor_error(message, cx);
             return;
         }
-        let existing_stage = self
+        let Some(existing_stage) = self
             .tasks
             .iter()
             .find(|t| t.id == task_id)
-            .and_then(|t| t.stages.iter().find(|s| s.id == stage_id));
-        let started_at = match existing_stage {
-            Some(stage) if stage.started_date() == Some(start_date) => stage
-                .started_at
-                .unwrap_or_else(|| noon_timestamp(start_date)),
-            _ => noon_timestamp(start_date),
+            .and_then(|t| t.stages.iter().find(|s| s.id == stage_id))
+        else {
+            self.set_stage_editor(None);
+            cx.notify();
+            return;
         };
-        let completed_at = end_date.map(|end| match existing_stage {
-            Some(stage) if stage.completed_date() == Some(end) => {
-                stage.completed_at.unwrap_or_else(|| noon_timestamp(end))
+        let started_at = if existing_stage.started_date() == Some(start_date) {
+            existing_stage
+                .started_at
+                .unwrap_or_else(|| noon_timestamp(start_date))
+        } else {
+            noon_timestamp(start_date)
+        };
+        let completed_at = end_date.map(|end| {
+            if existing_stage.completed_date() == Some(end) {
+                existing_stage
+                    .completed_at
+                    .unwrap_or_else(|| noon_timestamp(end))
+            } else {
+                noon_timestamp(end)
             }
-            _ => noon_timestamp(end),
         });
         let payload = UpdateStage {
             started_at: Some(started_at),
@@ -701,11 +712,6 @@ impl WorkspaceView {
     }
 
     fn enqueue_stage_write(&mut self, mut job: StageWriteJob, cx: &mut Context<'_, Self>) -> bool {
-        if self.undo_stack.is_in_flight() {
-            self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
-            cx.notify();
-            return false;
-        }
         if self.deleting_task_ids.contains(&job.task_id) {
             return false;
         }

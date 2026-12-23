@@ -136,7 +136,7 @@ impl TaskStatus {
     /// Human-readable Chinese label for UI display.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Pending => "待处理",
+            Self::Pending => "未开始",
             Self::InProgress => "开发中",
             Self::Testing => "测试中",
             Self::Uat => "UAT",
@@ -525,12 +525,11 @@ impl Task {
         self.schedule.is_backlog()
     }
 
-    /// Returns `true` when this task belongs to the Backlog (需求池):
-    /// either unscheduled (`TaskSchedule::Backlog`) or unbound to any milestone
-    /// (`release_id.is_none()`) while unfinished.
+    /// Returns `true` when this task belongs to the Planning Backlog (规划事项).
+    ///
+    /// Single source of truth: delegates directly to [`Self::is_backlog`] (`schedule.is_backlog()`).
     pub const fn is_in_backlog(&self) -> bool {
-        self.schedule.is_backlog()
-            || (self.release_id.is_none() && !matches!(self.status, TaskStatus::Done))
+        self.is_backlog()
     }
 
     /// Returns `true` when this task is scheduled on the Gantt chart.
@@ -599,10 +598,9 @@ impl Task {
         }) {
             return TaskLifecycleTier::Historical;
         }
-        let completed = self
-            .completed_at
-            .or_else(|| self.schedule.end_date())
-            .unwrap_or(today);
+        let Some(completed) = self.completed_at.or_else(|| self.schedule.end_date()) else {
+            return TaskLifecycleTier::Historical;
+        };
         if completed.days_between(today) >= COOLING_OFF_DAYS {
             TaskLifecycleTier::Historical
         } else {

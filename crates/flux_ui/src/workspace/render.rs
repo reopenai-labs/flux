@@ -552,7 +552,11 @@ mod tests {
             .expect("publish release");
 
         let skipped_task = make_task("全跳过");
-        for stage in &skipped_task.stages {
+        for stage in skipped_task
+            .stages
+            .iter()
+            .filter(|s| s.stage_key != flux_core::StageKey::Release)
+        {
             task_repo
                 .apply_stage_action(
                     skipped_task.id,
@@ -625,12 +629,18 @@ mod tests {
                             actions,
                             vec![crate::workspace::StagePopoverAction::Initialize]
                         );
-                    } else if task_id == done_task.id || task_id == skipped_task.id {
+                    } else if task_id == done_task.id {
                         assert!(actions.iter().all(|action| matches!(
                             action,
                             crate::workspace::StagePopoverAction::RollbackTo { .. }
                         )));
                         assert_eq!(actions.len(), task.stages.len());
+                    } else if task_id == skipped_task.id {
+                        assert!(actions.iter().all(|action| matches!(
+                            action,
+                            crate::workspace::StagePopoverAction::RollbackTo { .. }
+                        )));
+                        assert_eq!(actions.len(), task.stages.len() - 1);
                     } else {
                         assert!(matches!(
                             actions.first(),
@@ -1101,7 +1111,12 @@ mod tests {
                 status: TaskStatus::Pending,
             })
             .expect("task created");
-        for stage in task.stages.iter().skip(1) {
+        for stage in task
+            .stages
+            .iter()
+            .skip(1)
+            .filter(|s| s.stage_key != flux_core::StageKey::Release)
+        {
             task_repo
                 .apply_stage_action(task.id, &StageAction::Delete { stage_id: stage.id }, 100)
                 .expect("skip later stage");
@@ -1111,10 +1126,11 @@ mod tests {
             .expect("tasks loaded")
             .remove(0);
         let last_actions = WorkspaceView::stage_popover_actions(&last_stage_task);
-        assert!(matches!(
-            last_actions.as_slice(),
-            [crate::workspace::StagePopoverAction::Start { .. }]
-        ));
+        assert!(
+            last_actions
+                .iter()
+                .any(|action| matches!(action, crate::workspace::StagePopoverAction::Start { .. }))
+        );
 
         let full_task = task_repo
             .create(&NewTask {

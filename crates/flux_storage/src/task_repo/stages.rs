@@ -190,6 +190,13 @@ fn update_stage_record(
 ) -> Result<(), StorageError> {
     let stages = query_stages_for_task(conn, task_id)?;
     let stage = find_stage(&stages, stage_id)?;
+    if stage.stage_key == StageKey::Release
+        && (input.started_at != stage.started_at || input.completed_at != stage.completed_at)
+    {
+        return Err(StorageError::InvalidData(
+            "上线阶段时间仅可由里程碑上线或取消上线更新".into(),
+        ));
+    }
     validate_stage_update(&stages, &stage, input)?;
     let note = input
         .note
@@ -281,8 +288,8 @@ fn merge_stage_assignees_into_task(
     )?;
     let project_id = flux_core::ProjectId(project_id_raw);
     upsert_members_active(conn, project_id, assignees)?;
-    let mut task_assignees =
-        super::mapping::parse_lenient_string_list(&task_assignees_raw, "task.assignees_json");
+    let mut task_assignees: Vec<String> = serde_json::from_str(&task_assignees_raw)
+        .map_err(|err| StorageError::InvalidData(format!("task.assignees_json 损坏：{err}")))?;
     let mut changed = false;
     for name in assignees {
         let trimmed = name.trim();
@@ -295,7 +302,6 @@ fn merge_stage_assignees_into_task(
             changed = true;
         }
     }
-    upsert_members_active(conn, project_id, &task_assignees)?;
     if changed {
         let merged_json = serialize_string_list(&task_assignees, "assignees")?;
         conn.execute(
@@ -585,11 +591,19 @@ fn apply_rollback_to(
     }
     match target.state() {
         StageState::Done => {
-            conn.execute(
-                "UPDATE task_stages SET completed_at = NULL
-                 WHERE id = ?1 AND task_id = ?2",
-                params![target.id.as_i64(), task_id.as_i64()],
-            )?;
+            if target.stage_key == StageKey::Release {
+                conn.execute(
+                    "UPDATE task_stages SET started_at = NULL, completed_at = NULL
+                     WHERE id = ?1 AND task_id = ?2",
+                    params![target.id.as_i64(), task_id.as_i64()],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE task_stages SET completed_at = NULL
+                     WHERE id = ?1 AND task_id = ?2",
+                    params![target.id.as_i64(), task_id.as_i64()],
+                )?;
+            }
         }
         StageState::Skipped => {
             conn.execute(
@@ -620,6 +634,11 @@ fn apply_delete_stage(
     stage_id: StageId,
 ) -> Result<(), StorageError> {
     let stage = load_stage(conn, task_id, stage_id)?;
+    if stage.stage_key == StageKey::Release {
+        return Err(StorageError::InvalidData(
+            "上线阶段不可删除，必须通过里程碑上线完成交付".into(),
+        ));
+    }
     if stage.skipped {
         return Err(StorageError::InvalidData(format!(
             "stage {} is already deleted",
@@ -927,7 +946,14 @@ pub(super) fn derive_status(stages: &[TaskStage]) -> TaskStatus {
         .filter(|stage| !matches!(stage.state(), StageState::Done | StageState::Skipped))
         .min_by_key(|stage| (stage.sort_order, stage.id.as_i64()));
     let Some(current) = current else {
-        return TaskStatus::Done;
+        let any_completed = stages
+            .iter()
+            .any(|stage| !stage.skipped && stage.completed_at.is_some());
+        return if any_completed {
+            TaskStatus::Done
+        } else {
+            TaskStatus::Pending
+        };
     };
     if !stages
         .iter()

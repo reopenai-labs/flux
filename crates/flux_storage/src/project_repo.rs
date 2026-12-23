@@ -105,6 +105,9 @@ impl ProjectRepository {
     /// initialized to an empty string on project creation.
     pub fn create(&self, input: &NewProject) -> Result<Project, StorageError> {
         let name = input.name.trim();
+        if name.is_empty() {
+            return Err(StorageError::InvalidData("项目名称不能为空".into()));
+        }
         let description = &input.description;
         let color_hex = i64::from(input.color_hex);
         let current_version = "";
@@ -135,6 +138,9 @@ impl ProjectRepository {
     /// modified here.
     pub fn update(&self, id: ProjectId, input: &UpdateProject) -> Result<Project, StorageError> {
         let name = input.name.trim();
+        if name.is_empty() {
+            return Err(StorageError::InvalidData("项目名称不能为空".into()));
+        }
         let description = &input.description;
         let color_hex = i64::from(input.color_hex);
         let task_space_url = input.task_space_url.trim();
@@ -244,25 +250,65 @@ impl ProjectRepository {
     ) -> Result<ProjectMember, StorageError> {
         let name = normalized_member_name(name)?;
         self.db.with_transaction(|tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO project_members (project_id, name, status)
-                 VALUES (?1, ?2, 'active')",
-                params![project_id.as_i64(), name],
-            )?;
-            tx.execute(
-                "UPDATE project_members
-                 SET status = 'active', name = ?1, updated_at = unixepoch()
-                 WHERE project_id = ?2 AND name = ?1 COLLATE NOCASE",
-                params![name, project_id.as_i64()],
-            )?;
-            tx.query_row(
-                "SELECT id, project_id, name, status
-                 FROM project_members
-                 WHERE project_id = ?1 AND name = ?2 COLLATE NOCASE",
-                params![project_id.as_i64(), name],
-                map_member_row,
-            )
-            .map_err(StorageError::from)
+            let project_exists: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM projects WHERE id = ?1",
+                    params![project_id.as_i64()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if project_exists.is_none() {
+                return Err(StorageError::NotFound(format!(
+                    "project {}",
+                    project_id.as_i64()
+                )));
+            }
+            let existing: Option<ProjectMember> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, project_id, name, status
+                     FROM project_members
+                     WHERE project_id = ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![project_id.as_i64()], map_member_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows.into_iter()
+                    .find(|m| flux_core::member_name_eq(&m.name, &name))
+            };
+            if let Some(prev) = existing {
+                tx.execute(
+                    "UPDATE project_members
+                     SET status = 'active', name = ?1, updated_at = unixepoch()
+                     WHERE id = ?2 AND project_id = ?3",
+                    params![name, prev.id, project_id.as_i64()],
+                )?;
+                if prev.name != name {
+                    replace_assignee_name_in_project(tx, project_id, &prev.name, &name)?;
+                }
+                tx.query_row(
+                    "SELECT id, project_id, name, status
+                     FROM project_members
+                     WHERE id = ?1",
+                    params![prev.id],
+                    map_member_row,
+                )
+                .map_err(StorageError::from)
+            } else {
+                tx.execute(
+                    "INSERT INTO project_members (project_id, name, status)
+                     VALUES (?1, ?2, 'active')",
+                    params![project_id.as_i64(), name],
+                )?;
+                let id = tx.last_insert_rowid();
+                tx.query_row(
+                    "SELECT id, project_id, name, status
+                     FROM project_members
+                     WHERE id = ?1",
+                    params![id],
+                    map_member_row,
+                )
+                .map_err(StorageError::from)
+            }
         })
     }
 
@@ -414,11 +460,20 @@ impl ProjectRepository {
                 return Err(StorageError::NotFound(format!("task {}", task_id.as_i64())));
             }
             let release = insert_release_in_tx(tx, project_id, &version, release_date, &notes)?;
-            let default_start = CivilDate::today();
+            let today = CivilDate::today();
+            let earliest_started: Option<CivilDate> = tx
+                .query_row(
+                    "SELECT MIN(started_at) FROM task_stages
+                     WHERE task_id = ?1 AND skipped = 0 AND started_at IS NOT NULL",
+                    params![task_id.as_i64()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?
+                .map(|ts| flux_core::date::local_date_time_from_unix(ts).0);
+            let default_start = earliest_started.map_or(today, |d| d.min(today));
             let default_end = release
                 .release_date
                 .filter(|&d| d >= default_start)
-                .unwrap_or_else(|| default_start.add_days(4));
+                .unwrap_or_else(|| today.add_days(4).max(default_start));
             tx.execute(
                 "UPDATE gantt_tasks
                  SET release_id = ?1,
@@ -465,7 +520,28 @@ impl ProjectRepository {
             };
             if was_released == 0 && released {
                 return Err(StorageError::InvalidData(
-                    "请通过发布版本流程标记为已发布".into(),
+                    "请通过里程碑上线流程标记为已上线".into(),
+                ));
+            }
+            if was_released != 0 && !released {
+                let shipped_task_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM gantt_tasks
+                     WHERE project_id = ?1 AND release_id = ?2 AND status = 'done'",
+                    params![project_id.as_i64(), release_id.as_i64()],
+                    |row| row.get(0),
+                )?;
+                if shipped_task_count > 0 {
+                    return Err(StorageError::InvalidData(
+                        "该里程碑已包含已上线任务，无法取消上线".into(),
+                    ));
+                }
+            }
+            if released
+                && let Some(date) = release_date
+                && date > CivilDate::today()
+            {
+                return Err(StorageError::InvalidData(
+                    "已上线里程碑的日期不能晚于今天".into(),
                 ));
             }
             let conflict: Option<String> = tx
@@ -478,7 +554,7 @@ impl ProjectRepository {
                 .optional()?;
             if let Some(conflict) = conflict {
                 return Err(StorageError::InvalidData(format!(
-                    "版本「{conflict}」已存在"
+                    "里程碑「{conflict}」已存在"
                 )));
             }
             tx.execute(
@@ -523,6 +599,19 @@ impl ProjectRepository {
                     release_id.as_i64()
                 )));
             };
+            if was_released != 0 {
+                let shipped_task_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM gantt_tasks
+                     WHERE project_id = ?1 AND release_id = ?2 AND status = 'done'",
+                    params![project_id.as_i64(), release_id.as_i64()],
+                    |row| row.get(0),
+                )?;
+                if shipped_task_count > 0 {
+                    return Err(StorageError::InvalidData(
+                        "该里程碑已包含已上线任务，无法删除".into(),
+                    ));
+                }
+            }
             tx.execute(
                 "DELETE FROM project_releases WHERE id = ?1 AND project_id = ?2",
                 params![release_id.as_i64(), project_id.as_i64()],
@@ -681,7 +770,7 @@ fn apply_unfinished_release_policy(
         UnfinishedReleasePolicy::MoveToExisting(target_id) => {
             if *target_id == release_id {
                 return Err(StorageError::InvalidData(
-                    "不能将未完成任务顺延到正在发布的同一版本".into(),
+                    "不能将未完成任务顺延到正在上线的同一里程碑".into(),
                 ));
             }
             let target_ok: Option<i64> = tx
@@ -695,7 +784,7 @@ fn apply_unfinished_release_policy(
                 Some(0) => {}
                 Some(_) => {
                     return Err(StorageError::InvalidData(
-                        "目标顺延版本已发布，请选择未发布版本".into(),
+                        "目标顺延里程碑已上线，请选择未上线里程碑".into(),
                     ));
                 }
                 None => {
@@ -776,9 +865,13 @@ fn mark_release_tasks_shipped(
         return Ok(());
     }
 
+    let mut query_prev_completed = tx.prepare_cached(
+        "SELECT MAX(completed_at) FROM task_stages
+         WHERE task_id = ?1 AND stage_key <> 'release' AND skipped = 0",
+    )?;
     let mut update_stage = tx.prepare_cached(
         "UPDATE task_stages
-         SET started_at = COALESCE(started_at, ?1),
+         SET started_at = MAX(COALESCE(started_at, ?1), ?1),
              completed_at = MAX(COALESCE(started_at, ?1), ?1)
          WHERE task_id = ?2 AND stage_key = 'release' AND skipped = 0 AND completed_at IS NULL",
     )?;
@@ -802,13 +895,18 @@ fn mark_release_tasks_shipped(
     )?;
 
     for task_id in ready_task_ids {
-        update_stage.execute(params![now, task_id])?;
+        let prev_max_completed: Option<i64> = query_prev_completed
+            .query_row(params![task_id], |row| row.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten();
+        let effective_ts = prev_max_completed.map_or(now, |prev| prev.max(now));
+        update_stage.execute(params![effective_ts, task_id])?;
         let release_stage_completed: Option<i64> = query_stage_completed
             .query_row(params![task_id], |row| row.get::<_, Option<i64>>(0))
             .optional()?
             .flatten();
-        let actual_at = release_stage_completed.unwrap_or(now);
-        let completed_iso = if release_stage_completed.is_some() {
+        let actual_at = release_stage_completed.unwrap_or(effective_ts);
+        let completed_iso = if release_stage_completed.is_some() || effective_ts != now {
             flux_core::date_from_unix(actual_at).format_iso()
         } else {
             today_iso.clone()
@@ -996,7 +1094,8 @@ fn replace_assignee_json(
     old_name: &str,
     new_name: &str,
 ) -> Result<(String, bool), StorageError> {
-    let items = crate::task_repo::parse_lenient_string_list(raw, "assignees_json");
+    let items: Vec<String> = serde_json::from_str(raw)
+        .map_err(|err| StorageError::InvalidData(format!("assignees_json 损坏：{err}")))?;
     let mut changed = false;
     let mut output: Vec<String> = Vec::with_capacity(items.len());
     for item in items {

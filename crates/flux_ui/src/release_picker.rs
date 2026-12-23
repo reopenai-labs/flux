@@ -368,25 +368,6 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let project_write_busy = self.task_write_in_flight_project == Some(project_id)
-            || self
-                .task_write_queue
-                .iter()
-                .any(|queued| queued.project_id() == project_id);
-        if project_write_busy {
-            if let Some(picker) = self.release_picker.as_mut() {
-                picker.error = Some("正在保存其他任务修改，请稍后重试".into());
-            }
-            cx.notify();
-            return;
-        }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            if let Some(picker) = self.release_picker.as_mut() {
-                picker.error = Some("正在执行其他操作，请稍后重试".into());
-            }
-            cx.notify();
-            return;
-        };
         if let Some(picker) = self.release_picker.as_mut() {
             picker.submitting = true;
             picker.error = None;
@@ -394,40 +375,58 @@ impl WorkspaceView {
         let before_task = self.tasks.iter().find(|t| t.id == task_id).cloned();
         let project_repo = self.project_repo.clone();
         let focus = self.focus_handle.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    project_repo.create_release_and_bind_task(
-                        project_id,
-                        task_id,
-                        &version,
-                        release_date,
-                        "",
-                    )
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let same_project = this.selected_project_id == Some(project_id);
+        let switch_epoch = self.project_switch_epoch;
+        let window_handle = window.window_handle();
+        let work_calendar = std::sync::Arc::clone(&self.calendar);
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                project_repo.create_release_and_bind_task(
+                    project_id,
+                    task_id,
+                    &version,
+                    release_date,
+                    "",
+                )
+            },
+            move |this, result, cx| {
+                let same_project = this.selected_project_id == Some(project_id)
+                    && this.project_switch_epoch == switch_epoch;
                 match result {
                     Ok(created) => {
                         if same_project {
-                            let _ = this.next_tasks_epoch();
-                            if let Some(task) = this.tasks.iter_mut().find(|t| t.id == task_id) {
-                                task.release_id = Some(created.id);
-                                if task.is_backlog() {
-                                    let default_start = CivilDate::today();
+                            if let Some(mut updated_task) =
+                                this.tasks.iter().find(|t| t.id == task_id).cloned()
+                            {
+                                updated_task.release_id = Some(created.id);
+                                if updated_task.is_backlog() {
+                                    let today = CivilDate::today();
+                                    let earliest_started = updated_task
+                                        .stages
+                                        .iter()
+                                        .filter(|s| !s.skipped)
+                                        .filter_map(flux_core::TaskStage::started_date)
+                                        .min();
+                                    let default_start =
+                                        earliest_started.map_or(today, |d| d.min(today));
                                     let default_end = created
                                         .release_date
                                         .filter(|&d| d >= default_start)
-                                        .unwrap_or_else(|| default_start.add_days(4));
-                                    task.schedule = flux_core::TaskSchedule::Scheduled {
+                                        .unwrap_or_else(|| {
+                                            work_calendar
+                                                .shift_workdays(
+                                                    today,
+                                                    4,
+                                                    flux_core::WorkScope::task(project_id, task_id),
+                                                )
+                                                .max(default_start)
+                                        });
+                                    updated_task.schedule = flux_core::TaskSchedule::Scheduled {
                                         start_date: default_start,
                                         end_date: default_end,
                                     };
                                 }
-                                let after_task = task.clone();
+                                let after_task = updated_task.clone();
                                 if let Some(before) = before_task {
                                     this.push_undo(
                                         "新建并绑定里程碑",
@@ -437,18 +436,25 @@ impl WorkspaceView {
                                         },
                                     );
                                 }
+                                this.apply_task_update_and_adapt_timeline(updated_task);
+                                this.sync_inspector_inputs(cx);
                             }
-                            this.bump_tasks_version();
                             if this
                                 .release_picker
                                 .as_ref()
                                 .is_some_and(|p| p.task_id == task_id)
                             {
                                 this.close_release_picker(cx);
-                                window.focus(&focus, cx);
+                                cx.spawn(async move |_, cx| {
+                                    let _ = window_handle.update(cx, |_, window, cx| {
+                                        window.focus(&focus, cx);
+                                    });
+                                })
+                                .detach();
                             }
                         }
                         this.refresh_project_releases_for(project_id, cx);
+                        this.reload_projects_async(cx);
                     }
                     Err(err) => {
                         if same_project
@@ -460,10 +466,10 @@ impl WorkspaceView {
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
+        cx.notify();
     }
 }
 
@@ -805,12 +811,19 @@ pub(crate) fn render_release_picker(
         .child(list)
         .child(create_area);
 
+    let open_upward = view.window_height() - f32::from(anchor.y) < 320.0;
+    let anchor_corner = if open_upward {
+        gpui::Anchor::BottomLeft
+    } else {
+        gpui::Anchor::TopLeft
+    };
     deferred(
         anchored()
+            .anchor(anchor_corner)
             .position(anchor)
             .snap_to_window_with_margin(px(8.0))
             .child(card),
     )
-    .with_priority(2)
+    .with_priority(5)
     .into_any_element()
 }

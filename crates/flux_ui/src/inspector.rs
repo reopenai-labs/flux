@@ -117,7 +117,7 @@ pub(crate) fn render_tool_rail(
             .flex_shrink_0()
             .cursor_pointer()
             .when(show_labels, |el| {
-                el.w(px(38.0)).py(px(5.0)).flex_col().gap(px(2.0))
+                el.w(px(46.0)).py(px(5.0)).flex_col().gap(px(2.0))
             })
             .when(!show_labels, |el| el.size(px(28.0)))
             .when(active, |el| {
@@ -175,7 +175,7 @@ pub(crate) fn render_tool_rail(
         if show_labels {
             btn = btn.child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(theme.font_px(10.0))
                     .line_height(px(12.0))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
@@ -647,6 +647,9 @@ impl WorkspaceView {
         self.inspector_adding_release = false;
         self.inspector_adding_member = false;
         self.inspector_member_rename = None;
+        if self.inspector_release_rename.is_some() {
+            self.commit_release_rename(cx);
+        }
         self.inspector_release_rename = None;
         self.inspector_release_notes_edit = None;
         self.inspector_save_feedback_visible = false;
@@ -1274,55 +1277,33 @@ impl WorkspaceView {
         rollback_snapshot: Option<flux_core::Project>,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            let had_queued = !self.pending_project_updates.is_empty();
-            self.pending_project_updates.clear();
-            if let Some(snapshot) = rollback_snapshot
-                && let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id)
-            {
-                *project = snapshot;
-                self.project_meta_version = self.project_meta_version.wrapping_add(1);
-                self.bump_sidebar_version();
-                if self.selected_project_id == Some(project_id) {
-                    self.sync_inspector_inputs(cx);
-                }
-            }
-            if had_queued {
-                self.reload_projects_async(cx);
-            }
-            if self.selected_project_id == Some(project_id) {
-                self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
-            }
-            cx.notify();
-            return;
-        };
         self.project_update_in_flight = true;
         let projects_epoch = self.next_projects_epoch();
         let project_repo = self.project_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let updated = project_repo.update(project_id, &payload)?;
-                    let list = project_repo.list()?;
-                    Ok::<_, flux_storage::StorageError>((updated, list))
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+        self.enqueue_workspace_write(
+            None,
+            move || {
+                let updated = project_repo.update(project_id, &payload)?;
+                let list = project_repo.list()?;
+                Ok::<_, flux_storage::StorageError>((updated, list))
+            },
+            move |this, result, cx| {
                 this.project_update_in_flight = false;
                 match result {
                     Ok((_updated, list)) => {
-                        if this.pending_project_updates.is_empty()
-                            && this.projects_epoch == projects_epoch
-                        {
-                            this.projects = list;
-                            this.project_meta_version = this.project_meta_version.wrapping_add(1);
-                            this.bump_sidebar_version();
-                            if this.selected_project_id == Some(project_id) {
-                                this.inspector_error = None;
-                                this.sync_inspector_inputs(cx);
-                                this.trigger_inspector_save_feedback(cx);
+                        if this.pending_project_updates.is_empty() {
+                            if this.projects_epoch == projects_epoch {
+                                this.projects = list;
+                                this.project_meta_version =
+                                    this.project_meta_version.wrapping_add(1);
+                                this.bump_sidebar_version();
+                                if this.selected_project_id == Some(project_id) {
+                                    this.inspector_error = None;
+                                    this.sync_inspector_inputs(cx);
+                                    this.trigger_inspector_save_feedback(cx);
+                                }
+                            } else {
+                                this.reload_projects_async(cx);
                             }
                         }
                     }
@@ -1358,12 +1339,10 @@ impl WorkspaceView {
                     this.pending_project_updates.pop_front()
                 {
                     this.execute_project_update(next_id, next_payload, next_rollback, cx);
-                    return;
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn submit_new_member(&mut self, cx: &mut Context<'_, Self>) {
@@ -1379,24 +1358,16 @@ impl WorkspaceView {
         if name.is_empty() {
             return;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let members_epoch = self.next_members_epoch();
         let draft_token = self.member_draft_token;
         let project_repo = self.project_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    project_repo.add_member(project_id, &name)?;
-                    project_repo.list_members(project_id)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                project_repo.add_member(project_id, &name)?;
+                project_repo.list_members(project_id)
+            },
+            move |this, result, cx| {
                 if this.selected_project_id != Some(project_id) {
                     return;
                 }
@@ -1418,10 +1389,9 @@ impl WorkspaceView {
                         this.inspector_error = Some("添加成员失败，请重试".into());
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn start_member_rename(
@@ -1463,12 +1433,6 @@ impl WorkspaceView {
     }
 
     pub(crate) fn commit_member_rename(&mut self, cx: &mut Context<'_, Self>) {
-        if self.task_write_in_flight_project.is_some() || !self.task_write_queue.is_empty() {
-            self.inspector_member_rename = None;
-            self.inspector_error = Some("正在保存任务变更，请稍后重试".into());
-            cx.notify();
-            return;
-        }
         let Some(project_id) = self.selected_project_id else {
             return;
         };
@@ -1485,28 +1449,19 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.inspector_member_rename = None;
-            self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let Some(rename) = self.inspector_member_rename.take() else {
             return;
         };
         let members_epoch = self.next_members_epoch();
         let project_repo = self.project_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    project_repo.rename_member(project_id, rename.member_id, &new_name)?;
-                    let members = project_repo.list_members(project_id)?;
-                    Ok::<_, flux_storage::StorageError>(members)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                project_repo.rename_member(project_id, rename.member_id, &new_name)?;
+                let members = project_repo.list_members(project_id)?;
+                Ok::<_, flux_storage::StorageError>(members)
+            },
+            move |this, result, cx| {
                 if this.selected_project_id == Some(project_id) {
                     match result {
                         Ok(members) => {
@@ -1524,10 +1479,9 @@ impl WorkspaceView {
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn set_member_status(
@@ -1539,23 +1493,15 @@ impl WorkspaceView {
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.inspector_error = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let members_epoch = self.next_members_epoch();
         let project_repo = self.project_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    project_repo.set_member_status(project_id, member_id, status)?;
-                    project_repo.list_members(project_id)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                project_repo.set_member_status(project_id, member_id, status)?;
+                project_repo.list_members(project_id)
+            },
+            move |this, result, cx| {
                 if this.selected_project_id == Some(project_id) {
                     match result {
                         Ok(members) => {
@@ -1571,10 +1517,9 @@ impl WorkspaceView {
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn commit_or_cancel_release_draft(&mut self, cx: &mut Context<'_, Self>) {
@@ -1743,6 +1688,9 @@ impl WorkspaceView {
             .find(|item| item.id == release_id)
             .cloned()
         else {
+            if self.inspector_release_rename.is_some() {
+                self.commit_release_rename(cx);
+            }
             self.inspector_release_rename = None;
             cx.notify();
             return;
@@ -1753,6 +1701,9 @@ impl WorkspaceView {
             return;
         }
         if new_version == release.version {
+            if self.inspector_release_rename.is_some() {
+                self.commit_release_rename(cx);
+            }
             self.inspector_release_rename = None;
             self.inspector_error = None;
             cx.notify();
@@ -1783,6 +1734,9 @@ impl WorkspaceView {
         else {
             return;
         };
+        if self.inspector_release_rename.is_some() {
+            self.commit_release_rename(cx);
+        }
         self.inspector_release_rename = None;
         let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
@@ -1873,47 +1827,43 @@ impl WorkspaceView {
             .value()
             .trim()
             .to_string();
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let release_date = self.inspector_new_release_date;
+        let expected_version = version.clone();
         let project_repo = self.project_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    project_repo.create_release(project_id, &version, release_date, &notes)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(created) => {
-                        if this.selected_project_id == Some(project_id) {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || project_repo.create_release(project_id, &version, release_date, &notes),
+            move |this, result, cx| match result {
+                Ok(created) => {
+                    if this.selected_project_id == Some(project_id) {
+                        let current_draft = this
+                            .inspector_new_release_version_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        if current_draft == expected_version {
                             let input = this.inspector_new_release_version_input.clone();
                             input.update(cx, |input, cx| input.set_value("", cx));
                             let notes_input = this.inspector_new_release_notes_input.clone();
                             notes_input.update(cx, |input, cx| input.set_value("", cx));
                             this.inspector_new_release_date = None;
                             this.inspector_adding_release = false;
-                            this.inspector_highlighted_release_id = Some(created.id);
-                            this.inspector_error = None;
-                            this.trigger_inspector_save_feedback(cx);
                         }
-                        this.refresh_project_releases_for(project_id, cx);
+                        this.inspector_highlighted_release_id = Some(created.id);
+                        this.inspector_error = None;
+                        this.trigger_inspector_save_feedback(cx);
                     }
-                    Err(err) => {
-                        if this.selected_project_id == Some(project_id) {
-                            this.inspector_error = Some(err.to_string());
-                        }
+                    this.refresh_project_releases_for(project_id, cx);
+                }
+                Err(err) => {
+                    if this.selected_project_id == Some(project_id) {
+                        this.inspector_error = Some(err.to_string());
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn update_project_release_date(
@@ -1956,11 +1906,6 @@ impl WorkspaceView {
         notes: &str,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let previous_date = self
             .project_releases
             .iter()
@@ -1969,65 +1914,59 @@ impl WorkspaceView {
         let project_repo = self.project_repo.clone();
         let version = version.to_string();
         let notes = notes.to_string();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    project_repo.update_release(
-                        project_id,
-                        release_id,
-                        &version,
-                        release_date,
-                        released,
-                        &notes,
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(updated) => {
-                        if this.selected_project_id == Some(project_id) {
-                            if this
-                                .inspector_release_rename
-                                .as_ref()
-                                .is_some_and(|state| state.release_id == release_id)
-                            {
-                                this.inspector_release_rename = None;
-                            }
-                            if this
-                                .inspector_release_notes_edit
-                                .as_ref()
-                                .is_some_and(|state| state.release_id == release_id)
-                            {
-                                this.inspector_release_notes_edit = None;
-                            }
-                            this.inspector_error = None;
-                            this.trigger_inspector_save_feedback(cx);
-                            if previous_date != updated.release_date
-                                && let Some(date) = updated.release_date
-                                && !this.is_date_visible_in_timeline(date)
-                            {
-                                this.status_message = Some(format!(
-                                    "已将 {} 调整至 {}月{}日",
-                                    updated.version,
-                                    date.month(),
-                                    date.day()
-                                ));
-                            }
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                project_repo.update_release(
+                    project_id,
+                    release_id,
+                    &version,
+                    release_date,
+                    released,
+                    &notes,
+                )
+            },
+            move |this, result, cx| match result {
+                Ok(updated) => {
+                    if this.selected_project_id == Some(project_id) {
+                        if this
+                            .inspector_release_rename
+                            .as_ref()
+                            .is_some_and(|state| state.release_id == release_id)
+                        {
+                            this.inspector_release_rename = None;
                         }
-                        this.refresh_project_releases_for(project_id, cx);
+                        if this
+                            .inspector_release_notes_edit
+                            .as_ref()
+                            .is_some_and(|state| state.release_id == release_id)
+                        {
+                            this.inspector_release_notes_edit = None;
+                        }
+                        this.inspector_error = None;
+                        this.trigger_inspector_save_feedback(cx);
+                        if previous_date != updated.release_date
+                            && let Some(date) = updated.release_date
+                            && !this.is_date_visible_in_timeline(date)
+                        {
+                            this.status_message = Some(format!(
+                                "已将 {} 调整至 {}月{}日",
+                                updated.version,
+                                date.month(),
+                                date.day()
+                            ));
+                        }
                     }
-                    Err(err) => {
-                        if this.selected_project_id == Some(project_id) {
-                            this.inspector_error = Some(err.to_string());
-                        }
+                    this.refresh_project_releases_for(project_id, cx);
+                }
+                Err(err) => {
+                    if this.selected_project_id == Some(project_id) {
+                        this.inspector_error = Some(err.to_string());
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn request_delete_project_release(
@@ -2082,93 +2021,82 @@ impl WorkspaceView {
         release_id: ProjectReleaseId,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let project_repo = self.project_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { project_repo.delete_release(project_id, release_id) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        if this.active_date_picker().is_some_and(|picker| {
-                            picker.target
-                                == DatePickerTarget::ProjectRelease {
-                                    project_id,
-                                    release_id,
-                                }
-                        }) {
-                            this.set_active_date_picker(None);
-                        }
-                        if this
-                            .inspector_release_rename
-                            .as_ref()
-                            .is_some_and(|s| s.release_id == release_id)
-                        {
-                            this.inspector_release_rename = None;
-                        }
-                        if this
-                            .inspector_release_notes_edit
-                            .as_ref()
-                            .is_some_and(|s| s.release_id == release_id)
-                        {
-                            this.inspector_release_notes_edit = None;
-                        }
-                        if this
-                            .timeline_release_editor
-                            .as_ref()
-                            .is_some_and(|e| e.editing_release_id == Some(release_id))
-                        {
-                            this.timeline_release_editor = None;
-                        }
-                        if this.inspector_highlighted_release_id == Some(release_id) {
-                            this.inspector_highlighted_release_id = None;
-                        }
-                        if this
-                            .publish_release_dialog
-                            .as_ref()
-                            .is_some_and(|d| d.release_id == release_id)
-                        {
-                            this.publish_release_dialog = None;
-                        }
-                        if this.selected_project_id == Some(project_id) {
-                            if this.filter_release
-                                == Some(crate::workspace::ReleaseFilter::Release(release_id))
-                            {
-                                this.filter_release = None;
-                                this.bump_filter_version();
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || project_repo.delete_release(project_id, release_id),
+            move |this, result, cx| match result {
+                Ok(()) => {
+                    if this.active_date_picker().is_some_and(|picker| {
+                        picker.target
+                            == DatePickerTarget::ProjectRelease {
+                                project_id,
+                                release_id,
                             }
-                            let mut changed = false;
-                            for task in &mut this.tasks {
-                                if task.release_id == Some(release_id) {
-                                    task.release_id = None;
-                                    changed = true;
-                                }
-                            }
-                            if changed {
-                                this.bump_tasks_version();
-                            }
-                            this.inspector_error = None;
-                            this.trigger_inspector_save_feedback(cx);
-                        }
-                        this.refresh_project_releases_for(project_id, cx);
+                    }) {
+                        this.set_active_date_picker(None);
                     }
-                    Err(err) => {
-                        if this.selected_project_id == Some(project_id) {
-                            this.inspector_error = Some(err.to_string());
+                    if this
+                        .inspector_release_rename
+                        .as_ref()
+                        .is_some_and(|s| s.release_id == release_id)
+                    {
+                        this.inspector_release_rename = None;
+                    }
+                    if this
+                        .inspector_release_notes_edit
+                        .as_ref()
+                        .is_some_and(|s| s.release_id == release_id)
+                    {
+                        this.inspector_release_notes_edit = None;
+                    }
+                    if this
+                        .timeline_release_editor
+                        .as_ref()
+                        .is_some_and(|e| e.editing_release_id == Some(release_id))
+                    {
+                        this.timeline_release_editor = None;
+                    }
+                    if this.inspector_highlighted_release_id == Some(release_id) {
+                        this.inspector_highlighted_release_id = None;
+                    }
+                    if this
+                        .publish_release_dialog
+                        .as_ref()
+                        .is_some_and(|d| d.release_id == release_id)
+                    {
+                        this.publish_release_dialog = None;
+                    }
+                    if this.selected_project_id == Some(project_id) {
+                        if this.filter_release
+                            == Some(crate::workspace::ReleaseFilter::Release(release_id))
+                        {
+                            this.filter_release = None;
+                            this.bump_filter_version();
                         }
+                        let mut changed = false;
+                        for task in &mut this.tasks {
+                            if task.release_id == Some(release_id) {
+                                task.release_id = None;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            this.bump_tasks_version();
+                        }
+                        this.inspector_error = None;
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    this.refresh_project_releases_for(project_id, cx);
+                }
+                Err(err) => {
+                    if this.selected_project_id == Some(project_id) {
+                        this.inspector_error = Some(err.to_string());
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     // ── Task panel actions ────────────────────────────────────────────────────
@@ -2195,7 +2123,7 @@ impl WorkspaceView {
             return;
         };
         if task.links_raw_corrupted.is_some() {
-            self.inspector_link_error = Some("关联单据数据损坏，已锁定为只读".into());
+            self.inspector_link_error = Some("关联链接数据损坏，已锁定为只读".into());
             cx.notify();
             return;
         }
@@ -2289,7 +2217,7 @@ impl WorkspaceView {
                 links: Some(links),
                 ..TaskPatch::default()
             },
-            "编辑关联单据",
+            "编辑关联链接",
             cx,
         ) {
             self.reset_task_link_draft(cx);
@@ -2386,7 +2314,7 @@ impl WorkspaceView {
                 links: Some(links),
                 ..TaskPatch::default()
             },
-            "删除关联单据",
+            "删除关联链接",
             cx,
         );
     }
@@ -2608,9 +2536,14 @@ impl WorkspaceView {
                 self.tasks
                     .iter()
                     .find(|task| task.id == *id)
-                    .is_some_and(|task| task.status != flux_core::TaskStatus::Done)
+                    .is_some_and(|task| {
+                        task.status != flux_core::TaskStatus::Done && task.is_scheduled()
+                    })
             })
             .collect();
+        if active_ids.is_empty() {
+            return false;
+        }
         let before = self.slices_for_tasks(&active_ids);
         let mut after = Vec::with_capacity(before.len());
         for slice in &before {
@@ -2689,11 +2622,6 @@ impl WorkspaceView {
             return false;
         };
         if before.is_empty() || before == after {
-            return false;
-        }
-        if self.is_undo_in_flight() {
-            self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
-            cx.notify();
             return false;
         }
         if after

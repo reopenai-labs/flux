@@ -365,6 +365,9 @@ impl TaskStage {
         calendar: &WorkCalendar,
         project_id: ProjectId,
     ) -> i64 {
+        if self.skipped {
+            return 0;
+        }
         let Some(planned) = self.planned_end else {
             return 0;
         };
@@ -382,6 +385,9 @@ impl TaskStage {
         calendar: &WorkCalendar,
         project_id: ProjectId,
     ) -> i64 {
+        if self.skipped {
+            return 0;
+        }
         let Some(planned) = self.planned_end else {
             return 0;
         };
@@ -401,6 +407,9 @@ impl TaskStage {
         calendar: &WorkCalendar,
         project_id: ProjectId,
     ) -> Option<i64> {
+        if self.skipped {
+            return None;
+        }
         let planned = self.planned_end?;
         let completed = self.completed_date()?;
         let scope = WorkScope::task(project_id, self.task_id);
@@ -592,6 +601,11 @@ pub fn validate_stage_timeline(
     if stage.skipped {
         return Err(format!("stage {} is skipped", stage.id.as_i64()));
     }
+    if stage.stage_key == StageKey::Release
+        && (input.started_at != stage.started_at || input.completed_at != stage.completed_at)
+    {
+        return Err("上线阶段时间仅可由里程碑上线或取消上线更新".into());
+    }
     if input.completed_at.is_some() && input.started_at.is_none() {
         return Err("a completed stage requires a start time".into());
     }
@@ -686,10 +700,18 @@ impl Task {
             };
         }
         let Some(stage) = self.current_stage() else {
-            return TaskLifecycle::Shipped {
-                completed_at: self
-                    .completed_at
-                    .or_else(|| derive_completed_date(&self.stages)),
+            let any_completed = self
+                .stages
+                .iter()
+                .any(|s| !s.skipped && s.completed_at.is_some());
+            return if self.status == crate::TaskStatus::Done || any_completed {
+                TaskLifecycle::Shipped {
+                    completed_at: self
+                        .completed_at
+                        .or_else(|| derive_completed_date(&self.stages)),
+                }
+            } else {
+                TaskLifecycle::NotStarted
             };
         };
         if stage.stage_key == StageKey::Release {
@@ -1095,7 +1117,7 @@ mod tests {
                 .any(|milestone| milestone.key == super::MilestoneKey::Release)
         );
         done.stages.clear();
-        assert_eq!(done.stage_display_label(), "待处理");
+        assert_eq!(done.stage_display_label(), "未开始");
     }
 
     #[test]

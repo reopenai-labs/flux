@@ -528,7 +528,7 @@ fn render_members_section(
                         div()
                             .text_size(theme.font_px(11.0))
                             .font_features(tabular_nums())
-                            .text_color(theme.text_muted.opacity(0.8))
+                            .text_color(theme.text_muted)
                             .child(format!("{all_active_count}")),
                     )
                 }),

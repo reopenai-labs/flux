@@ -56,18 +56,12 @@ impl WorkspaceView {
         let member_ids: Vec<TaskId> = self
             .tasks
             .iter()
-            .filter(|t| self.selected_task_ids.contains(&t.id))
+            .filter(|t| self.selected_task_ids.contains(&t.id) && !t.is_backlog())
             .map(|t| t.id)
             .collect();
         if member_ids.len() < 2 {
             return;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         self.clear_all_popovers();
         self.commit_or_cancel_inspector_inline_edits(cx);
 
@@ -99,53 +93,62 @@ impl WorkspaceView {
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
+        let window_handle = window.window_handle();
         let task_repo = self.task_repo.clone();
         let member_ids_bg = member_ids.clone();
         self.selected_task_ids.clear();
         self.selected_task_id = None;
 
-        cx.spawn_in(window, async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let created = task_repo.create_group(
-                        project_id,
-                        "未命名分组",
-                        color_hex,
-                        &member_ids_bg,
-                        &ordered_ids,
-                    )?;
-                    let tasks = task_repo.list_by_project(project_id)?;
-                    let groups = task_repo.list_groups_by_project(project_id)?;
-                    Ok::<_, flux_storage::StorageError>((created, tasks, groups))
-                })
-                .await;
-
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                let created = task_repo.create_group(
+                    project_id,
+                    "未命名分组",
+                    color_hex,
+                    &member_ids_bg,
+                    &ordered_ids,
+                )?;
+                let tasks = task_repo.list_by_project(project_id)?;
+                let groups = task_repo.list_groups_by_project(project_id)?;
+                Ok::<_, flux_storage::StorageError>((created, tasks, groups))
+            },
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
                     Ok((created, tasks, groups)) => {
-                        this.tasks = tasks;
+                        this.tasks = tasks
+                            .into_iter()
+                            .map(|task| this.reapply_pending_task_ops(task))
+                            .collect();
                         this.bump_tasks_version();
                         this.task_groups = groups;
                         this.push_organization_undo("创建分组", before_organization);
                         this.status_message = None;
-                        this.begin_rename_group(created.id, window, cx);
+                        let created_id = created.id;
+                        cx.spawn(async move |this, cx| {
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.begin_rename_group(created_id, window, cx);
+                                });
+                            });
+                        })
+                        .detach();
                     }
                     Err(err) => {
                         error!(error = %err, "failed to create task group");
                         this.status_message = Some("创建任务分组失败，请重试".into());
                         this.reload_tasks_for(project_id, cx);
-                        cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -155,16 +158,19 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let Some(current_name) = self
+            .task_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.clone())
+        else {
+            return;
+        };
         if self.active_cell_edit().is_some() {
             self.commit_cell_edit(cx);
         }
         self.clear_all_popovers();
         self.clear_task_selection(cx);
-        let current_name = self
-            .task_groups
-            .iter()
-            .find(|g| g.id == group_id)
-            .map_or_default(|g| g.name.clone());
         let return_focus = self.focus_handle.clone();
         let input = cx.new(|cx| {
             let mut ti = TextInput::new("输入分组名称…", cx).with_return_focus(return_focus);
@@ -198,14 +204,20 @@ impl WorkspaceView {
     }
 
     pub(crate) fn commit_group_name_edit(&mut self, cx: &mut Context<'_, Self>) {
-        if self.undo_stack.is_in_flight() {
-            return;
-        }
-        let Some(edit) = self.take_group_name_edit() else {
+        let Some((group_id, new_name)) = self.group_name_edit().map(|edit| {
+            (
+                edit.group_id,
+                edit.input.read(cx).value().trim().to_string(),
+            )
+        }) else {
             return;
         };
-        let group_id = edit.group_id;
-        let new_name = edit.input.read(cx).value().trim().to_string();
+        if new_name.is_empty() {
+            self.status_message = Some("分组名称不能为空".into());
+            cx.notify();
+            return;
+        }
+        let _ = self.take_group_name_edit();
         self.rename_group_guarded(group_id, new_name, cx);
     }
 
@@ -215,9 +227,6 @@ impl WorkspaceView {
         new_name: String,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.undo_stack.is_in_flight() {
-            return;
-        }
         let new_name = if new_name.trim().len() == new_name.len() {
             new_name
         } else {
@@ -236,12 +245,6 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
             group.name.clone_from(&new_name);
         }
@@ -249,20 +252,19 @@ impl WorkspaceView {
         self.bump_tasks_version();
         self.sync_inspector_inputs(cx);
         let project_id = self.selected_project_id;
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { task_repo.rename_group(group_id, &new_name) })
-                .await;
-            match result {
-                Ok(updated) => {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
-                            return;
-                        }
+        self.enqueue_workspace_write(
+            project_id,
+            move || task_repo.rename_group(group_id, &new_name),
+            move |this, result, cx| {
+                if this.selected_project_id != project_id
+                    || this.project_switch_epoch != switch_epoch
+                {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
                         this.push_undo(
                             "重命名分组",
                             UndoOp::GroupMeta {
@@ -275,25 +277,18 @@ impl WorkspaceView {
                         );
                         this.sync_inspector_inputs(cx);
                         this.trigger_inspector_save_feedback(cx);
-                        cx.notify();
-                    });
-                }
-                Err(err) => {
-                    error!(error = %err, "failed to rename task group");
-                    let _ = this.update(cx, |this, cx| {
-                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
-                            return;
-                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to rename task group");
                         this.status_message = Some("更新分组名称失败，请重试".into());
                         if let Some(project_id) = project_id {
                             this.reload_tasks_for(project_id, cx);
                         }
-                        cx.notify();
-                    });
+                    }
                 }
-            }
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -309,36 +304,34 @@ impl WorkspaceView {
         color_hex: u32,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
+        self.clear_all_popovers();
+        let Some(previous) = self.task_groups.iter().find(|g| g.id == group_id).cloned() else {
             cx.notify();
             return;
         };
-        self.clear_all_popovers();
-        let previous = self.task_groups.iter().find(|g| g.id == group_id).cloned();
+        if previous.color_hex == color_hex {
+            cx.notify();
+            return;
+        }
         if let Some(group) = self.task_groups.iter_mut().find(|g| g.id == group_id) {
             group.color_hex = color_hex;
         }
         self.bump_tasks_version();
         let project_id = self.selected_project_id;
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { task_repo.update_group_color(group_id, color_hex) })
-                .await;
-            match result {
-                Ok(updated) => {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
-                            return;
-                        }
-                        if let Some(previous) = previous
-                            && previous.color_hex != updated.color_hex
-                        {
+        self.enqueue_workspace_write(
+            project_id,
+            move || task_repo.update_group_color(group_id, color_hex),
+            move |this, result, cx| {
+                if this.selected_project_id != project_id
+                    || this.project_switch_epoch != switch_epoch
+                {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        if previous.color_hex != updated.color_hex {
                             this.push_undo(
                                 "修改分组颜色",
                                 UndoOp::GroupMeta {
@@ -350,35 +343,25 @@ impl WorkspaceView {
                                 },
                             );
                         }
-                        cx.notify();
-                    });
-                }
-                Err(err) => {
-                    error!(error = %err, "failed to update task group color");
-                    let _ = this.update(cx, |this, cx| {
-                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
-                            return;
-                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to update task group color");
                         this.status_message = Some("更新分组颜色失败，请重试".into());
                         if let Some(project_id) = project_id {
                             this.reload_tasks_for(project_id, cx);
                         }
-                        cx.notify();
-                    });
+                    }
                 }
-            }
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
     pub(crate) fn dissolve_group(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
+        if !self.flush_inspector_drafts(cx) {
             return;
-        };
+        }
         self.clear_all_popovers();
         if self
             .group_name_edit()
@@ -400,40 +383,32 @@ impl WorkspaceView {
         self.bump_tasks_version();
         self.sync_inspector_inputs(cx);
         let project_id = self.selected_project_id;
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { task_repo.dissolve_group(group_id) })
-                .await;
-            match result {
-                Ok(()) => {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
-                            return;
-                        }
-                        this.push_organization_undo("解散分组", before_organization);
-                        cx.notify();
-                    });
+        self.enqueue_workspace_write(
+            project_id,
+            move || task_repo.dissolve_group(group_id),
+            move |this, result, cx| {
+                if this.selected_project_id != project_id
+                    || this.project_switch_epoch != switch_epoch
+                {
+                    return;
                 }
-                Err(err) => {
-                    error!(error = %err, "failed to dissolve task group");
-                    let _ = this.update(cx, |this, cx| {
-                        if this.selected_project_id != project_id || this.tasks_epoch != epoch {
-                            return;
-                        }
+                match result {
+                    Ok(()) => {
+                        this.push_organization_undo("解散分组", before_organization);
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to dissolve task group");
                         this.status_message = Some("解散分组失败，请重试".into());
                         if let Some(project_id) = project_id {
                             this.reload_tasks_for(project_id, cx);
                         }
-                        cx.notify();
-                    });
+                    }
                 }
-            }
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -475,6 +450,9 @@ impl WorkspaceView {
     }
 
     pub(crate) fn remove_selected_tasks_from_group(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         let Some(project_id) = self.selected_project_id else {
             return;
         };
@@ -487,12 +465,6 @@ impl WorkspaceView {
         if target_ids.is_empty() {
             return;
         }
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         self.clear_all_popovers();
         let before_organization = self.capture_organization_snapshot();
 
@@ -534,39 +506,37 @@ impl WorkspaceView {
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.remove_tasks_from_group(project_id, &target_ids, &ordered_ids)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || task_repo.remove_tasks_from_group(project_id, &target_ids, &ordered_ids),
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
                     Ok(()) => {
                         this.push_organization_undo("退出分组", before_organization);
-                        cx.notify();
                     }
                     Err(err) => {
                         error!(error = %err, "failed to remove selected tasks from group");
                         this.status_message = Some("退出分组失败，请重试".into());
                         this.reload_tasks_for(project_id, cx);
-                        cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
     pub(crate) fn remove_task_from_group(&mut self, task_id: TaskId, cx: &mut Context<'_, Self>) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
         let Some(project_id) = self.selected_project_id else {
             return;
         };
@@ -574,12 +544,6 @@ impl WorkspaceView {
             return;
         };
         let Some(old_group_id) = self.tasks[idx].group_id else {
-            return;
-        };
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
             return;
         };
         self.clear_all_popovers();
@@ -600,35 +564,30 @@ impl WorkspaceView {
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.set_task_group_and_reorder(project_id, task_id, None, &ordered_ids)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || task_repo.set_task_group_and_reorder(project_id, task_id, None, &ordered_ids),
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
                     Ok(()) => {
                         this.push_organization_undo("移出分组", before_organization);
-                        cx.notify();
                     }
                     Err(err) => {
                         error!(error = %err, "failed to remove task from group");
                         this.status_message = Some("移出分组失败，请重试".into());
                         this.reload_tasks_for(project_id, cx);
-                        cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -642,9 +601,6 @@ impl WorkspaceView {
         insert_after: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.undo_stack.is_in_flight() {
-            return;
-        }
         if source_ids.is_empty() || source_ids.contains(&target_id) {
             return;
         }
@@ -654,19 +610,16 @@ impl WorkspaceView {
         let Some(target_task) = self.tasks.iter().find(|t| t.id == target_id) else {
             return;
         };
-        let target_group_id = target_task.group_id;
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
+        if target_task.is_backlog() {
             return;
-        };
+        }
+        let target_group_id = target_task.group_id;
         let before_organization = self.capture_organization_snapshot();
 
         let mut moved = Vec::with_capacity(source_ids.len());
         let mut remaining = Vec::with_capacity(self.tasks.len());
         for mut task in self.tasks.drain(..) {
-            if source_ids.contains(&task.id) {
+            if source_ids.contains(&task.id) && !task.is_backlog() {
                 task.group_id = target_group_id;
                 moved.push(task);
             } else {
@@ -698,42 +651,38 @@ impl WorkspaceView {
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
 
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.move_tasks_group_and_reorder(
-                        project_id,
-                        &moved_ids,
-                        target_group_id,
-                        &ordered_ids,
-                    )
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                task_repo.move_tasks_group_and_reorder(
+                    project_id,
+                    &moved_ids,
+                    target_group_id,
+                    &ordered_ids,
+                )
+            },
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
                     Ok(()) => {
                         this.push_organization_undo("移动任务", before_organization);
-                        cx.notify();
                     }
                     Err(err) => {
                         error!(error = %err, "failed to persist task move");
                         this.status_message = Some("保存任务排序失败，请重试".into());
                         this.reload_tasks_for(project_id, cx);
-                        cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -744,23 +693,21 @@ impl WorkspaceView {
         source_ids: &[TaskId],
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
+        self.clear_all_popovers();
         if source_ids.is_empty() {
             return;
         }
         let Some(project_id) = self.selected_project_id else {
             return;
         };
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let before_organization = self.capture_organization_snapshot();
         let mut moved = Vec::with_capacity(source_ids.len());
         let mut remaining = Vec::with_capacity(self.tasks.len());
         for mut task in self.tasks.drain(..) {
-            if source_ids.contains(&task.id) {
+            if source_ids.contains(&task.id) && !task.is_backlog() {
                 task.group_id = None;
                 moved.push(task);
             } else {
@@ -780,52 +727,42 @@ impl WorkspaceView {
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    task_repo.move_tasks_group_and_reorder(
-                        project_id,
-                        &moved_ids,
-                        None,
-                        &ordered_ids,
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || {
+                task_repo.move_tasks_group_and_reorder(project_id, &moved_ids, None, &ordered_ids)
+            },
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
                     Ok(()) => {
                         this.push_organization_undo("移出分组", before_organization);
-                        cx.notify();
                     }
                     Err(err) => {
                         error!(error = %err, "failed to persist task ungroup drop");
                         this.status_message = Some("移出分组失败，请重试".into());
                         this.reload_tasks_for(project_id, cx);
-                        cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
     /// Moves an entire task group to the end of the project's task list.
     pub(crate) fn move_group_to_end(&mut self, group_id: TaskGroupId, cx: &mut Context<'_, Self>) {
-        let Some(project_id) = self.selected_project_id else {
+        if !self.flush_inspector_drafts(cx) {
             return;
-        };
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
+        }
+        self.clear_all_popovers();
+        let Some(project_id) = self.selected_project_id else {
             return;
         };
         let before_organization = self.capture_organization_snapshot();
@@ -848,33 +785,30 @@ impl WorkspaceView {
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || task_repo.reorder(project_id, &ordered_ids),
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
                     Ok(()) => {
                         this.push_organization_undo("调整分组顺序", before_organization);
-                        cx.notify();
                     }
                     Err(err) => {
                         error!(error = %err, "failed to persist group move to end");
                         this.status_message = Some("保存分组排序失败，请重试".into());
                         this.reload_tasks_for(project_id, cx);
-                        cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -886,6 +820,10 @@ impl WorkspaceView {
         insert_after: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.flush_inspector_drafts(cx) {
+            return;
+        }
+        self.clear_all_popovers();
         let Some(project_id) = self.selected_project_id else {
             return;
         };
@@ -893,7 +831,7 @@ impl WorkspaceView {
             .tasks
             .iter()
             .find(|t| t.id == target_task_id)
-            .is_none_or(|t| t.group_id == Some(group_id))
+            .is_none_or(|t| t.group_id == Some(group_id) || t.is_backlog())
         {
             return;
         }
@@ -902,12 +840,6 @@ impl WorkspaceView {
             .iter()
             .find(|t| t.id == target_task_id)
             .and_then(|t| t.group_id);
-        let Some(write_guard) = self.acquire_data_write_token() else {
-            self.clear_all_popovers();
-            self.status_message = Some("正在执行其他操作，请稍后重试".into());
-            cx.notify();
-            return;
-        };
         let before_organization = self.capture_organization_snapshot();
 
         let mut group_tasks = Vec::new();
@@ -950,33 +882,30 @@ impl WorkspaceView {
         self.bump_tasks_version();
 
         let ordered_ids: Vec<TaskId> = self.tasks.iter().map(|t| t.id).collect();
-        let epoch = self.next_tasks_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let _guard = write_guard;
-            let result = cx
-                .background_executor()
-                .spawn(async move { task_repo.reorder(project_id, &ordered_ids) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected_project_id != Some(project_id) || this.tasks_epoch != epoch {
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || task_repo.reorder(project_id, &ordered_ids),
+            move |this, result, cx| {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
                     Ok(()) => {
                         this.push_organization_undo("调整分组顺序", before_organization);
-                        cx.notify();
                     }
                     Err(err) => {
                         error!(error = %err, "failed to persist group order");
                         this.status_message = Some("保存分组排序失败，请重试".into());
                         this.reload_tasks_for(project_id, cx);
-                        cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
         cx.notify();
     }
 

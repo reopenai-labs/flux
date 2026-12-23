@@ -216,12 +216,19 @@ impl WorkspaceView {
             .iter()
             .find(|member| member_name_eq(&member.name, query))
         {
+            if existing.status == MemberStatus::Departed {
+                self.status_message = Some(format!("成员「{}」已离职，无法指派", existing.name));
+                cx.notify();
+                return;
+            }
             let name = existing.name.clone();
             self.toggle_assignee_picker_member(task_id, &name, cx);
             return;
         }
         // No exact member match: create-and-assign in one patch (storage upserts the member).
         let Some(task) = self.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            self.assignee_picker = None;
+            cx.notify();
             return;
         };
         let mut assignees = task.assignees;
@@ -411,18 +418,18 @@ fn render_assignee_chips(
                 .when(is_departed, |el| {
                     el.child(
                         div()
-                            .text_size(theme.font_px(9.0))
+                            .text_size(theme.font_px(10.0))
                             .text_color(theme.text_muted)
                             .child("离职"),
                     )
                 })
                 .child(
                     div()
-                        .size(px(16.0))
+                        .size(px(20.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(3.0))
+                        .rounded(px(4.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.surface_hover))
                         .on_mouse_down(

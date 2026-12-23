@@ -116,8 +116,8 @@ fn main() -> Result<()> {
                 AppConfig::default()
             }
             Err(err) => {
-                warn!(error = %err, "failed to reload config.toml on reopen; using defaults");
-                AppConfig::default()
+                error!(error = %err, "failed to reload config.toml on reopen; aborting reopen to avoid overwriting user config");
+                return;
             }
         };
         let next_state = match AppState::load_or_default(&paths_reopen.state_file()) {
@@ -133,8 +133,8 @@ fn main() -> Result<()> {
                 AppState::default()
             }
             Err(err) => {
-                warn!(error = %err, "failed to reload state.json on reopen; using defaults");
-                AppState::default()
+                error!(error = %err, "failed to reload state.json on reopen; aborting reopen to avoid overwriting user state");
+                return;
             }
         };
         register_keybindings(cx, &next_config.keybindings);
@@ -166,8 +166,8 @@ fn main() -> Result<()> {
         let weak_for_quit = Rc::clone(&workspace_weak_slot);
         cx.on_app_quit(move |cx| {
             if let Some(weak) = weak_for_quit.borrow().as_ref() {
-                let _ = weak.update(cx, |view, _cx| {
-                    view.flush_pending_persistence();
+                let _ = weak.update(cx, |view, cx| {
+                    view.flush_before_close(cx);
                 });
             }
             let db = db_quit_slot.borrow().clone();
@@ -282,8 +282,8 @@ fn open_main_window(
             window.focus(&focus_handle, cx);
             let weak_for_close = view.downgrade();
             window.on_window_should_close(cx, move |_window, cx| {
-                let _ = weak_for_close.update(cx, |view, _cx| {
-                    view.flush_pending_persistence();
+                let _ = weak_for_close.update(cx, |view, cx| {
+                    view.flush_before_close(cx);
                 });
                 true
             });

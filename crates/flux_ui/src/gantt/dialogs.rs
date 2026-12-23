@@ -32,17 +32,17 @@ pub(crate) fn render_confirm_dialog(
     let confirm_label = dialog.confirm_label.clone();
     let destructive = dialog.destructive;
     let primary_bg = if destructive {
-        theme.danger
+        theme.danger_fill
     } else {
         theme.accent_fill
     };
     let primary_hover = if destructive {
-        theme.danger.opacity(0.86)
+        theme.danger_fill.opacity(0.90)
     } else {
         theme.accent_fill_hover
     };
     let primary_active = if destructive {
-        theme.danger.opacity(0.78)
+        theme.danger_fill.opacity(0.82)
     } else {
         theme.accent_fill_active
     };
@@ -210,6 +210,7 @@ pub(super) fn render_stage_editor(
             .child(
                 div()
                     .w(px(360.0))
+                    .max_h(px(640.0))
                     .p_5()
                     .rounded(px(12.0))
                     .bg(theme.surface_elevated)
@@ -227,6 +228,7 @@ pub(super) fn render_stage_editor(
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -244,41 +246,53 @@ pub(super) fn render_stage_editor(
                                     .child("可指定该阶段负责人，或调整起止日期、等待与备注"),
                             ),
                     )
-                    .child(render_stage_editor_assignees_section(editor, theme, cx))
-                    .child(render_stage_editor_date_field(
-                        editor,
-                        StageEditorDateField::Start,
-                        "开始日期",
-                        "选择开始日期",
-                        theme,
-                        cx,
-                    ))
-                    .child(render_stage_editor_date_field(
-                        editor,
-                        StageEditorDateField::End,
-                        "结束日期",
-                        "未结束（进行中）",
-                        theme,
-                        cx,
-                    ))
-                    .when_some(editor.ready_date, |el, ready_date| {
-                        el.child(render_stage_editor_wait_section(
-                            editor, ready_date, calendar, project_id, theme,
-                        ))
-                    })
-                    .child(field("备注", editor.note_input.clone(), theme))
-                    .when_some(editor.error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(px(6.0))
-                                .bg(theme.danger.opacity(0.12))
-                                .text_size(theme.font_px(12.0))
-                                .text_color(theme.danger)
-                                .child(error),
-                        )
-                    })
+                    .child(
+                        div()
+                            .id("stage-editor-scroll-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(render_stage_editor_assignees_section(editor, theme, cx))
+                            .child(render_stage_editor_date_field(
+                                editor,
+                                StageEditorDateField::Start,
+                                "开始日期",
+                                "选择开始日期",
+                                theme,
+                                cx,
+                            ))
+                            .child(render_stage_editor_date_field(
+                                editor,
+                                StageEditorDateField::End,
+                                "结束日期",
+                                "未结束（进行中）",
+                                theme,
+                                cx,
+                            ))
+                            .when_some(editor.ready_date, |el, ready_date| {
+                                el.child(render_stage_editor_wait_section(
+                                    editor, ready_date, calendar, project_id, theme,
+                                ))
+                            })
+                            .child(field("备注", editor.note_input.clone(), theme))
+                            .when_some(editor.error.clone(), |el, error| {
+                                el.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(px(6.0))
+                                        .bg(theme.surface)
+                                        .border_1()
+                                        .border_color(theme.danger_text.opacity(0.45))
+                                        .text_size(theme.font_px(12.0))
+                                        .text_color(theme.danger_text)
+                                        .child(error),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .pt_1()

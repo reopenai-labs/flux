@@ -118,7 +118,7 @@ fn render_empty_task_state(theme: Theme, cx: &mut Context<'_, WorkspaceView>) ->
                     svg()
                         .path("inspector-task.svg")
                         .size(px(24.0))
-                        .text_color(theme.text_muted.opacity(0.6)),
+                        .text_color(theme.text_muted),
                 )
                 .child(
                     div()
@@ -380,7 +380,7 @@ fn render_task_properties(
                         div()
                             .text_size(theme.font_px(11.5))
                             .text_color(theme.text_muted)
-                            .child("位于需求池（关联里程碑后自动排期）"),
+                            .child("位于规划事项（关联里程碑后自动排期）"),
                     )
                     .child(
                         div()
@@ -431,7 +431,7 @@ fn render_task_properties(
                                 this.move_task_to_backlog(task_id, cx);
                             }),
                         )
-                        .child("退回需求池"),
+                        .child("移入规划事项"),
                 ),
             )
         })
@@ -580,7 +580,7 @@ fn render_task_assignee_button(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(theme.font_px(9.5))
+                            .text_size(theme.font_px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.accent_text)
                             .child(initial),
@@ -925,13 +925,13 @@ fn render_task_links(
                                 .text_size(theme.font_px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
-                                .child("关联单据"),
+                                .child("关联链接"),
                         )
                         .when(!links.is_empty(), |el| {
                             el.child(
                                 div()
                                     .text_size(theme.font_px(11.0))
-                                    .text_color(theme.text_muted.opacity(0.75))
+                                    .text_color(theme.text_muted)
                                     .font_features(tabular_nums())
                                     .child(format!("{}", links.len())),
                             )
@@ -999,10 +999,11 @@ fn render_task_links(
         for (index, link) in links.iter().enumerate() {
             let url = link.url.clone();
             let display_title = link.display_title();
+            let link_group: SharedString = format!("link-row-group-{index}").into();
             section = section.child(
                 div()
                     .id(("inspector-link-row", index))
-                    .group("link-row-group")
+                    .group(link_group.clone())
                     .relative()
                     .w_full()
                     .h(px(29.0))
@@ -1067,7 +1068,7 @@ fn render_task_links(
                                 .items_center()
                                 .gap_0p5()
                                 .opacity(0.0)
-                                .group_hover("link-row-group", |s| s.opacity(1.0))
+                                .group_hover(link_group, |s| s.opacity(1.0))
                                 .child(
                                     div()
                                         .id(("inspector-link-edit", index))
@@ -1380,7 +1381,7 @@ fn render_task_links(
                         .child(
                             div()
                                 .text_size(theme.font_px(11.0))
-                                .text_color(theme.text_muted.opacity(0.8))
+                                .text_color(theme.text_muted)
                                 .child("回车保存 · Esc 取消"),
                         )
                         .child(
@@ -1771,7 +1772,7 @@ fn render_group_state(
                         .font_features(tabular_nums())
                         .text_color(theme.text_muted)
                         .child(task.end_date().map_or_else(
-                            || "需求池".to_string(),
+                            || "规划事项".to_string(),
                             flux_core::CivilDate::format_short,
                         )),
                 ),
@@ -2050,7 +2051,7 @@ fn render_multi_state(
                         .font_features(tabular_nums())
                         .text_color(theme.text_muted)
                         .child(task.end_date().map_or_else(
-                            || "需求池".to_string(),
+                            || "规划事项".to_string(),
                             flux_core::CivilDate::format_short,
                         )),
                 ),

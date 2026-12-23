@@ -328,6 +328,8 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>, show_rai
         Menu {
             name: "Flux".into(),
             items: vec![
+                MenuItem::action("关于 Flux", OpenSettings),
+                MenuItem::separator(),
                 MenuItem::action("设置…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action("退出 Flux", Quit),
@@ -394,6 +396,11 @@ pub fn register_app_menus(cx: &mut App, col_visible: Option<[bool; 8]>, show_rai
                 MenuItem::action("最小化", MinimizeWindow),
                 MenuItem::action("缩放", ZoomWindow),
             ],
+            disabled: false,
+        },
+        Menu {
+            name: "帮助".into(),
+            items: vec![MenuItem::action("快捷键与设置…", OpenSettings)],
             disabled: false,
         },
     ]);

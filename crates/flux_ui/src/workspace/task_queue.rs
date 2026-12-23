@@ -1,4 +1,8 @@
+use std::any::Any;
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
 
 use flux_core::{
     ProjectId, Task, TaskFieldSlice, TaskId, TaskPatch, TaskPriority, fnv1a_64, normalize_assignees,
@@ -8,10 +12,115 @@ use tracing::error;
 
 use super::StageWriteJob;
 use super::WorkspaceView;
-use super::undo::UndoOp;
+use super::undo::{UndoDirection, UndoOp};
 
-/// One serialized task/stage write executed by the workspace write queue.
+type CustomWriteJob = Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>;
+type CustomWriteDone =
+    Box<dyn FnOnce(&mut WorkspaceView, Box<dyn Any + Send>, &mut Context<'_, WorkspaceView>)>;
+
+/// One serialized workspace write executed by the unified FIFO write queue.
 pub(crate) enum TaskWriteOp {
+    Patch {
+        task_id: TaskId,
+        before: Box<Task>,
+        patch: TaskPatch,
+        undo_label: &'static str,
+    },
+    ToggleChecklist {
+        task_id: TaskId,
+        before: Box<Task>,
+        expected_base_hash: u64,
+        expected_base_len: usize,
+        byte_range: Range<usize>,
+        target_checked: bool,
+    },
+    Stage(Box<StageWriteJob>),
+    BatchFields {
+        project_id: ProjectId,
+        before: Vec<TaskFieldSlice>,
+        after: Vec<TaskFieldSlice>,
+        undo_label: &'static str,
+    },
+    /// Generic serialized workspace write (creates, deletes, groups, releases, members, calendar, projects).
+    Custom {
+        project_id: Option<ProjectId>,
+        job: CustomWriteJob,
+        on_done: CustomWriteDone,
+    },
+    /// Undo/Redo barrier queued at the tail of the FIFO queue so it waits for
+    /// all prior writes to commit before executing.
+    UndoBarrier {
+        project_id: ProjectId,
+        direction: UndoDirection,
+        project_switch_epoch: u64,
+    },
+}
+
+impl TaskWriteOp {
+    pub(crate) fn project_id(&self) -> Option<ProjectId> {
+        match self {
+            Self::Patch { before, .. } | Self::ToggleChecklist { before, .. } => {
+                Some(before.project_id)
+            }
+            Self::Stage(job) => Some(job.project_id),
+            Self::BatchFields { project_id, .. } | Self::UndoBarrier { project_id, .. } => {
+                Some(*project_id)
+            }
+            Self::Custom { project_id, .. } => *project_id,
+        }
+    }
+
+    fn is_stage_for(&self, task_id: TaskId) -> bool {
+        matches!(self, Self::Stage(job) if job.task_id == task_id)
+    }
+}
+
+/// Removes or trims queued task writes targeting `task_ids`.
+///
+/// For `BatchFields`, only the specified `task_ids` are pruned from `before`/`after`
+/// so healthy sibling tasks in the same batch still commit (`r6-P1-2`); the entry is
+/// dropped only when `after` becomes empty.
+pub(crate) fn prune_task_write_queue(
+    queue: &mut VecDeque<TaskWriteOp>,
+    task_ids: &[TaskId],
+) -> usize {
+    if task_ids.is_empty() {
+        return 0;
+    }
+    let mut dropped = 0_usize;
+    let mut next_queue = VecDeque::with_capacity(queue.len());
+    while let Some(mut op) = queue.pop_front() {
+        match &mut op {
+            TaskWriteOp::Patch { task_id, .. } | TaskWriteOp::ToggleChecklist { task_id, .. } => {
+                if task_ids.contains(task_id) {
+                    dropped += 1;
+                    continue;
+                }
+            }
+            TaskWriteOp::Stage(job) => {
+                if task_ids.contains(&job.task_id) {
+                    dropped += 1;
+                    continue;
+                }
+            }
+            TaskWriteOp::BatchFields { before, after, .. } => {
+                let original_len = after.len();
+                before.retain(|slice| !task_ids.contains(&slice.task_id));
+                after.retain(|slice| !task_ids.contains(&slice.task_id));
+                if after.len() < original_len && after.is_empty() {
+                    dropped += 1;
+                    continue;
+                }
+            }
+            TaskWriteOp::Custom { .. } | TaskWriteOp::UndoBarrier { .. } => {}
+        }
+        next_queue.push_back(op);
+    }
+    *queue = next_queue;
+    dropped
+}
+
+enum BackgroundTaskWriteOp {
     Patch {
         task_id: TaskId,
         before: Box<Task>,
@@ -36,32 +145,48 @@ pub(crate) enum TaskWriteOp {
 }
 
 impl TaskWriteOp {
-    pub(crate) fn project_id(&self) -> ProjectId {
+    fn into_background_op(self) -> Option<BackgroundTaskWriteOp> {
         match self {
-            Self::Patch { before, .. } | Self::ToggleChecklist { before, .. } => before.project_id,
-            Self::Stage(job) => job.project_id,
-            Self::BatchFields { project_id, .. } => *project_id,
+            Self::Patch {
+                task_id,
+                before,
+                patch,
+                undo_label,
+            } => Some(BackgroundTaskWriteOp::Patch {
+                task_id,
+                before,
+                patch,
+                undo_label,
+            }),
+            Self::ToggleChecklist {
+                task_id,
+                before,
+                expected_base_hash,
+                expected_base_len,
+                byte_range,
+                target_checked,
+            } => Some(BackgroundTaskWriteOp::ToggleChecklist {
+                task_id,
+                before,
+                expected_base_hash,
+                expected_base_len,
+                byte_range,
+                target_checked,
+            }),
+            Self::Stage(job) => Some(BackgroundTaskWriteOp::Stage(job)),
+            Self::BatchFields {
+                project_id,
+                before,
+                after,
+                undo_label,
+            } => Some(BackgroundTaskWriteOp::BatchFields {
+                project_id,
+                before,
+                after,
+                undo_label,
+            }),
+            Self::Custom { .. } | Self::UndoBarrier { .. } => None,
         }
-    }
-
-    pub(super) fn targets_any_task(&self, task_ids: &[TaskId]) -> bool {
-        match self {
-            Self::Patch { task_id, .. } | Self::ToggleChecklist { task_id, .. } => {
-                task_ids.contains(task_id)
-            }
-            Self::Stage(job) => task_ids.contains(&job.task_id),
-            Self::BatchFields { after, .. } => {
-                after.iter().any(|slice| task_ids.contains(&slice.task_id))
-            }
-        }
-    }
-
-    fn targets_task(&self, id: TaskId) -> bool {
-        self.targets_any_task(&[id])
-    }
-
-    fn is_stage_for(&self, task_id: TaskId) -> bool {
-        matches!(self, Self::Stage(job) if job.task_id == task_id)
     }
 }
 
@@ -212,11 +337,6 @@ impl WorkspaceView {
         undo_label: &'static str,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        if self.undo_stack.is_in_flight() {
-            self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
-            cx.notify();
-            return false;
-        }
         if self.deleting_task_ids.contains(&task_id) {
             return false;
         }
@@ -256,11 +376,6 @@ impl WorkspaceView {
         target_checked: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.undo_stack.is_in_flight() {
-            self.status_message = Some("正在执行撤销/重做，请稍后重试".into());
-            cx.notify();
-            return;
-        }
         if self.deleting_task_ids.contains(&task_id) {
             return;
         }
@@ -291,28 +406,170 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Enqueues a generic workspace write onto the unified FIFO write queue.
+    ///
+    /// Executes `job` on the background executor in strict FIFO order with all
+    /// other workspace writes and Undo/Redo barriers, then invokes `on_done` on
+    /// the UI thread with the result.
+    pub(crate) fn enqueue_workspace_write<R, Job, Done>(
+        &mut self,
+        project_id: Option<ProjectId>,
+        job: Job,
+        on_done: Done,
+        cx: &mut Context<'_, Self>,
+    ) where
+        R: Send + 'static,
+        Job: FnOnce() -> R + Send + 'static,
+        Done: FnOnce(&mut Self, R, &mut Context<'_, Self>) + 'static,
+    {
+        self.task_write_queue.push_back(TaskWriteOp::Custom {
+            project_id,
+            job: Box::new(move || Box::new(job()) as Box<dyn Any + Send>),
+            on_done: Box::new(move |this, boxed, cx| {
+                if let Ok(result) = boxed.downcast::<R>() {
+                    on_done(this, *result, cx);
+                }
+            }),
+        });
+        self.pump_write_queue(cx);
+    }
+
+    /// Enqueues an Undo/Redo barrier at the tail of the unified FIFO write queue.
+    pub(crate) fn enqueue_undo_barrier(
+        &mut self,
+        project_id: ProjectId,
+        direction: UndoDirection,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.task_write_queue.push_back(TaskWriteOp::UndoBarrier {
+            project_id,
+            direction,
+            project_switch_epoch: self.project_switch_epoch,
+        });
+        self.pump_write_queue(cx);
+    }
+
+    /// Synchronously drains any in-flight and queued DB writes before app quit / window close.
+    pub(crate) fn drain_write_queue_sync(&mut self) {
+        let (lock, cvar) = &*self.write_in_flight_signal;
+        if let Ok(guard) = lock.lock()
+            && *guard
+        {
+            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |busy| *busy);
+        }
+        let task_repo = self.task_repo.clone();
+        while let Some(op) = self.task_write_queue.pop_front() {
+            match op {
+                TaskWriteOp::Custom { job, .. } => {
+                    let _ = job();
+                }
+                TaskWriteOp::UndoBarrier { .. } => {}
+                other => {
+                    if let Some(bg_op) = other.into_background_op() {
+                        let _ = execute_task_write_op(&task_repo, bg_op);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_write_in_flight_flag(
+        signal: &Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        busy: bool,
+    ) {
+        let (lock, cvar) = &**signal;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = busy;
+            if !busy {
+                cvar.notify_all();
+            }
+        }
+    }
+
     pub(crate) fn pump_write_queue(&mut self, cx: &mut Context<'_, Self>) {
-        if self.task_write_in_flight_project.is_some() {
+        if self.task_write_in_flight {
             return;
         }
-        let Some(op) = self.task_write_queue.pop_front() else {
-            return;
-        };
-        self.task_write_in_flight_project = Some(op.project_id());
-        let task_repo = self.task_repo.clone();
-        cx.spawn(async move |this, cx| {
-            let finished = cx
-                .background_executor()
-                .spawn(async move { execute_task_write_op(&task_repo, op) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.task_write_in_flight_project = None;
-                this.finish_write(finished, cx);
-                this.pump_write_queue(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        while let Some(op) = self.task_write_queue.pop_front() {
+            match op {
+                TaskWriteOp::UndoBarrier {
+                    project_id,
+                    direction,
+                    project_switch_epoch,
+                } => {
+                    if self.selected_project_id != Some(project_id)
+                        || self.project_switch_epoch != project_switch_epoch
+                        || !self.can_handle_undo_redo()
+                    {
+                        continue;
+                    }
+                    if self.start_queued_undo_redo(project_id, direction, cx) {
+                        return;
+                    }
+                }
+                TaskWriteOp::Custom {
+                    project_id,
+                    job,
+                    on_done,
+                } => {
+                    self.task_write_in_flight = true;
+                    self.task_write_in_flight_project = project_id;
+                    let signal = Arc::clone(&self.write_in_flight_signal);
+                    Self::set_write_in_flight_flag(&signal, true);
+                    cx.spawn(async move |this, cx| {
+                        let signal_bg = Arc::clone(&signal);
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let out = job();
+                                WorkspaceView::set_write_in_flight_flag(&signal_bg, false);
+                                out
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.task_write_in_flight = false;
+                            this.task_write_in_flight_project = None;
+                            on_done(this, result, cx);
+                            this.pump_write_queue(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                other => {
+                    let project_id = other.project_id();
+                    let Some(bg_op) = other.into_background_op() else {
+                        continue;
+                    };
+                    self.task_write_in_flight = true;
+                    self.task_write_in_flight_project = project_id;
+                    let task_repo = self.task_repo.clone();
+                    let signal = Arc::clone(&self.write_in_flight_signal);
+                    Self::set_write_in_flight_flag(&signal, true);
+                    cx.spawn(async move |this, cx| {
+                        let signal_bg = Arc::clone(&signal);
+                        let finished = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let out = execute_task_write_op(&task_repo, bg_op);
+                                WorkspaceView::set_write_in_flight_flag(&signal_bg, false);
+                                out
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.task_write_in_flight = false;
+                            this.task_write_in_flight_project = None;
+                            this.finish_write(finished, cx);
+                            this.pump_write_queue(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+            }
+        }
     }
 
     fn finish_write(&mut self, finished: FinishedWrite, cx: &mut Context<'_, Self>) {
@@ -512,7 +769,7 @@ impl WorkspaceView {
     }
 
     /// Re-applies queued optimistic operations for the same task on top of a server Task.
-    fn reapply_pending_task_ops(&self, mut task: Task) -> Task {
+    pub(crate) fn reapply_pending_task_ops(&self, mut task: Task) -> Task {
         for op in &self.task_write_queue {
             match op {
                 TaskWriteOp::Patch {
@@ -589,17 +846,24 @@ impl WorkspaceView {
                 },
                 TaskWriteOp::Patch { .. }
                 | TaskWriteOp::ToggleChecklist { .. }
-                | TaskWriteOp::Stage(_) => {}
+                | TaskWriteOp::Stage(_)
+                | TaskWriteOp::Custom { .. }
+                | TaskWriteOp::UndoBarrier { .. } => {}
             }
         }
         task
     }
 
+    pub(crate) fn prune_pending_task_ops(&mut self, task_ids: &[TaskId]) -> usize {
+        let dropped = prune_task_write_queue(&mut self.task_write_queue, task_ids);
+        for id in task_ids {
+            self.pending_stage_tasks.remove(id);
+        }
+        dropped
+    }
+
     fn drop_pending_task_ops(&mut self, task_id: TaskId) -> usize {
-        let before = self.task_write_queue.len();
-        self.task_write_queue.retain(|op| !op.targets_task(task_id));
-        self.pending_stage_tasks.remove(&task_id);
-        before.saturating_sub(self.task_write_queue.len())
+        self.prune_pending_task_ops(&[task_id])
     }
 }
 
@@ -613,10 +877,10 @@ pub(crate) fn priority_patch(priority: TaskPriority) -> TaskPatch {
 
 fn execute_task_write_op(
     task_repo: &flux_storage::TaskRepository,
-    op: TaskWriteOp,
+    op: BackgroundTaskWriteOp,
 ) -> FinishedWrite {
     match op {
-        TaskWriteOp::Patch {
+        BackgroundTaskWriteOp::Patch {
             task_id,
             before,
             patch,
@@ -634,7 +898,7 @@ fn execute_task_write_op(
                 result,
             }
         }
-        TaskWriteOp::ToggleChecklist {
+        BackgroundTaskWriteOp::ToggleChecklist {
             task_id,
             before,
             expected_base_hash,
@@ -659,7 +923,7 @@ fn execute_task_write_op(
                 result,
             }
         }
-        TaskWriteOp::Stage(job) => {
+        BackgroundTaskWriteOp::Stage(job) => {
             let mut job = *job;
             let task_id = job.task_id;
             let project_id = job.project_id;
@@ -676,7 +940,7 @@ fn execute_task_write_op(
                 result,
             }
         }
-        TaskWriteOp::BatchFields {
+        BackgroundTaskWriteOp::BatchFields {
             project_id,
             before,
             after,
@@ -693,5 +957,61 @@ fn execute_task_write_op(
                 result,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flux_core::{CivilDate, TaskSchedule};
+
+    fn sample_slice(id: i64) -> TaskFieldSlice {
+        TaskFieldSlice {
+            task_id: TaskId(id),
+            priority: TaskPriority::P1,
+            assignees: Vec::new(),
+            release_id: None,
+            schedule: TaskSchedule::Scheduled {
+                start_date: CivilDate::new(2026, 5, 1).unwrap_or_else(CivilDate::today),
+                end_date: CivilDate::new(2026, 5, 5).unwrap_or_else(CivilDate::today),
+            },
+            stage_planned_ends: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn prune_queue_isolates_failed_task_from_batch_fields_siblings() {
+        let mut queue = VecDeque::new();
+        queue.push_back(TaskWriteOp::BatchFields {
+            project_id: ProjectId(1),
+            before: vec![sample_slice(10), sample_slice(20), sample_slice(30)],
+            after: vec![sample_slice(10), sample_slice(20), sample_slice(30)],
+            undo_label: "批量修改",
+        });
+        queue.push_back(TaskWriteOp::UndoBarrier {
+            project_id: ProjectId(1),
+            direction: UndoDirection::Undo,
+            project_switch_epoch: 0,
+        });
+
+        // Removing task 20 trims it from BatchFields without dropping tasks 10 & 30 or UndoBarrier.
+        let dropped = prune_task_write_queue(&mut queue, &[TaskId(20)]);
+        assert_eq!(dropped, 0);
+        assert_eq!(queue.len(), 2);
+        match &queue[0] {
+            TaskWriteOp::BatchFields { before, after, .. } => {
+                let ids: Vec<TaskId> = after.iter().map(|s| s.task_id).collect();
+                assert_eq!(ids, vec![TaskId(10), TaskId(30)]);
+                assert_eq!(before.len(), 2);
+            }
+            _ => panic!("expected BatchFields at queue front"),
+        }
+
+        // Removing the remaining tasks 10 and 30 drops the now-empty BatchFields entry,
+        // leaving UndoBarrier intact in FIFO order.
+        let dropped_all = prune_task_write_queue(&mut queue, &[TaskId(10), TaskId(30)]);
+        assert_eq!(dropped_all, 1);
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(queue[0], TaskWriteOp::UndoBarrier { .. }));
     }
 }

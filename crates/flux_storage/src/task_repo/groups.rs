@@ -5,6 +5,7 @@ use flux_core::TaskGroup;
 use flux_core::TaskGroupId;
 use flux_core::TaskId;
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use rusqlite::Row;
 use rusqlite::params;
 use std::collections::HashSet;
@@ -73,11 +74,19 @@ impl TaskRepository {
             )?;
             let mut updated = 0_usize;
             for task_id in &unique_members {
-                updated += assign_stmt.execute(params![
+                let rows = assign_stmt.execute(params![
                     group_id.as_i64(),
                     task_id.as_i64(),
                     project_id.as_i64()
                 ])?;
+                if rows == 0 {
+                    return Err(StorageError::InvalidData(format!(
+                        "task {} does not belong to project {}",
+                        task_id.as_i64(),
+                        project_id.as_i64()
+                    )));
+                }
+                updated += rows;
             }
             drop(assign_stmt);
             if updated < 2 {
@@ -161,21 +170,28 @@ impl TaskRepository {
 
     pub fn dissolve_group(&self, group_id: TaskGroupId) -> Result<(), StorageError> {
         self.db.with_transaction(|tx| {
-            tx.execute(
-                "UPDATE gantt_tasks SET group_id = NULL, updated_at = unixepoch()
-                 WHERE group_id = ?1",
-                params![group_id.as_i64()],
-            )?;
-            let affected = tx.execute(
-                "DELETE FROM task_groups WHERE id = ?1",
-                params![group_id.as_i64()],
-            )?;
-            if affected == 0 {
+            let project_id: Option<i64> = tx
+                .query_row(
+                    "SELECT project_id FROM task_groups WHERE id = ?1",
+                    params![group_id.as_i64()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(project_id) = project_id else {
                 return Err(StorageError::NotFound(format!(
                     "task group {}",
                     group_id.as_i64()
                 )));
-            }
+            };
+            tx.execute(
+                "UPDATE gantt_tasks SET group_id = NULL, updated_at = unixepoch()
+                 WHERE group_id = ?1 AND project_id = ?2",
+                params![group_id.as_i64(), project_id],
+            )?;
+            tx.execute(
+                "DELETE FROM task_groups WHERE id = ?1 AND project_id = ?2",
+                params![group_id.as_i64(), project_id],
+            )?;
             Ok(())
         })
     }
@@ -227,11 +243,18 @@ impl TaskRepository {
                  WHERE id = ?2 AND project_id = ?3",
             )?;
             for task_id in task_ids {
-                stmt.execute(params![
+                let affected = stmt.execute(params![
                     group_id.map(TaskGroupId::as_i64),
                     task_id.as_i64(),
                     project_id.as_i64()
                 ])?;
+                if affected == 0 {
+                    return Err(StorageError::InvalidData(format!(
+                        "task {} does not belong to project {}",
+                        task_id.as_i64(),
+                        project_id.as_i64()
+                    )));
+                }
             }
             drop(stmt);
             apply_task_order(tx, project_id, ordered_task_ids)?;

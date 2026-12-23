@@ -606,7 +606,18 @@ pub(super) fn render_task_context_menu(
                     },
                 ));
             }
-        } else {
+        } else if view
+            .selected_task_ids
+            .iter()
+            .filter(|id| {
+                view.tasks
+                    .iter()
+                    .find(|t| t.id == **id)
+                    .is_some_and(flux_core::Task::is_scheduled)
+            })
+            .count()
+            >= 2
+        {
             let next_group_color: Hsla = rgb(view.next_group_color()).into();
             panel = panel.child(
                 div()
@@ -822,7 +833,7 @@ pub(super) fn render_task_context_menu(
                         .text_size(theme.font_px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_muted)
-                        .child("关联单据"),
+                        .child("关联链接"),
                 );
                 let visible_count = if total > 5 { 4 } else { total };
                 for (idx, link) in task_links.iter().take(visible_count).enumerate() {
@@ -868,7 +879,7 @@ pub(super) fn render_task_context_menu(
             .when(can_return_backlog, |el| {
                 el.child(context_menu_action(
                     "ctx-return-to-backlog",
-                    "退回需求池".into(),
+                    "移入规划事项".into(),
                     theme.text_primary,
                     theme,
                     cx,

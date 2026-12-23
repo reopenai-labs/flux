@@ -776,7 +776,7 @@ pub(super) fn render_timeline_header(
                     let left_menu_ids = menu_ids.clone();
                     let mut pill = div()
                         .id(("release-flag", flag.key))
-                        .h(px(17.0))
+                        .h(px(20.0))
                         .px(px(5.5))
                         .bg(flag_bg)
                         .flex()
@@ -850,7 +850,12 @@ pub(super) fn render_timeline_header(
                     if flag.all_released {
                         pill = pill
                             .gap(px(3.0))
-                            .child(div().text_size(px(9.0)).line_height(px(10.0)).child("✓"))
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(10.0))
+                                    .line_height(px(10.0))
+                                    .child("✓"),
+                            )
                             .child(flag.label);
                     } else {
                         pill = pill
@@ -866,10 +871,10 @@ pub(super) fn render_timeline_header(
                     }
                     div()
                         .absolute()
-                        .top(px(3.5))
+                        .top(px(2.0))
                         .left(px(flag.left))
                         .w(px(box_width))
-                        .h(px(17.0))
+                        .h(px(20.0))
                         .flex()
                         .items_center()
                         .when(flag.pinned_left, gpui::Styled::justify_start)
@@ -1302,6 +1307,11 @@ pub(super) fn render_timeline_row(
                 .on_hover(cx.listener(move |this, is_hovered: &bool, window, cx| {
                     this.set_hovered_timeline_task(task_id, *is_hovered, window, cx);
                 }))
+                .on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, _window, cx| {
+                        this.retrigger_hover_card_on_bar_move(task_id, event.position, cx);
+                    },
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1595,7 +1605,7 @@ pub(super) fn render_expected_delivery_markers(
                 &view.calendar,
                 task.project_id,
             );
-            let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
+            let stage_color: Hsla = theme.stage_pair(stage.stage_key).fill;
             let (status_color, glow) = expected_status_color_and_glow(status, stage_color, theme);
             let count = date_counts.get(display_date).copied().unwrap_or(1).max(1);
             let slot_ref = date_seen.entry(*display_date).or_insert(0);
@@ -1631,8 +1641,8 @@ pub(super) fn render_expected_delivery_markers(
             let mut pin_head = if let Some(days) = delay_days {
                 div()
                     .relative()
-                    .min_w(px(15.0))
-                    .h(px(15.0))
+                    .min_w(px(16.0))
+                    .h(px(16.0))
                     .px(px(3.0))
                     .rounded_full()
                     .bg(status_color)
@@ -1643,7 +1653,7 @@ pub(super) fn render_expected_delivery_markers(
                     .justify_center()
                     .child(
                         div()
-                            .text_size(px(9.0))
+                            .text_size(theme.font_px(10.0))
                             .line_height(px(10.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.on_accent)
@@ -1652,7 +1662,7 @@ pub(super) fn render_expected_delivery_markers(
             } else {
                 div()
                     .relative()
-                    .size(px(14.0))
+                    .size(px(16.0))
                     .rounded_full()
                     .bg(status_color)
                     .border_1()
@@ -1662,7 +1672,7 @@ pub(super) fn render_expected_delivery_markers(
                     .justify_center()
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(theme.font_px(10.0))
                             .text_color(theme.on_accent)
                             .child("◆"),
                     )

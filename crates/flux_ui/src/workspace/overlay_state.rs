@@ -807,37 +807,28 @@ impl WorkspaceView {
             changed = true;
         }
         if self.inspector_release_rename.is_some() {
-            let empty_or_err = self
+            let is_empty = self
                 .inspector_release_rename
                 .as_ref()
-                .is_some_and(|s| s.input.read(cx).value().trim().is_empty())
-                || self.inspector_error.is_some();
-            if empty_or_err {
+                .is_some_and(|s| s.input.read(cx).value().trim().is_empty());
+            if is_empty {
                 self.inspector_release_rename = None;
-                self.inspector_error = None;
             } else {
                 self.commit_release_rename(cx);
             }
             changed = true;
         }
         if self.inspector_release_notes_edit.is_some() {
-            if self.inspector_error.is_some() {
-                self.inspector_release_notes_edit = None;
-                self.inspector_error = None;
-            } else {
-                self.commit_release_notes_edit(cx);
-            }
+            self.commit_release_notes_edit(cx);
             changed = true;
         }
         if self.inspector_member_rename.is_some() {
-            let empty_or_err = self
+            let is_empty = self
                 .inspector_member_rename
                 .as_ref()
-                .is_some_and(|s| s.input.read(cx).value().trim().is_empty())
-                || self.inspector_error.is_some();
-            if empty_or_err {
+                .is_some_and(|s| s.input.read(cx).value().trim().is_empty());
+            if is_empty {
                 self.inspector_member_rename = None;
-                self.inspector_error = None;
             } else {
                 self.commit_member_rename(cx);
             }
