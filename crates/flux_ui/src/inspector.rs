@@ -1359,6 +1359,7 @@ impl WorkspaceView {
             return;
         }
         let members_epoch = self.next_members_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let draft_token = self.member_draft_token;
         let project_repo = self.project_repo.clone();
         self.enqueue_workspace_write(
@@ -1368,7 +1369,9 @@ impl WorkspaceView {
                 project_repo.list_members(project_id)
             },
             move |this, result, cx| {
-                if this.selected_project_id != Some(project_id) {
+                if this.selected_project_id != Some(project_id)
+                    || this.project_switch_epoch != switch_epoch
+                {
                     return;
                 }
                 match result {
@@ -1453,6 +1456,7 @@ impl WorkspaceView {
             return;
         };
         let members_epoch = self.next_members_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let project_repo = self.project_repo.clone();
         self.enqueue_workspace_write(
             Some(project_id),
@@ -1462,7 +1466,9 @@ impl WorkspaceView {
                 Ok::<_, flux_storage::StorageError>(members)
             },
             move |this, result, cx| {
-                if this.selected_project_id == Some(project_id) {
+                if this.selected_project_id == Some(project_id)
+                    && this.project_switch_epoch == switch_epoch
+                {
                     match result {
                         Ok(members) => {
                             if this.members_epoch == members_epoch {
@@ -1494,6 +1500,7 @@ impl WorkspaceView {
             return;
         };
         let members_epoch = self.next_members_epoch();
+        let switch_epoch = self.project_switch_epoch;
         let project_repo = self.project_repo.clone();
         self.enqueue_workspace_write(
             Some(project_id),
@@ -1502,7 +1509,9 @@ impl WorkspaceView {
                 project_repo.list_members(project_id)
             },
             move |this, result, cx| {
-                if this.selected_project_id == Some(project_id) {
+                if this.selected_project_id == Some(project_id)
+                    && this.project_switch_epoch == switch_epoch
+                {
                     match result {
                         Ok(members) => {
                             if this.members_epoch == members_epoch {
@@ -1688,9 +1697,6 @@ impl WorkspaceView {
             .find(|item| item.id == release_id)
             .cloned()
         else {
-            if self.inspector_release_rename.is_some() {
-                self.commit_release_rename(cx);
-            }
             self.inspector_release_rename = None;
             cx.notify();
             return;
@@ -1701,9 +1707,6 @@ impl WorkspaceView {
             return;
         }
         if new_version == release.version {
-            if self.inspector_release_rename.is_some() {
-                self.commit_release_rename(cx);
-            }
             self.inspector_release_rename = None;
             self.inspector_error = None;
             cx.notify();
@@ -1829,13 +1832,16 @@ impl WorkspaceView {
             .to_string();
         let release_date = self.inspector_new_release_date;
         let expected_version = version.clone();
+        let switch_epoch = self.project_switch_epoch;
         let project_repo = self.project_repo.clone();
         self.enqueue_workspace_write(
             Some(project_id),
             move || project_repo.create_release(project_id, &version, release_date, &notes),
             move |this, result, cx| match result {
                 Ok(created) => {
-                    if this.selected_project_id == Some(project_id) {
+                    if this.selected_project_id == Some(project_id)
+                        && this.project_switch_epoch == switch_epoch
+                    {
                         let current_draft = this
                             .inspector_new_release_version_input
                             .read(cx)
@@ -1857,7 +1863,9 @@ impl WorkspaceView {
                     this.refresh_project_releases_for(project_id, cx);
                 }
                 Err(err) => {
-                    if this.selected_project_id == Some(project_id) {
+                    if this.selected_project_id == Some(project_id)
+                        && this.project_switch_epoch == switch_epoch
+                    {
                         this.inspector_error = Some(err.to_string());
                     }
                 }
@@ -1912,6 +1920,7 @@ impl WorkspaceView {
             .find(|item| item.id == release_id)
             .and_then(|item| item.release_date);
         let project_repo = self.project_repo.clone();
+        let switch_epoch = self.project_switch_epoch;
         let version = version.to_string();
         let notes = notes.to_string();
         self.enqueue_workspace_write(
@@ -1928,7 +1937,9 @@ impl WorkspaceView {
             },
             move |this, result, cx| match result {
                 Ok(updated) => {
-                    if this.selected_project_id == Some(project_id) {
+                    if this.selected_project_id == Some(project_id)
+                        && this.project_switch_epoch == switch_epoch
+                    {
                         if this
                             .inspector_release_rename
                             .as_ref()
@@ -1960,7 +1971,9 @@ impl WorkspaceView {
                     this.refresh_project_releases_for(project_id, cx);
                 }
                 Err(err) => {
-                    if this.selected_project_id == Some(project_id) {
+                    if this.selected_project_id == Some(project_id)
+                        && this.project_switch_epoch == switch_epoch
+                    {
                         this.inspector_error = Some(err.to_string());
                     }
                 }
@@ -2022,11 +2035,18 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let project_repo = self.project_repo.clone();
+        let switch_epoch = self.project_switch_epoch;
         self.enqueue_workspace_write(
             Some(project_id),
             move || project_repo.delete_release(project_id, release_id),
             move |this, result, cx| match result {
                 Ok(()) => {
+                    if this.selected_project_id != Some(project_id)
+                        || this.project_switch_epoch != switch_epoch
+                    {
+                        this.refresh_project_releases_for(project_id, cx);
+                        return;
+                    }
                     if this.active_date_picker().is_some_and(|picker| {
                         picker.target
                             == DatePickerTarget::ProjectRelease {
@@ -2067,30 +2087,30 @@ impl WorkspaceView {
                     {
                         this.publish_release_dialog = None;
                     }
-                    if this.selected_project_id == Some(project_id) {
-                        if this.filter_release
-                            == Some(crate::workspace::ReleaseFilter::Release(release_id))
-                        {
-                            this.filter_release = None;
-                            this.bump_filter_version();
-                        }
-                        let mut changed = false;
-                        for task in &mut this.tasks {
-                            if task.release_id == Some(release_id) {
-                                task.release_id = None;
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            this.bump_tasks_version();
-                        }
-                        this.inspector_error = None;
-                        this.trigger_inspector_save_feedback(cx);
+                    if this.filter_release
+                        == Some(crate::workspace::ReleaseFilter::Release(release_id))
+                    {
+                        this.filter_release = None;
+                        this.bump_filter_version();
                     }
+                    let mut changed = false;
+                    for task in &mut this.tasks {
+                        if task.release_id == Some(release_id) {
+                            task.release_id = None;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        this.bump_tasks_version();
+                    }
+                    this.inspector_error = None;
+                    this.trigger_inspector_save_feedback(cx);
                     this.refresh_project_releases_for(project_id, cx);
                 }
                 Err(err) => {
-                    if this.selected_project_id == Some(project_id) {
+                    if this.selected_project_id == Some(project_id)
+                        && this.project_switch_epoch == switch_epoch
+                    {
                         this.inspector_error = Some(err.to_string());
                     }
                 }
@@ -2578,8 +2598,9 @@ impl WorkspaceView {
             next.stage_planned_ends = task
                 .stages
                 .iter()
+                .filter(|stage| !stage.skipped)
                 .map(|stage| {
-                    if stage.skipped || stage.completed_at.is_some() {
+                    if stage.completed_at.is_some() {
                         (stage.id, stage.planned_end)
                     } else {
                         let shifted = stage.planned_end.map(|date| {

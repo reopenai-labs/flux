@@ -45,11 +45,11 @@ pub fn parse_ics(
     }
     let events = parse_events(text);
     let mut master_summaries: HashMap<String, String> = HashMap::new();
-    let mut overrides: HashMap<(String, i64), RawEvent> = HashMap::new();
-    let mut cancelled_overrides: HashSet<(String, i64)> = HashSet::new();
+    let mut overrides: HashMap<(String, OccurrenceKey), RawEvent> = HashMap::new();
+    let mut cancelled_overrides: HashSet<(String, OccurrenceKey)> = HashSet::new();
     for event in &events {
         if let Some(recurrence_id) = event.recurrence_id {
-            let key = (event.uid.clone(), recurrence_id.to_epoch_days());
+            let key = (event.uid.clone(), recurrence_id);
             if event.cancelled {
                 overrides.remove(&key);
                 cancelled_overrides.insert(key);
@@ -71,21 +71,28 @@ pub fn parse_ics(
             continue;
         }
         let accept_start = window_start.add_days(-event.end_offset);
-        let mut starts =
-            expand_event_dates(event, accept_start, window_end, &mut remaining_rrule_budget)?;
-        starts.sort_unstable();
-        starts.dedup();
-        for start in starts {
+        let mut instances =
+            expand_event_instances(event, accept_start, window_end, &mut remaining_rrule_budget)?;
+        instances.sort_unstable();
+        instances.dedup();
+        for (start, inst_key) in instances {
             if occurrences.len() >= MAX_TOTAL_OCCURRENCES {
                 return Err(CalendarError::InvalidFormat(
                     "calendar recurrence expansion exceeded maximum occurrence limit".into(),
                 ));
             }
-            if event.exdates.contains(&start) {
+            if event.exdates.contains(&inst_key)
+                || event.exdates.contains(&OccurrenceKey::DateOnly(start))
+            {
                 continue;
             }
-            let key = (event.uid.clone(), start.to_epoch_days());
-            if overrides.contains_key(&key) || cancelled_overrides.contains(&key) {
+            let key = (event.uid.clone(), inst_key);
+            let date_key = (event.uid.clone(), OccurrenceKey::DateOnly(start));
+            if overrides.contains_key(&key)
+                || cancelled_overrides.contains(&key)
+                || overrides.contains_key(&date_key)
+                || cancelled_overrides.contains(&date_key)
+            {
                 continue;
             }
             let end = start.add_days(event.end_offset);
@@ -102,7 +109,7 @@ pub fn parse_ics(
         }
     }
 
-    for ((uid, _original_day), event) in &overrides {
+    for ((uid, _original_key), event) in &overrides {
         if occurrences.len() >= MAX_TOTAL_OCCURRENCES {
             return Err(CalendarError::InvalidFormat(
                 "calendar recurrence expansion exceeded maximum occurrence limit".into(),
@@ -142,6 +149,37 @@ pub fn parse_ics(
     Ok(occurrences)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum OccurrenceKey {
+    DateOnly(CivilDate),
+    Floating(CivilDate, u32),
+    UtcInstant(i64),
+}
+
+fn occurrence_key_from_parts(
+    source_date: CivilDate,
+    source_seconds: u32,
+    source_tz: &EventTimeZone,
+    is_date_only: bool,
+) -> OccurrenceKey {
+    if is_date_only {
+        OccurrenceKey::DateOnly(source_date)
+    } else if let Some(utc) = source_instance_to_utc(source_date, source_seconds, source_tz) {
+        OccurrenceKey::UtcInstant(utc)
+    } else {
+        OccurrenceKey::Floating(source_date, source_seconds)
+    }
+}
+
+fn occurrence_key_from_parsed(parsed: &ParsedDateTime) -> OccurrenceKey {
+    occurrence_key_from_parts(
+        parsed.source_date,
+        parsed.source_seconds,
+        &parsed.source_tz,
+        parsed.is_date_only,
+    )
+}
+
 #[derive(Debug, Clone)]
 enum EventTimeZone {
     Floating,
@@ -161,9 +199,9 @@ struct RawEvent {
     /// Inclusive end offset in days from `dtstart`.
     end_offset: i64,
     rrule: Option<RRule>,
-    exdates: HashSet<CivilDate>,
-    rdates: Vec<CivilDate>,
-    recurrence_id: Option<CivilDate>,
+    exdates: HashSet<OccurrenceKey>,
+    rdates: Vec<(CivilDate, OccurrenceKey)>,
+    recurrence_id: Option<OccurrenceKey>,
     cancelled: bool,
     special_day: Option<String>,
 }
@@ -490,10 +528,10 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
     let mut summary = String::new();
     let mut dtstart_time: Option<ParsedDateTime> = None;
     let mut dtend_time: Option<ParsedDateTime> = None;
-    let mut rrule_raw: Option<String> = None;
-    let mut exdates: HashSet<CivilDate> = HashSet::new();
-    let mut rdates = Vec::new();
-    let mut recurrence_id = None;
+    let mut rrule_raw: Option<(String, HashMap<String, String>)> = None;
+    let mut exdates: HashSet<OccurrenceKey> = HashSet::new();
+    let mut rdates: Vec<(CivilDate, OccurrenceKey)> = Vec::new();
+    let mut recurrence_id: Option<OccurrenceKey> = None;
     let mut cancelled = false;
     let mut special_day: Option<String> = None;
     let mut duration_seconds: Option<i64> = None;
@@ -504,23 +542,25 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
             "SUMMARY" => summary.clone_from(value),
             "DTSTART" => dtstart_time = parse_event_time(value, params),
             "DTEND" => dtend_time = parse_event_time(value, params),
-            "RRULE" => rrule_raw = Some(value.clone()),
+            "RRULE" => rrule_raw = Some((value.clone(), params.clone())),
             "EXDATE" => {
                 for token in value.split(',') {
                     if let Some(parsed) = parse_event_time(token, params) {
-                        exdates.insert(parsed.date);
+                        exdates.insert(occurrence_key_from_parsed(&parsed));
                     }
                 }
             }
             "RDATE" => {
                 for token in value.split(',') {
                     if let Some(parsed) = parse_event_time(token, params) {
-                        rdates.push(parsed.date);
+                        let key = occurrence_key_from_parsed(&parsed);
+                        rdates.push((parsed.date, key));
                     }
                 }
             }
             "RECURRENCE-ID" => {
-                recurrence_id = parse_event_time(value, params).map(|parsed| parsed.date);
+                recurrence_id = parse_event_time(value, params)
+                    .map(|parsed| occurrence_key_from_parsed(&parsed));
             }
             "STATUS" => cancelled = value.trim().eq_ignore_ascii_case("CANCELLED"),
             "DURATION" => duration_seconds = parse_duration_seconds(value),
@@ -561,8 +601,11 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
         0
     };
     if uid.trim().is_empty() {
-        uid = fallback_event_uid(dtstart, end_offset, summary.trim(), block);
+        uid = fallback_event_uid(&start, end_offset, summary.trim(), block);
     }
+    let rrule = rrule_raw
+        .as_ref()
+        .and_then(|(raw, params)| parse_rrule(raw, params, &start.source_tz));
     Some(RawEvent {
         uid: uid.trim().to_string(),
         summary: summary.trim().to_string(),
@@ -572,7 +615,7 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
         source_tz: start.source_tz,
         is_date_only: start.is_date_only,
         end_offset,
-        rrule: rrule_raw.as_deref().and_then(parse_rrule),
+        rrule,
         exdates,
         rdates,
         recurrence_id,
@@ -582,13 +625,27 @@ fn raw_event_from_block(block: &[Prop]) -> Option<RawEvent> {
 }
 
 fn fallback_event_uid(
-    dtstart: CivilDate,
+    start: &ParsedDateTime,
     end_offset: i64,
     summary: &str,
     block: &[Prop],
 ) -> String {
     let mut hash = flux_core::FNV1A_64_OFFSET_BASIS;
-    hash = flux_core::fnv1a_64_feed(hash, &dtstart.to_epoch_days().to_le_bytes());
+    match occurrence_key_from_parsed(start) {
+        OccurrenceKey::DateOnly(d) => {
+            hash = flux_core::fnv1a_64_feed(hash, b"D");
+            hash = flux_core::fnv1a_64_feed(hash, &d.to_epoch_days().to_le_bytes());
+        }
+        OccurrenceKey::Floating(d, secs) => {
+            hash = flux_core::fnv1a_64_feed(hash, b"F");
+            hash = flux_core::fnv1a_64_feed(hash, &d.to_epoch_days().to_le_bytes());
+            hash = flux_core::fnv1a_64_feed(hash, &secs.to_le_bytes());
+        }
+        OccurrenceKey::UtcInstant(ts) => {
+            hash = flux_core::fnv1a_64_feed(hash, b"U");
+            hash = flux_core::fnv1a_64_feed(hash, &ts.to_le_bytes());
+        }
+    }
     hash = flux_core::fnv1a_64_feed(hash, b"\0");
     hash = flux_core::fnv1a_64_feed(hash, &end_offset.to_le_bytes());
     hash = flux_core::fnv1a_64_feed(hash, b"\0");
@@ -708,13 +765,16 @@ struct RRule {
     by_day: Vec<ByDay>,
 }
 
-fn parse_until_bound(value: &str) -> Option<UntilBound> {
-    let empty = HashMap::new();
-    let parsed = parse_event_time(value, &empty)?;
+fn parse_until_bound(
+    value: &str,
+    rrule_params: &HashMap<String, String>,
+    dtstart_tz: &EventTimeZone,
+) -> Option<UntilBound> {
+    let parsed = parse_event_time(value, rrule_params)?;
     if parsed.is_date_only {
         return Some(UntilBound::Date(parsed.source_date));
     }
-    match parsed.source_tz {
+    match &parsed.source_tz {
         EventTimeZone::Utc => {
             let utc_epoch = parsed
                 .source_date
@@ -723,10 +783,30 @@ fn parse_until_bound(value: &str) -> Option<UntilBound> {
                 .saturating_add(i64::from(parsed.source_seconds));
             Some(UntilBound::UtcTimestamp(utc_epoch))
         }
-        EventTimeZone::Floating | EventTimeZone::Tzid(_) => Some(UntilBound::FloatingDateTime {
-            date: parsed.source_date,
-            seconds_of_day: parsed.source_seconds,
-        }),
+        EventTimeZone::Tzid(_) => {
+            if let Some(utc_epoch) =
+                source_instance_to_utc(parsed.source_date, parsed.source_seconds, &parsed.source_tz)
+            {
+                Some(UntilBound::UtcTimestamp(utc_epoch))
+            } else {
+                Some(UntilBound::FloatingDateTime {
+                    date: parsed.source_date,
+                    seconds_of_day: parsed.source_seconds,
+                })
+            }
+        }
+        EventTimeZone::Floating => {
+            if matches!(dtstart_tz, EventTimeZone::Tzid(_))
+                && let Some(utc_epoch) =
+                    source_instance_to_utc(parsed.source_date, parsed.source_seconds, dtstart_tz)
+            {
+                return Some(UntilBound::UtcTimestamp(utc_epoch));
+            }
+            Some(UntilBound::FloatingDateTime {
+                date: parsed.source_date,
+                seconds_of_day: parsed.source_seconds,
+            })
+        }
     }
 }
 
@@ -776,7 +856,11 @@ fn parse_weekday_code(code: &str) -> Option<u8> {
     }
 }
 
-fn parse_rrule(raw: &str) -> Option<RRule> {
+fn parse_rrule(
+    raw: &str,
+    rrule_params: &HashMap<String, String>,
+    dtstart_tz: &EventTimeZone,
+) -> Option<RRule> {
     let mut freq = None;
     let mut interval = 1_i64;
     let mut count = None;
@@ -803,7 +887,7 @@ fn parse_rrule(raw: &str) -> Option<RRule> {
             }
             "INTERVAL" => interval = value.parse().ok().map_or(1, |v: i64| v.clamp(1, 10_000)),
             "COUNT" => count = value.parse().ok(),
-            "UNTIL" => until = parse_until_bound(&value),
+            "UNTIL" => until = parse_until_bound(&value, rrule_params, dtstart_tz),
             "WKST" => {
                 if let Some(day) = parse_weekday_code(&value) {
                     wkst = day;
@@ -880,13 +964,13 @@ fn parse_by_day(token: &str) -> Option<ByDay> {
     Some(ByDay { ordinal, weekday })
 }
 
-fn expand_event_dates(
+fn expand_event_instances(
     event: &RawEvent,
     accept_start: CivilDate,
     accept_end: CivilDate,
     remaining_budget: &mut usize,
-) -> Result<Vec<CivilDate>, CalendarError> {
-    let mut dates = if let Some(rule) = &event.rrule {
+) -> Result<Vec<(CivilDate, OccurrenceKey)>, CalendarError> {
+    let mut instances = if let Some(rule) = &event.rrule {
         if !event.is_date_only && !matches!(event.source_tz, EventTimeZone::Floating) {
             // Expand in the event's source timezone first, then convert each instance
             // individually to local civil date so DST transitions never shift instances by ±1 day.
@@ -901,10 +985,21 @@ fn expand_event_dates(
             )?;
             expanded_source
                 .into_iter()
-                .map(|src_date| {
-                    convert_source_to_local(src_date, event.source_seconds, &event.source_tz).0
+                .filter_map(|src_date| {
+                    let local_date =
+                        convert_source_to_local(src_date, event.source_seconds, &event.source_tz).0;
+                    if local_date >= accept_start && local_date <= accept_end {
+                        let key = occurrence_key_from_parts(
+                            src_date,
+                            event.source_seconds,
+                            &event.source_tz,
+                            false,
+                        );
+                        Some((local_date, key))
+                    } else {
+                        None
+                    }
                 })
-                .filter(|&local_date| local_date >= accept_start && local_date <= accept_end)
                 .collect()
         } else {
             expand_rrule(
@@ -916,18 +1011,35 @@ fn expand_event_dates(
                 accept_end,
                 remaining_budget,
             )?
+            .into_iter()
+            .map(|local_date| {
+                let key = occurrence_key_from_parts(
+                    local_date,
+                    event.source_seconds,
+                    &EventTimeZone::Floating,
+                    event.is_date_only,
+                );
+                (local_date, key)
+            })
+            .collect()
         }
     } else if event.dtstart <= accept_end && event.dtstart >= accept_start {
-        vec![event.dtstart]
+        let key = occurrence_key_from_parts(
+            event.source_dtstart,
+            event.source_seconds,
+            &event.source_tz,
+            event.is_date_only,
+        );
+        vec![(event.dtstart, key)]
     } else {
         Vec::new()
     };
-    for rdate in &event.rdates {
-        if (accept_start..=accept_end).contains(rdate) {
-            dates.push(*rdate);
+    for &(local_date, key) in &event.rdates {
+        if (accept_start..=accept_end).contains(&local_date) {
+            instances.push((local_date, key));
         }
     }
-    Ok(dates)
+    Ok(instances)
 }
 
 fn expand_rrule(
@@ -1652,5 +1764,21 @@ END:VEVENT\nEND:VCALENDAR\n";
         assert_eq!(occ.len(), 1);
         assert_eq!(occ[0].start, day("2026-05-01"));
         assert_eq!(occ[0].end, day("2026-05-02"));
+    }
+
+    #[test]
+    fn rrule_exdate_and_until_preserve_tzid_instant_identity() {
+        // Daily event in America/New_York at 22:00 EST (03:00Z next day).
+        // EXDATE is given in UTC (matching Jan 2 22:00 EST = Jan 3 03:00Z).
+        // UNTIL is given in America/New_York local time (Jan 3 22:00 EST = Jan 4 03:00Z).
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:ny-exdate-until\nSUMMARY:NY\n\
+DTSTART;TZID=America/New_York:20260101T220000\n\
+DTEND;TZID=America/New_York:20260101T230000\n\
+RRULE:FREQ=DAILY;UNTIL=20260103T220000\n\
+EXDATE:20260103T030000Z\n\
+END:VEVENT\nEND:VCALENDAR\n";
+        let occ = parse_ics(ics, day("2025-12-30"), day("2026-01-10")).expect("parse");
+        // Jan 1 and Jan 3 EST remain; Jan 2 EST (20260103T030000Z) is excluded.
+        assert_eq!(occ.len(), 2);
     }
 }

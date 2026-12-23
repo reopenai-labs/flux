@@ -688,7 +688,7 @@ fn render_expanded_project_card(
             el.child(
                 div()
                     .text_size(theme.font_px(11.0))
-                    .text_color(theme.danger)
+                    .text_color(theme.danger_text)
                     .child(error),
             )
         })

@@ -32,9 +32,11 @@ fn confirm_focus_ring(theme: Theme) -> Vec<BoxShadow> {
     }]
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_stage_confirm_card(
     confirm: &StagePopoverConfirm,
     raw_id: u64,
+    popover_gen: u64,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
@@ -57,6 +59,9 @@ fn render_stage_confirm_card(
                 cx.stop_propagation();
             }),
         )
+        .on_mouse_down_out(cx.listener(move |this, _event, window, cx| {
+            this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+        }))
         .child(
             div()
                 .text_size(theme.font_px(13.0))
@@ -346,6 +351,7 @@ pub(super) fn render_stage_menu(
 ) -> impl IntoElement {
     let task_id = task.id;
     let raw_id = u64::try_from(task_id.as_i64()).unwrap_or(0);
+    let popover_gen = view.popover_gen;
     if let Some(confirm) = view
         .stage_popover_state
         .confirm
@@ -356,7 +362,13 @@ pub(super) fn render_stage_menu(
             anchored()
                 .position(dropdown.position)
                 .snap_to_window_with_margin(px(8.0))
-                .child(render_stage_confirm_card(confirm, raw_id, theme, cx)),
+                .child(render_stage_confirm_card(
+                    confirm,
+                    raw_id,
+                    popover_gen,
+                    theme,
+                    cx,
+                )),
         )
         .with_priority(2);
     }
@@ -368,12 +380,17 @@ pub(super) fn render_stage_menu(
         .as_ref()
         .is_some_and(|inline| inline.task_id == task_id);
     let focus_index = view.stage_popover_state.focus_index;
+    let keyboard_nav_active = view.stage_popover_state.keyboard_nav_active;
+    let is_action_focused = |action: StagePopoverAction| {
+        keyboard_nav_active && action_index(&actions, action) == Some(focus_index)
+    };
     let keyboard_jump_start = view.stage_popover_state.keyboard_jump_start;
+    let hovered_stage_id = view.stage_popover_state.hovered_stage_id;
 
     let mut panel = div()
         .id(("stage-popover", raw_id))
-        .w(px(292.0))
-        .p_1()
+        .w(px(300.0))
+        .p_1p5()
         .rounded(px(10.0))
         .bg(theme.surface_elevated)
         .border_1()
@@ -390,12 +407,15 @@ pub(super) fn render_stage_menu(
                     window.focus(&this.focus_handle, cx);
                 }
             }),
-        );
+        )
+        .on_mouse_down_out(cx.listener(move |this, _event, window, cx| {
+            this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+        }));
 
     if task.stages.is_empty() {
         panel = panel.child(panel_title("交付流水线", theme));
         let action = StagePopoverAction::Initialize;
-        let focused = action_index(&actions, action) == Some(focus_index);
+        let focused = is_action_focused(action);
         panel = panel.child(action_button(
             "stage-init",
             raw_id,
@@ -463,7 +483,7 @@ pub(super) fn render_stage_menu(
                 );
             } else {
                 let action = StagePopoverAction::BindRelease;
-                let focused = action_index(&actions, action) == Some(focus_index);
+                let focused = is_action_focused(action);
                 panel = panel.child(action_button(
                     "stage-bind-release",
                     raw_id,
@@ -479,20 +499,20 @@ pub(super) fn render_stage_menu(
             }
         } else {
             match current.state() {
-                StageState::NotStarted | StageState::Waiting => {
+                StageState::NotStarted => {
                     let mut row = div().flex().items_center().gap_1p5();
-                    let action = StagePopoverAction::Start {
+                    let start_action = StagePopoverAction::Start {
                         stage_id: current.id,
                     };
-                    let focused = action_index(&actions, action) == Some(focus_index);
+                    let start_focused = is_action_focused(start_action);
                     row = row.child(
                         action_button(
                             "stage-start",
                             raw_id,
                             format!("▶ 开始「{}」", current.stage_key.label()),
-                            action,
+                            start_action,
                             task_id,
-                            focused,
+                            start_focused,
                             pending,
                             true,
                             theme,
@@ -500,36 +520,199 @@ pub(super) fn render_stage_menu(
                         )
                         .flex_1(),
                     );
-                    let skip_action = StagePopoverAction::Skip {
+                    let wait_action = StagePopoverAction::MarkWaiting {
                         stage_id: current.id,
                     };
-                    if actions.contains(&skip_action) {
-                        let skip_focused = action_index(&actions, skip_action) == Some(focus_index);
-                        row = row.child(
+                    let wait_focused = is_action_focused(wait_action);
+                    row = row.child(
+                        action_button(
+                            "stage-mark-waiting",
+                            raw_id.saturating_add(3),
+                            "等待",
+                            wait_action,
+                            task_id,
+                            wait_focused,
+                            pending,
+                            false,
+                            theme,
+                            cx,
+                        )
+                        .flex_shrink_0(),
+                    );
+                    panel = panel.child(row);
+                }
+                StageState::Waiting => {
+                    let today = CivilDate::today();
+                    let wait_days = current
+                        .wait_workdays(today, view.calendar.as_ref(), task.project_id)
+                        .max(0);
+                    let wait_reason = current
+                        .wait_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let cur_stage_id = current.id;
+                    let start_action = StagePopoverAction::Start {
+                        stage_id: cur_stage_id,
+                    };
+                    let start_focused = is_action_focused(start_action);
+                    let edit_wait_action = StagePopoverAction::EditWaitInfo {
+                        stage_id: cur_stage_id,
+                    };
+                    let edit_wait_focused = is_action_focused(edit_wait_action);
+
+                    if wait_days > 0 || wait_reason.is_some() {
+                        let wait_heading = if wait_days >= 1 {
+                            format!("等待{} · 已等 {} 天", current.stage_key.label(), wait_days)
+                        } else {
+                            format!("等待{}", current.stage_key.label())
+                        };
+                        panel = panel.child(
+                            div()
+                                .id(("stage-wait-summary-bar", raw_id))
+                                .mb_1()
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(theme.opaque_tint_on_light(theme.warning.fill, 0.12, 0.16))
+                                .border_1()
+                                .border_color(if edit_wait_focused {
+                                    theme.accent
+                                } else {
+                                    theme.warning.fill.opacity(0.45)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .hover(move |s| s.border_color(theme.warning.text))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event, window, cx| {
+                                        cx.stop_propagation();
+                                        if !this.pending_stage_tasks.contains(&task_id) {
+                                            this.trigger_stage_popover_action(
+                                                task_id,
+                                                edit_wait_action,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .size(px(8.5))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .border(px(1.5))
+                                                        .border_color(theme.warning.text),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(theme.font_px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.warning.text)
+                                                        .child(wait_heading),
+                                                ),
+                                        )
+                                        .when_some(wait_reason, |el, reason| {
+                                            el.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(theme.font_px(11.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(reason),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.0))
+                                        .text_size(theme.font_px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.warning.text)
+                                        .child("✎ 原因"),
+                                ),
+                        );
+                        panel = panel.child(
                             action_button(
-                                "stage-skip",
-                                raw_id.saturating_add(4),
-                                "跳过",
-                                skip_action,
+                                "stage-start",
+                                raw_id,
+                                format!("▶ 开始「{}」", current.stage_key.label()),
+                                start_action,
                                 task_id,
-                                skip_focused,
+                                start_focused,
                                 pending,
-                                false,
+                                true,
                                 theme,
                                 cx,
                             )
-                            .flex_shrink_0(),
+                            .w_full(),
                         );
+                    } else {
+                        let row = div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                action_button(
+                                    "stage-start",
+                                    raw_id,
+                                    format!("▶ 开始「{}」", current.stage_key.label()),
+                                    start_action,
+                                    task_id,
+                                    start_focused,
+                                    pending,
+                                    true,
+                                    theme,
+                                    cx,
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                action_button(
+                                    "stage-wait-reason",
+                                    raw_id.saturating_add(5),
+                                    "✎ 原因",
+                                    edit_wait_action,
+                                    task_id,
+                                    edit_wait_focused,
+                                    pending,
+                                    false,
+                                    theme,
+                                    cx,
+                                )
+                                .flex_shrink_0(),
+                            );
+                        panel = panel.child(row);
                     }
-                    panel = panel.child(row);
                 }
                 StageState::InProgress => {
                     let mut row = div().flex().items_center().gap_1p5();
                     let complete_action = StagePopoverAction::Complete {
                         stage_id: current.id,
                     };
-                    let complete_focused =
-                        action_index(&actions, complete_action) == Some(focus_index);
+                    let complete_focused = is_action_focused(complete_action);
                     row = row.child(
                         action_button(
                             "stage-complete",
@@ -554,8 +737,7 @@ pub(super) fn render_stage_menu(
                             stage_id: current.id,
                             next_stage_id: next_id,
                         };
-                        let and_start_focused =
-                            action_index(&actions, and_start) == Some(focus_index);
+                        let and_start_focused = is_action_focused(and_start);
                         row = row.child(action_button(
                             "stage-complete-start",
                             raw_id.saturating_add(1),
@@ -571,8 +753,7 @@ pub(super) fn render_stage_menu(
                         let reason_action = StagePopoverAction::CompleteWithReason {
                             stage_id: current.id,
                         };
-                        let reason_focused =
-                            action_index(&actions, reason_action) == Some(focus_index);
+                        let reason_focused = is_action_focused(reason_action);
                         row = row.child(
                             action_button(
                                 "stage-reason-toggle",
@@ -625,17 +806,25 @@ pub(super) fn render_stage_menu(
     let mut sorted: Vec<&TaskStage> = task.stages.iter().collect();
     sorted.sort_by_key(|stage| stage.order_key());
     let current_id = current.map(|stage| stage.id);
-    let waits_after_jump =
-        current.is_some_and(|current| crate::workspace::jump_waits_after(task, current));
-    let focused_jump_target = actions.get(focus_index).and_then(|action| match action {
-        StagePopoverAction::JumpTo {
-            target_stage_id, ..
-        } => Some(*target_stage_id),
-        _ => None,
-    });
-    let jump_actions_width = f32::from(theme.font_px(11.5)) * 6.0 + 46.0;
+    let focused_stage_id = if keyboard_nav_active {
+        actions.get(focus_index).and_then(|action| match action {
+            StagePopoverAction::JumpTo {
+                target_stage_id, ..
+            }
+            | StagePopoverAction::RollbackTo { target_stage_id } => Some(*target_stage_id),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let current_row_bg = if theme.is_dark {
+        theme.surface_active
+    } else {
+        theme.surface_hover
+    };
     let today = CivilDate::today();
     let calendar = view.calendar.as_ref();
+    let stage_count = sorted.len();
     for (idx, stage) in sorted.iter().enumerate() {
         let stage_id = stage.id;
         let state = stage.state();
@@ -657,6 +846,7 @@ pub(super) fn render_stage_menu(
                     "等待中".into()
                 }
             }
+            StageState::Skipped => "已跳过".into(),
             other => other.label().into(),
         };
         let status_color = match state {
@@ -673,8 +863,7 @@ pub(super) fn render_stage_menu(
         let row_key = raw_id
             .saturating_mul(100)
             .saturating_add(u64::try_from(idx).unwrap_or(0));
-        let mut label = div()
-            .relative()
+        let label = div()
             .text_size(theme.font_px(12.5))
             .font_weight(if is_current {
                 FontWeight::SEMIBOLD
@@ -683,39 +872,106 @@ pub(super) fn render_stage_menu(
             })
             .text_color(label_color)
             .child(stage.stage_key.label());
-        if state == StageState::Skipped {
-            label = label.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .child(div().w_full().h(px(1.0)).bg(theme.text_muted)),
-            );
-        }
+
         let rollback_action = StagePopoverAction::RollbackTo {
             target_stage_id: stage_id,
         };
+        let is_rollbackable = actions.contains(&rollback_action);
         let is_jumpable = has_jump_action(&actions, stage_id);
-        let is_jump_focused = focused_jump_target == Some(stage_id);
-        let row_group: SharedString = format!("stage-jump-row-{row_key}").into();
+        let is_row_focused = focused_stage_id == Some(stage_id);
+        let is_row_hovered = hovered_stage_id == Some(stage_id);
+        let show_row_actions =
+            (is_jumpable || is_rollbackable) && (is_row_hovered || is_row_focused);
+        let is_release_stage = stage.stage_key == flux_core::StageKey::Release;
+
+        // Vertical track connector colors: soft green along completed segments, subtle border otherwise.
+        let prev_done = idx > 0
+            && sorted
+                .get(idx - 1)
+                .is_some_and(|prev| prev.state() == StageState::Done);
+        let top_line_color = if prev_done && state != StageState::Skipped {
+            theme.success_text.opacity(0.45)
+        } else {
+            theme.border
+        };
+        let bottom_line_color = if state == StageState::Done {
+            theme.success_text.opacity(0.45)
+        } else {
+            theme.border
+        };
+
+        let node_dot: gpui::AnyElement = if state == StageState::Waiting {
+            div()
+                .size(px(9.5))
+                .rounded_full()
+                .border(px(1.5))
+                .border_color(theme.warning.text)
+                .into_any_element()
+        } else {
+            div()
+                .text_size(theme.font_px(11.5))
+                .text_color(icon_color)
+                .child(icon)
+                .into_any_element()
+        };
+        let track_node = div()
+            .w(px(16.0))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w(px(1.5))
+                    .flex_1()
+                    .when(idx > 0, |el| el.bg(top_line_color)),
+            )
+            .child(
+                div()
+                    .h(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(node_dot),
+            )
+            .child(
+                div()
+                    .w(px(1.5))
+                    .flex_1()
+                    .when(idx + 1 < stage_count, |el| el.bg(bottom_line_color)),
+            );
 
         let mut row = div()
             .id(("stage-popover-row", row_key))
             .h(px(30.0))
             .px_2()
-            .rounded(px(5.0))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .gap_1p5()
-            .when(is_current, |el| el.bg(theme.surface_hover))
-            .when(is_jump_focused, |el| el.bg(theme.surface_hover));
+            .when(is_current || is_row_focused, |el| el.bg(current_row_bg))
+            .when(is_jumpable || is_rollbackable, |el| {
+                el.hover(move |s| s.bg(current_row_bg))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                        let next = if *hovered {
+                            Some(stage_id)
+                        } else if this.stage_popover_state.hovered_stage_id == Some(stage_id) {
+                            None
+                        } else {
+                            return;
+                        };
+                        if this.stage_popover_state.hovered_stage_id != next {
+                            this.stage_popover_state.hovered_stage_id = next;
+                            cx.notify();
+                        }
+                    }))
+            });
+
         if is_jumpable {
             row = row
-                .group(row_group.clone())
                 .when(!pending, gpui::Styled::cursor_pointer)
                 .when(pending, |el| el.opacity(0.45))
-                .hover(move |s| s.bg(theme.surface_hover))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _event, window, cx| {
@@ -725,7 +981,7 @@ pub(super) fn render_stage_menu(
                                 task_id,
                                 StagePopoverAction::JumpTo {
                                     target_stage_id: stage_id,
-                                    start_immediately: true,
+                                    start_immediately: !is_release_stage,
                                 },
                                 window,
                                 cx,
@@ -734,127 +990,185 @@ pub(super) fn render_stage_menu(
                     }),
                 );
         }
-        row = row
-            .child(
-                div()
-                    .w(px(14.0))
-                    .flex()
-                    .justify_center()
-                    .text_size(theme.font_px(12.0))
-                    .text_color(icon_color)
-                    .child(icon),
-            )
-            .child(label)
-            .child(div().flex_1());
 
-        if is_jumpable {
-            let secondary_label = if waits_after_jump {
-                "等待"
-            } else {
-                "暂不开始"
-            };
-            let secondary_selected = is_jump_focused && !keyboard_jump_start;
-            let secondary_button = div()
-                .id(("stage-row-jump-wait", row_key))
-                .h(px(22.0))
-                .px_2()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .whitespace_nowrap()
-                .border_1()
-                .border_color(if secondary_selected {
-                    theme.accent
-                } else {
-                    theme.border
-                })
-                .bg(if secondary_selected {
-                    theme.surface_hover
-                } else {
-                    theme.surface
-                })
-                .text_size(theme.font_px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if secondary_selected {
-                    theme.accent_text
-                } else {
-                    theme.text_secondary
-                })
-                .when(!pending, |el| {
-                    el.cursor_pointer().hover(move |s| {
-                        s.bg(theme.surface_hover)
-                            .border_color(theme.accent)
-                            .text_color(theme.accent_text)
+        row = row.child(track_node).child(label).child(div().flex_1());
+
+        if show_row_actions && is_jumpable {
+            if is_release_stage {
+                let ship_pill = div()
+                    .id(("stage-row-jump-release", row_key))
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .border_1()
+                    .border_color(if is_row_focused {
+                        theme.accent
+                    } else {
+                        theme.accent.opacity(0.42)
                     })
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        if !this.pending_stage_tasks.contains(&task_id) {
-                            this.trigger_stage_popover_action(
-                                task_id,
-                                StagePopoverAction::JumpTo {
-                                    target_stage_id: stage_id,
-                                    start_immediately: false,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
-                )
-                .child(secondary_label);
-            let primary_button = div()
-                .id(("stage-row-jump-start", row_key))
-                .h(px(22.0))
-                .px_2p5()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .whitespace_nowrap()
-                .border_1()
-                .border_color(theme.accent_fill)
-                .bg(theme.accent_fill)
-                .text_size(theme.font_px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.on_accent)
-                .when(!pending, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(theme.accent_fill_hover))
-                        .active(move |s| s.bg(theme.accent_fill_active))
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        if !this.pending_stage_tasks.contains(&task_id) {
-                            this.trigger_stage_popover_action(
-                                task_id,
-                                StagePopoverAction::JumpTo {
-                                    target_stage_id: stage_id,
-                                    start_immediately: true,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
-                )
-                .child("开始");
-            let right_slot = div()
-                .w(px(jump_actions_width))
-                .h(px(22.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_1()
-                .child(secondary_button)
-                .child(primary_button);
-            row = row.child(right_slot);
+                    .bg(theme.accent.opacity(0.10))
+                    .text_size(theme.font_px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.accent_text)
+                    .when(!pending, |el| {
+                        el.cursor_pointer().hover(move |s| {
+                            s.bg(theme.accent.opacity(0.18)).border_color(theme.accent)
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            if !this.pending_stage_tasks.contains(&task_id) {
+                                this.trigger_stage_popover_action(
+                                    task_id,
+                                    StagePopoverAction::JumpTo {
+                                        target_stage_id: stage_id,
+                                        start_immediately: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .child("待上线");
+                row = row.child(ship_pill);
+            } else {
+                let wait_selected = is_row_focused && !keyboard_jump_start;
+                let start_selected = is_row_focused && keyboard_jump_start;
+                let wait_bg = theme.opaque_tint_on_light(theme.warning.fill, 0.12, 0.18);
+                let wait_border = theme.warning.fill.opacity(0.55);
+                let wait_pill = div()
+                    .id(("stage-row-jump-wait", row_key))
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .border_1()
+                    .border_color(if wait_selected {
+                        wait_border
+                    } else {
+                        theme.border
+                    })
+                    .bg(if wait_selected {
+                        wait_bg
+                    } else {
+                        theme.surface
+                    })
+                    .text_size(theme.font_px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if wait_selected {
+                        theme.warning.text
+                    } else {
+                        theme.text_secondary
+                    })
+                    .when(!pending, |el| {
+                        el.cursor_pointer().hover(move |s| {
+                            s.bg(wait_bg)
+                                .border_color(wait_border)
+                                .text_color(theme.warning.text)
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            if !this.pending_stage_tasks.contains(&task_id) {
+                                this.trigger_stage_popover_action(
+                                    task_id,
+                                    StagePopoverAction::JumpTo {
+                                        target_stage_id: stage_id,
+                                        start_immediately: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .child("等待");
+                let start_pill = div()
+                    .id(("stage-row-jump-start", row_key))
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .border_1()
+                    .border_color(if start_selected {
+                        theme.accent
+                    } else {
+                        theme.accent.opacity(0.42)
+                    })
+                    .bg(if start_selected {
+                        theme.accent.opacity(0.18)
+                    } else {
+                        theme.accent.opacity(0.08)
+                    })
+                    .text_size(theme.font_px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.accent_text)
+                    .when(!pending, |el| {
+                        el.cursor_pointer().hover(move |s| {
+                            s.bg(theme.accent.opacity(0.18)).border_color(theme.accent)
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            if !this.pending_stage_tasks.contains(&task_id) {
+                                this.trigger_stage_popover_action(
+                                    task_id,
+                                    StagePopoverAction::JumpTo {
+                                        target_stage_id: stage_id,
+                                        start_immediately: true,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .child("开始");
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(wait_pill)
+                        .child(start_pill),
+                );
+            }
+        } else if show_row_actions && is_rollbackable {
+            let tail_label = if state == StageState::Skipped {
+                "恢复"
+            } else {
+                "回退"
+            };
+            let focused = is_action_focused(rollback_action);
+            row = row.child(tail_action_button(
+                "stage-row-rollback",
+                row_key,
+                tail_label.into(),
+                rollback_action,
+                task_id,
+                focused,
+                pending,
+                theme,
+                cx,
+            ));
         } else {
             row = row.child(
                 div()
@@ -865,36 +1179,6 @@ pub(super) fn render_stage_menu(
                     .text_color(status_color)
                     .child(status_text),
             );
-            let tail_button = if actions.contains(&rollback_action) {
-                let tail_label = if state == StageState::Skipped {
-                    "恢复"
-                } else {
-                    "回退"
-                };
-                let focused = action_index(&actions, rollback_action) == Some(focus_index);
-                Some(tail_action_button(
-                    "stage-row-rollback",
-                    row_key,
-                    tail_label.into(),
-                    rollback_action,
-                    task_id,
-                    focused,
-                    pending,
-                    theme,
-                    cx,
-                ))
-            } else {
-                None
-            };
-            row = row.child(
-                div()
-                    .w(px(46.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .when_some(tail_button, gpui::ParentElement::child),
-            );
         }
         panel = panel.child(row);
     }
@@ -903,44 +1187,40 @@ pub(super) fn render_stage_menu(
         .iter()
         .copied()
         .filter(|action| {
-            !action.is_top_action()
-                && !matches!(
-                    action,
-                    StagePopoverAction::RollbackTo { .. } | StagePopoverAction::JumpTo { .. }
-                )
+            matches!(
+                action,
+                StagePopoverAction::ResetStage { .. } | StagePopoverAction::ClearWaiting { .. }
+            )
         })
         .collect();
     if !bottom_actions.is_empty() {
         panel = panel.child(div().h(px(1.0)).bg(theme.grid_line).my_1());
         for (idx, action) in bottom_actions.into_iter().enumerate() {
             let (prefix, label): (&'static str, String) = match action {
-                StagePopoverAction::EditWaitInfo { .. } => {
-                    ("stage-edit-wait", "✎ 编辑等待信息…".to_string())
-                }
-                StagePopoverAction::ClearWaitReason { .. } => {
-                    ("stage-clear-wait", "清除等待原因".to_string())
-                }
                 StagePopoverAction::ResetStage { stage_id } => {
                     let text = task
                         .stages
                         .iter()
                         .find(|stage| stage.id == stage_id)
                         .map_or_else(
-                            || "↺ 重置当前阶段".to_string(),
+                            || "↺ 撤回当前阶段开始".to_string(),
                             |stage| {
                                 let label = stage.stage_key.label();
                                 if task.has_previous_done(stage) {
                                     format!("↺ 撤回「{label}」开始（恢复等待）")
                                 } else {
-                                    format!("↺ 重置「{label}」为未开始")
+                                    format!("↺ 撤回「{label}」开始（重置为未开始）")
                                 }
                             },
                         );
                     ("stage-reset", text)
                 }
+                StagePopoverAction::ClearWaiting { .. } => {
+                    ("stage-clear-waiting", "↺ 撤回为未开始".to_string())
+                }
                 _ => continue,
             };
-            let focused = action_index(&actions, action) == Some(focus_index);
+            let focused = is_action_focused(action);
             let key = raw_id
                 .saturating_mul(100)
                 .saturating_add(u64::try_from(idx).unwrap_or(0))

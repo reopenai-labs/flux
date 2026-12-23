@@ -885,15 +885,21 @@ impl WorkspaceView {
             return;
         }
         match current.state() {
-            StageState::NotStarted | StageState::Waiting => {
+            StageState::NotStarted => {
                 actions.push(StagePopoverAction::Start {
                     stage_id: current.id,
                 });
-                if task.next_unskipped_stage(current).is_some() {
-                    actions.push(StagePopoverAction::Skip {
-                        stage_id: current.id,
-                    });
-                }
+                actions.push(StagePopoverAction::MarkWaiting {
+                    stage_id: current.id,
+                });
+            }
+            StageState::Waiting => {
+                actions.push(StagePopoverAction::Start {
+                    stage_id: current.id,
+                });
+                actions.push(StagePopoverAction::EditWaitInfo {
+                    stage_id: current.id,
+                });
             }
             StageState::InProgress => {
                 actions.push(StagePopoverAction::Complete {
@@ -966,11 +972,8 @@ impl WorkspaceView {
         if let Some(current) = current {
             match current.state() {
                 StageState::Waiting => {
-                    actions.push(StagePopoverAction::EditWaitInfo {
-                        stage_id: current.id,
-                    });
-                    if current.wait_reason.is_some() {
-                        actions.push(StagePopoverAction::ClearWaitReason {
+                    if !task.has_previous_done(current) {
+                        actions.push(StagePopoverAction::ClearWaiting {
                             stage_id: current.id,
                         });
                     }
@@ -1014,9 +1017,13 @@ impl WorkspaceView {
                 self.close_stage_popover(window, cx);
                 self.apply_stage_action_async(task_id, StageAction::Start { stage_id }, cx);
             }
-            StagePopoverAction::Skip { stage_id } => {
+            StagePopoverAction::MarkWaiting { stage_id } => {
                 self.close_stage_popover(window, cx);
-                self.apply_stage_action_async(task_id, StageAction::Delete { stage_id }, cx);
+                self.apply_stage_action_async(task_id, StageAction::MarkWaiting { stage_id }, cx);
+            }
+            StagePopoverAction::ClearWaiting { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.apply_stage_action_async(task_id, StageAction::ClearWaiting { stage_id }, cx);
             }
             StagePopoverAction::Complete { stage_id } => {
                 self.close_stage_popover(window, cx);
@@ -1062,15 +1069,6 @@ impl WorkspaceView {
             StagePopoverAction::EditWaitInfo { stage_id } => {
                 self.close_stage_popover(window, cx);
                 self.open_stage_wait_editor(task_id, stage_id, window, cx);
-            }
-            StagePopoverAction::ClearWaitReason { stage_id } => {
-                self.close_stage_popover(window, cx);
-                self.update_stage_wait_async(
-                    task_id,
-                    stage_id,
-                    UpdateStageWait { reason: None },
-                    cx,
-                );
             }
         }
     }
@@ -1152,11 +1150,12 @@ impl WorkspaceView {
                 cx.notify();
                 true
             }
-            "up" | "down" => {
+            "up" | "down" | "tab" => {
                 if len == 0 {
                     return true;
                 }
-                let next = if key == "down" {
+                self.stage_popover_state.keyboard_nav_active = true;
+                let next = if key == "down" || key == "tab" {
                     (current_index + 1) % len
                 } else {
                     (current_index + len - 1) % len
@@ -1167,6 +1166,7 @@ impl WorkspaceView {
                 true
             }
             "left" | "right" => {
+                self.stage_popover_state.keyboard_nav_active = true;
                 if matches!(
                     actions.get(current_index),
                     Some(StagePopoverAction::JumpTo { .. })

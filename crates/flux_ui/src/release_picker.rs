@@ -95,6 +95,7 @@ impl WorkspaceView {
         let focus_handle = filter_input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
 
+        self.bump_popover_gen();
         self.release_picker = Some(ReleasePickerState {
             task_id,
             anchor,
@@ -807,6 +808,12 @@ pub(crate) fn render_release_picker(
                 }
             }),
         )
+        .on_mouse_down_out(cx.listener({
+            let popover_gen = view.popover_gen;
+            move |this, _event, window, cx| {
+                this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+            }
+        }))
         .child(filter_input)
         .child(list)
         .child(create_area);

@@ -43,6 +43,9 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "migrations/022_task_constraints_and_triggers.sql"
         )),
+        M::up(include_str!(
+            "migrations/023_fix_task_triggers_and_backfill.sql"
+        )),
     ])
 }
 
@@ -715,6 +718,46 @@ mod tests {
                 r.get(0)
             })?;
         assert_eq!(r3_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_023_backfills_legacy_p3_and_blocks_new_p3()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut conn = rusqlite::Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        migrations().to_version(&mut conn, 22)?;
+        conn.execute(
+            "INSERT INTO projects (id, name, description, color_hex, sort_order)
+             VALUES (1, 'Legacy', '', 255, 0)",
+            [],
+        )?;
+        // Migration 022 allowed 'P3' in its trigger.
+        conn.execute(
+            "INSERT INTO gantt_tasks (id, project_id, title, priority, start_date, end_date, status, sort_order)
+             VALUES (1, 1, 'Legacy P3', 'P3', '2026-05-01', '2026-05-05', 'pending', 0)",
+            [],
+        )?;
+
+        migrations().to_latest(&mut conn)?;
+
+        let priority: String =
+            conn.query_row("SELECT priority FROM gantt_tasks WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(priority, "P2");
+
+        // Subsequent updates on the migrated row succeed and new 'P3' inserts are rejected.
+        conn.execute(
+            "UPDATE gantt_tasks SET title = 'Updated Legacy' WHERE id = 1",
+            [],
+        )?;
+        let insert_p3 = conn.execute(
+            "INSERT INTO gantt_tasks (id, project_id, title, priority, start_date, end_date, status, sort_order)
+             VALUES (2, 1, 'Rejected P3', 'P3', '2026-05-01', '2026-05-05', 'pending', 1)",
+            [],
+        );
+        assert!(insert_p3.is_err());
         Ok(())
     }
 }

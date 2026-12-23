@@ -233,7 +233,7 @@ impl WorkspaceView {
     ) {
         if self.hovered_timeline_task.is_some()
             || self.hover_pending_task.is_some()
-            || self.active_drag.is_some()
+            || self.should_hide_hover_card()
             || !self.is_task_rendered_on_timeline(task_id)
         {
             return;

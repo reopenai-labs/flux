@@ -721,6 +721,12 @@ fn render_task_group_dropdown(
                 MouseButton::Left,
                 cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
             )
+            .on_mouse_down_out(cx.listener({
+                let popover_gen = view.popover_gen;
+                move |this, _event, window, cx| {
+                    this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+                }
+            }))
             .child(
                 div()
                     .id("inspector-group-opt-none")

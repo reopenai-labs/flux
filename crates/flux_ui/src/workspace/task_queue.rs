@@ -14,6 +14,197 @@ use super::StageWriteJob;
 use super::WorkspaceView;
 use super::undo::{UndoDirection, UndoOp};
 
+/// RAII guard that marks a background DB write as in-flight and guarantees
+/// clearing + condvar wakeup on drop (even if the task unwinds or is cancelled).
+pub(super) struct InFlightGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl InFlightGuard {
+    pub(super) fn acquire(signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>) -> Self {
+        let (lock, _) = &*signal;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = true;
+        }
+        Self(signal)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn seed_default_stages_optimistic(task: &mut Task) {
+    if !task.stages.is_empty() {
+        return;
+    }
+    for (idx, key) in flux_core::StageKey::ALL.into_iter().enumerate() {
+        task.stages.push(flux_core::TaskStage {
+            id: flux_core::StageId(-(i64::try_from(idx + 1).unwrap_or(1))),
+            task_id: task.id,
+            stage_key: key,
+            sort_order: i64::try_from(idx).unwrap_or(0),
+            planned_end: None,
+            ready_at: None,
+            started_at: None,
+            completed_at: None,
+            skipped: false,
+            wait_reason: None,
+            note: None,
+            assignees: Vec::new(),
+        });
+    }
+}
+
+fn apply_jump_to_optimistic(
+    task: &mut Task,
+    target_stage_id: flux_core::StageId,
+    start_immediately: bool,
+    now: i64,
+) {
+    use flux_core::{StageKey, StageState};
+    let current_key = task.current_stage().map(flux_core::TaskStage::order_key);
+    let target_info = task
+        .stages
+        .iter()
+        .find(|s| s.id == target_stage_id)
+        .map(|s| (s.order_key(), s.stage_key));
+    let (Some(cur_key), Some((tgt_key, tgt_stage_key))) = (current_key, target_info) else {
+        return;
+    };
+    for s in &mut task.stages {
+        let k = s.order_key();
+        if k == cur_key && s.state() == StageState::InProgress {
+            s.completed_at = Some(s.started_at.map_or(now, |st| st.max(now)));
+        } else if k >= cur_key && k < tgt_key && s.state() != StageState::Done {
+            s.skipped = true;
+            s.ready_at = None;
+            s.started_at = None;
+            s.completed_at = None;
+            s.wait_reason = None;
+        }
+    }
+    if tgt_stage_key != StageKey::Release
+        && let Some(tgt) = task.stages.iter_mut().find(|s| s.id == target_stage_id)
+    {
+        if start_immediately {
+            tgt.started_at = Some(now);
+        } else {
+            tgt.ready_at = Some(tgt.ready_at.unwrap_or(now));
+        }
+    }
+}
+
+fn apply_rollback_to_optimistic(task: &mut Task, target_stage_id: flux_core::StageId) {
+    let Some(tgt_key) = task
+        .stages
+        .iter()
+        .find(|s| s.id == target_stage_id)
+        .map(flux_core::TaskStage::order_key)
+    else {
+        return;
+    };
+    for s in &mut task.stages {
+        if s.id == target_stage_id {
+            if s.skipped {
+                s.skipped = false;
+            } else if s.completed_at.is_some() {
+                s.completed_at = None;
+            }
+        } else if s.order_key() > tgt_key {
+            s.skipped = false;
+            s.ready_at = None;
+            s.started_at = None;
+            s.completed_at = None;
+            s.wait_reason = None;
+        }
+    }
+}
+
+fn apply_stage_action_optimistic(task: &mut Task, action: &flux_core::StageAction, now: i64) {
+    use flux_core::{StageAction, StageKey};
+    match *action {
+        StageAction::Start { stage_id } => {
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                s.started_at = Some(now);
+            }
+        }
+        StageAction::MarkWaiting { stage_id } => {
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                s.ready_at = Some(now);
+            }
+        }
+        StageAction::ClearWaiting { stage_id } => {
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                s.ready_at = None;
+                s.wait_reason = None;
+            }
+        }
+        StageAction::Complete {
+            stage_id,
+            ref next_wait_reason,
+        } => {
+            let mut completed_key = None;
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                let ts = s.started_at.map_or(now, |st| st.max(now));
+                s.completed_at = Some(ts);
+                completed_key = Some((s.order_key(), ts));
+            }
+            if let Some((key, ts)) = completed_key
+                && let Some(next) = task
+                    .stages
+                    .iter_mut()
+                    .filter(|s| s.order_key() > key && !s.skipped && s.completed_at.is_none())
+                    .min_by_key(|s| s.order_key())
+                && next.stage_key != StageKey::Release
+            {
+                next.ready_at = Some(ts);
+                next.wait_reason.clone_from(next_wait_reason);
+            }
+        }
+        StageAction::CompleteAndStart {
+            stage_id,
+            next_stage_id,
+        } => {
+            let mut ts = now;
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                ts = s.started_at.map_or(now, |st| st.max(now));
+                s.completed_at = Some(ts);
+            }
+            if let Some(next) = task.stages.iter_mut().find(|s| s.id == next_stage_id) {
+                next.ready_at = Some(ts);
+                next.started_at = Some(ts);
+                next.wait_reason = None;
+            }
+        }
+        StageAction::JumpTo {
+            target_stage_id,
+            start_immediately,
+        } => apply_jump_to_optimistic(task, target_stage_id, start_immediately, now),
+        StageAction::ResetStage { stage_id } => {
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                s.started_at = None;
+            }
+        }
+        StageAction::RollbackTo { target_stage_id } => {
+            apply_rollback_to_optimistic(task, target_stage_id);
+        }
+        StageAction::Delete { stage_id } => {
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                s.skipped = true;
+                s.ready_at = None;
+                s.started_at = None;
+                s.completed_at = None;
+                s.wait_reason = None;
+            }
+        }
+    }
+}
+
 type CustomWriteJob = Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>;
 type CustomWriteDone =
     Box<dyn FnOnce(&mut WorkspaceView, Box<dyn Any + Send>, &mut Context<'_, WorkspaceView>)>;
@@ -455,7 +646,20 @@ impl WorkspaceView {
         if let Ok(guard) = lock.lock()
             && *guard
         {
-            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |busy| *busy);
+            match cvar.wait_timeout_while(guard, Duration::from_secs(2), |busy| *busy) {
+                Ok((_, timeout_res)) if timeout_res.timed_out() => {
+                    tracing::warn!(
+                        pending_ops = self.task_write_queue.len(),
+                        "timed out waiting for in-flight DB write during shutdown; skipping queued writes to preserve FIFO order"
+                    );
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("write_in_flight_signal mutex poisoned during shutdown");
+                    return;
+                }
+                Ok(_) => {}
+            }
         }
         let task_repo = self.task_repo.clone();
         while let Some(op) = self.task_write_queue.pop_front() {
@@ -469,19 +673,6 @@ impl WorkspaceView {
                         let _ = execute_task_write_op(&task_repo, bg_op);
                     }
                 }
-            }
-        }
-    }
-
-    fn set_write_in_flight_flag(
-        signal: &Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-        busy: bool,
-    ) {
-        let (lock, cvar) = &**signal;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = busy;
-            if !busy {
-                cvar.notify_all();
             }
         }
     }
@@ -514,16 +705,13 @@ impl WorkspaceView {
                 } => {
                     self.task_write_in_flight = true;
                     self.task_write_in_flight_project = project_id;
-                    let signal = Arc::clone(&self.write_in_flight_signal);
-                    Self::set_write_in_flight_flag(&signal, true);
+                    let guard = InFlightGuard::acquire(Arc::clone(&self.write_in_flight_signal));
                     cx.spawn(async move |this, cx| {
-                        let signal_bg = Arc::clone(&signal);
                         let result = cx
                             .background_executor()
                             .spawn(async move {
-                                let out = job();
-                                WorkspaceView::set_write_in_flight_flag(&signal_bg, false);
-                                out
+                                let _guard = guard;
+                                job()
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
@@ -545,16 +733,13 @@ impl WorkspaceView {
                     self.task_write_in_flight = true;
                     self.task_write_in_flight_project = project_id;
                     let task_repo = self.task_repo.clone();
-                    let signal = Arc::clone(&self.write_in_flight_signal);
-                    Self::set_write_in_flight_flag(&signal, true);
+                    let guard = InFlightGuard::acquire(Arc::clone(&self.write_in_flight_signal));
                     cx.spawn(async move |this, cx| {
-                        let signal_bg = Arc::clone(&signal);
                         let finished = cx
                             .background_executor()
                             .spawn(async move {
-                                let out = execute_task_write_op(&task_repo, bg_op);
-                                WorkspaceView::set_write_in_flight_flag(&signal_bg, false);
-                                out
+                                let _guard = guard;
+                                execute_task_write_op(&task_repo, bg_op)
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
@@ -626,12 +811,30 @@ impl WorkspaceView {
                 }
                 match result {
                     Ok(()) => {
-                        let any_deleted = after.iter().any(|slice| {
-                            self.deleting_task_ids.contains(&slice.task_id)
-                                || !self.tasks.iter().any(|t| t.id == slice.task_id)
-                        });
-                        if !any_deleted {
-                            self.push_undo(undo_label, UndoOp::BatchTaskFields { before, after });
+                        let surviving_ids: std::collections::HashSet<TaskId> = after
+                            .iter()
+                            .map(|slice| slice.task_id)
+                            .filter(|task_id| {
+                                !self.deleting_task_ids.contains(task_id)
+                                    && self.tasks.iter().any(|t| t.id == *task_id)
+                            })
+                            .collect();
+                        let surviving_before: Vec<_> = before
+                            .into_iter()
+                            .filter(|s| surviving_ids.contains(&s.task_id))
+                            .collect();
+                        let surviving_after: Vec<_> = after
+                            .into_iter()
+                            .filter(|s| surviving_ids.contains(&s.task_id))
+                            .collect();
+                        if !surviving_before.is_empty() && surviving_before != surviving_after {
+                            self.push_undo(
+                                undo_label,
+                                UndoOp::BatchTaskFields {
+                                    before: surviving_before,
+                                    after: surviving_after,
+                                },
+                            );
                         }
                         self.status_message = None;
                         self.refresh_project_members_for(project_id, cx);
@@ -639,6 +842,8 @@ impl WorkspaceView {
                     }
                     Err(err) => {
                         error!(error = %err, "failed to apply batch task changes");
+                        let failed_ids: Vec<TaskId> = after.iter().map(|s| s.task_id).collect();
+                        self.prune_pending_task_ops(&failed_ids);
                         self.status_message = Some("批量更新失败，请重试".into());
                         self.resync_tasks_preserving_view(project_id, cx);
                     }
@@ -842,7 +1047,12 @@ impl WorkspaceView {
                             }
                         }
                     }
-                    super::StageWriteKind::Initialize | super::StageWriteKind::Action(_) => {}
+                    super::StageWriteKind::Initialize => {
+                        seed_default_stages_optimistic(&mut task);
+                    }
+                    super::StageWriteKind::Action(action) => {
+                        apply_stage_action_optimistic(&mut task, action, job.now);
+                    }
                 },
                 TaskWriteOp::Patch { .. }
                 | TaskWriteOp::ToggleChecklist { .. }

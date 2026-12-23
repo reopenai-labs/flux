@@ -226,13 +226,22 @@ fn write_batch_task_fields(
                 project_id.as_i64()
             )));
         }
-        if !allow_deleted_release_fallback
-            && slice.schedule.is_backlog()
-            && current_status != "pending"
-        {
-            return Err(StorageError::InvalidData(
-                "进行中或已上线任务不能批量设为未排期规划事项".into(),
-            ));
+        if !allow_deleted_release_fallback && slice.schedule.is_backlog() {
+            let has_started_stage: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM task_stages
+                    WHERE task_id = ?1
+                      AND skipped = 0
+                      AND (started_at IS NOT NULL OR completed_at IS NOT NULL)
+                )",
+                params![slice.task_id.as_i64()],
+                |row| row.get(0),
+            )?;
+            if current_status != "pending" || has_started_stage {
+                return Err(StorageError::InvalidData(
+                    "进行中或已上线任务不能批量设为未排期规划事项".into(),
+                ));
+            }
         }
         validate_schedule_order(slice.task_id, slice.schedule)?;
         let effective_release_id = if let Some(rid) = slice.release_id {

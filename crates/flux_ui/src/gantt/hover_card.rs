@@ -175,9 +175,13 @@ pub(super) fn render_timeline_hover_card(
         let focus_box = div()
             .p_2p5()
             .rounded(px(8.0))
-            .bg(status_color.opacity(0.08))
+            .bg(if theme.is_dark {
+                theme.surface
+            } else {
+                theme.opaque_tint_on_light(status_color, 0.08, 0.0)
+            })
             .border_1()
-            .border_color(status_color.opacity(0.24))
+            .border_color(status_color.opacity(0.28))
             .flex()
             .flex_col()
             .gap_1p5()
@@ -216,7 +220,13 @@ pub(super) fn render_timeline_hover_card(
                                 .py_0p5()
                                 .rounded(px(4.0))
                                 .flex_shrink_0()
-                                .bg(status_color.opacity(0.16))
+                                .bg(if theme.is_dark {
+                                    theme.surface_elevated
+                                } else {
+                                    theme.opaque_tint_on_light(status_color, 0.10, 0.0)
+                                })
+                                .border_1()
+                                .border_color(status_color.opacity(0.32))
                                 .text_size(theme.font_px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(status_color)

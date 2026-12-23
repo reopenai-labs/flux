@@ -1239,16 +1239,7 @@ pub(super) fn render_timeline_row(
             0.45 * fade
         }
     };
-    let row_opacity = if view.hovered_release_ids.is_empty() {
-        base_opacity
-    } else if task
-        .release_id
-        .is_some_and(|rid| view.hovered_release_ids.contains(&rid))
-    {
-        base_opacity.max(0.88)
-    } else {
-        base_opacity * 0.35
-    };
+    let _ = base_opacity;
     div()
         .id(("timeline-row", raw_id))
         .relative()
@@ -1256,7 +1247,6 @@ pub(super) fn render_timeline_row(
         .h(px(ROW_HEIGHT))
         .flex_shrink_0()
         .flex()
-        .when(row_opacity < 0.999, |el| el.opacity(row_opacity))
         .border_b_1()
         .border_color(theme.grid_line)
         .when(is_selected, |el| {
@@ -1638,6 +1628,18 @@ pub(super) fn render_expected_delivery_markers(
                 ),
                 _ => None,
             };
+            let pin_fg: Hsla = if theme.is_dark
+                && matches!(
+                    status,
+                    ExpectedDeliveryStatus::NearDue
+                        | ExpectedDeliveryStatus::Overdue
+                        | ExpectedDeliveryStatus::DoneOnTime
+                        | ExpectedDeliveryStatus::DoneLate
+                ) {
+                rgb(0x000F_172A).into()
+            } else {
+                theme.on_accent
+            };
             let mut pin_head = if let Some(days) = delay_days {
                 div()
                     .relative()
@@ -1656,7 +1658,7 @@ pub(super) fn render_expected_delivery_markers(
                             .text_size(theme.font_px(10.0))
                             .line_height(px(10.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme.on_accent)
+                            .text_color(pin_fg)
                             .child(format!("{days}")),
                     )
             } else {
@@ -1673,7 +1675,7 @@ pub(super) fn render_expected_delivery_markers(
                     .child(
                         div()
                             .text_size(theme.font_px(10.0))
-                            .text_color(theme.on_accent)
+                            .text_color(pin_fg)
                             .child("◆"),
                     )
             };

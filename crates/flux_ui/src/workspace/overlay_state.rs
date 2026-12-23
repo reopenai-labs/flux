@@ -43,6 +43,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn set_group_context_menu(&mut self, value: Option<GroupContextMenu>) {
+        self.bump_popover_gen();
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::GroupContextMenu(value));
         } else if matches!(
@@ -61,6 +62,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn set_header_context_menu(&mut self, value: Option<ColumnHeaderContextMenu>) {
+        self.bump_popover_gen();
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::HeaderContextMenu(value));
         } else if matches!(
@@ -103,6 +105,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn set_active_dropdown(&mut self, value: Option<ActiveDropdown>) {
+        self.bump_popover_gen();
         self.stage_popover_state.reset();
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::Dropdown(value));
@@ -163,6 +166,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn set_active_date_picker(&mut self, value: Option<ActiveDatePicker>) {
+        self.bump_popover_gen();
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::DatePicker(value));
         } else if matches!(self.active_overlay, Some(ActiveOverlay::DatePicker(_))) {
@@ -178,6 +182,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn set_context_menu(&mut self, value: Option<TaskContextMenu>) {
+        self.bump_popover_gen();
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::TaskContextMenu(value));
         } else if matches!(self.active_overlay, Some(ActiveOverlay::TaskContextMenu(_))) {
@@ -204,6 +209,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn set_date_cell_menu(&mut self, value: Option<DateCellMenu>) {
+        self.bump_popover_gen();
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::DateCellMenu(value));
         } else if matches!(self.active_overlay, Some(ActiveOverlay::DateCellMenu(_))) {
@@ -245,6 +251,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn set_filter_menu_open(&mut self, value: Option<Point<Pixels>>) {
+        self.bump_popover_gen();
         if let Some(value) = value {
             self.active_overlay = Some(ActiveOverlay::FilterMenu(value));
         } else if matches!(self.active_overlay, Some(ActiveOverlay::FilterMenu(_))) {
@@ -680,11 +687,13 @@ impl WorkspaceView {
             .task_links_popover()
             .is_some_and(|existing| existing.task_id == task_id)
         {
+            self.bump_popover_gen();
             self.active_overlay = None;
             cx.notify();
             return;
         }
         self.clear_all_popovers();
+        self.bump_popover_gen();
         self.active_overlay = Some(ActiveOverlay::TaskLinksPopover(super::TaskLinksPopover {
             task_id,
             position,
@@ -763,7 +772,51 @@ impl WorkspaceView {
         self.inspector_release_notes_edit = None;
     }
 
+    pub(crate) fn bump_popover_gen(&mut self) {
+        self.popover_gen = self.popover_gen.wrapping_add(1);
+    }
+
+    /// Schedules popover dismissal after the current mouse-down event finishes
+    /// dispatching. If another popover trigger opened or toggled a popover during
+    /// this same click (`popover_gen` changed), the deferred dismissal is skipped,
+    /// enabling 1-click switching directly between task cells.
+    pub(crate) fn schedule_popover_dismiss_on_outside_click(
+        &mut self,
+        captured_gen: u64,
+        is_date_picker: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !is_date_picker && self.active_date_picker().is_some() {
+            return;
+        }
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.popover_gen != captured_gen {
+                    return;
+                }
+                if is_date_picker {
+                    if !this.close_nested_date_picker_only() {
+                        this.set_active_date_picker(None);
+                        window.focus(&this.focus_handle, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if !this.close_nested_date_picker_only() {
+                    this.clear_all_popovers();
+                    this.inspector_color_picker_open = false;
+                    this.inspector_group_picker_open = false;
+                    window.focus(&this.focus_handle, cx);
+                }
+                cx.notify();
+            });
+        });
+    }
+
     pub(crate) fn clear_all_popovers(&mut self) {
+        self.bump_popover_gen();
         if matches!(
             self.active_overlay,
             Some(

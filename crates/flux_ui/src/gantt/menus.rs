@@ -14,6 +14,7 @@ use gpui::{
 
 pub(super) fn render_header_context_menu(
     menu: ColumnHeaderContextMenu,
+    popover_gen: u64,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
@@ -38,6 +39,9 @@ pub(super) fn render_header_context_menu(
                 cx.stop_propagation();
             }),
         )
+        .on_mouse_down_out(cx.listener(move |this, _event, window, cx| {
+            this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+        }))
         .child(
             div()
                 .px_2()
@@ -53,8 +57,8 @@ pub(super) fn render_header_context_menu(
             theme.text_primary,
             theme,
             cx,
-            move |this, _window, cx| {
-                this.auto_fit_single_column(col_idx, cx);
+            move |this, window, cx| {
+                this.auto_fit_single_column(col_idx, window, cx);
             },
         ))
         .child(context_menu_action(
@@ -63,8 +67,8 @@ pub(super) fn render_header_context_menu(
             theme.text_primary,
             theme,
             cx,
-            |this, _window, cx| {
-                this.auto_fit_column_widths(cx);
+            |this, window, cx| {
+                this.auto_fit_column_widths(window, cx);
             },
         ))
         .when(can_hide, |el| {
@@ -412,6 +416,17 @@ pub(super) fn render_date_cell_menu(
                             cx.stop_propagation();
                         }),
                     )
+                    .on_mouse_down_out(cx.listener({
+                        let popover_gen = view.popover_gen;
+                        move |this, _event, window, cx| {
+                            this.schedule_popover_dismiss_on_outside_click(
+                                popover_gen,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
                     .child(
                         div()
                             .px_2()
@@ -570,6 +585,12 @@ pub(super) fn render_task_context_menu(
                     cx.stop_propagation();
                 }),
             )
+            .on_mouse_down_out(cx.listener({
+                let popover_gen = view.popover_gen;
+                move |this, _event, window, cx| {
+                    this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+                }
+            }))
             .child(
                 div()
                     .px_2()
@@ -730,6 +751,12 @@ pub(super) fn render_task_context_menu(
                 cx.stop_propagation();
             }),
         )
+        .on_mouse_down_out(cx.listener({
+            let popover_gen = view.popover_gen;
+            move |this, _event, window, cx| {
+                this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+            }
+        }))
         .child(
             div()
                 .px_2()
@@ -1030,6 +1057,12 @@ pub(super) fn render_group_context_menu(
                 cx.stop_propagation();
             }),
         )
+        .on_mouse_down_out(cx.listener({
+            let popover_gen = view.popover_gen;
+            move |this, _event, window, cx| {
+                this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+            }
+        }))
         .child(
             div()
                 .px_2()
@@ -1076,7 +1109,7 @@ pub(super) fn render_group_context_menu(
                             let active = hex == current_color;
                             div()
                                 .id(("group-color-swatch", idx))
-                                .size(px(18.0))
+                                .size(px(20.0))
                                 .rounded_full()
                                 .flex()
                                 .items_center()
@@ -1319,6 +1352,17 @@ pub(super) fn render_filter_popover(
                             cx.stop_propagation();
                         }),
                     )
+                    .on_mouse_down_out(cx.listener({
+                        let popover_gen = view.popover_gen;
+                        move |this, _event, window, cx| {
+                            this.schedule_popover_dismiss_on_outside_click(
+                                popover_gen,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
                     .child(
                         div()
                             .flex()

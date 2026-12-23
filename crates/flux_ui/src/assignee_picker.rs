@@ -74,6 +74,7 @@ impl WorkspaceView {
         });
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
+        self.bump_popover_gen();
         self.assignee_picker = Some(AssigneePickerState {
             task_id,
             anchor,
@@ -351,6 +352,12 @@ pub(crate) fn render_assignee_picker(
                 cx.stop_propagation();
             }),
         )
+        .on_mouse_down_out(cx.listener({
+            let popover_gen = view.popover_gen;
+            move |this, _event, window, cx| {
+                this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+            }
+        }))
         .child(input)
         .when(!assignees.is_empty(), |el| {
             el.child(render_assignee_chips(

@@ -338,7 +338,12 @@ pub(crate) fn render_gantt(
             el.child(render_group_context_menu(view, menu, theme, cx))
         })
         .when_some(view.header_context_menu().copied(), |el, menu| {
-            el.child(render_header_context_menu(menu, theme, cx))
+            el.child(render_header_context_menu(
+                menu,
+                view.popover_gen,
+                theme,
+                cx,
+            ))
         })
         .when_some(view.filter_menu_open().copied(), |el, pos| {
             el.child(render_filter_popover(view, pos, theme, cx))
@@ -352,6 +357,7 @@ pub(crate) fn render_gantt(
                 editor,
                 &view.calendar,
                 project_id,
+                view.window_height(),
                 theme,
                 cx,
             ))
@@ -1179,9 +1185,11 @@ fn render_gantt_body(
                                                                             .rounded(px(4.0))
                                                                             .bg(if rid.is_some() {
                                                                                 rel_tokens.bg
-                                                                            } else {
+                                                                            } else if theme.is_dark {
                                                                                 theme.surface_hover
                                                                                     .opacity(0.6)
+                                                                            } else {
+                                                                                theme.surface
                                                                             })
                                                                             .flex()
                                                                             .items_center()

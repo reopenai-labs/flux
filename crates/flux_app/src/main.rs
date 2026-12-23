@@ -260,6 +260,7 @@ fn open_main_window(
     let bounds = Bounds::centered(None, size(px(saved_width), px(saved_height)), cx);
 
     let weak_for_open = Rc::clone(workspace_weak_slot);
+    let window_slot_for_close = Rc::clone(&main_window_slot);
     let open_task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -285,6 +286,7 @@ fn open_main_window(
                 let _ = weak_for_close.update(cx, |view, cx| {
                     view.flush_before_close(cx);
                 });
+                *window_slot_for_close.borrow_mut() = None;
                 true
             });
             let weak_for_appearance = view.downgrade();

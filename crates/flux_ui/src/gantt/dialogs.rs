@@ -172,6 +172,7 @@ pub(super) fn render_stage_editor(
     editor: &StageEditState,
     calendar: &WorkCalendar,
     project_id: ProjectId,
+    window_height: f32,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
@@ -203,6 +204,26 @@ pub(super) fn render_stage_editor(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {
                     cx.stop_propagation();
+                    let is_dirty = this.stage_editor().is_some_and(|ed| {
+                        let stage = this
+                            .tasks
+                            .iter()
+                            .find(|t| t.id == ed.task_id)
+                            .and_then(|t| t.stages.iter().find(|s| s.id == ed.stage_id));
+                        stage.is_some_and(|s| {
+                            ed.start_date != s.started_date()
+                                || ed.end_date != s.completed_date()
+                                || ed.wait_input.read(cx).value().trim()
+                                    != ed.initial_wait_text.trim()
+                                || ed.note_input.read(cx).value().trim()
+                                    != s.note.as_deref().unwrap_or("").trim()
+                                || ed.assignees_input.read(cx).value().trim()
+                                    != flux_core::format_assignees(&s.assignees).trim()
+                        })
+                    });
+                    if is_dirty {
+                        return;
+                    }
                     this.close_stage_editor(cx);
                     window.focus(&this.focus_handle, cx);
                 }),
@@ -210,7 +231,7 @@ pub(super) fn render_stage_editor(
             .child(
                 div()
                     .w(px(360.0))
-                    .max_h(px(640.0))
+                    .max_h(px((window_height - 64.0).clamp(320.0, 640.0)))
                     .p_5()
                     .rounded(px(12.0))
                     .bg(theme.surface_elevated)
@@ -312,7 +333,7 @@ pub(super) fn render_stage_editor(
                                     .border_color(theme.danger.opacity(0.45))
                                     .text_size(theme.font_px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.danger)
+                                    .text_color(theme.danger_text)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.danger.opacity(0.1)))
                                     .on_mouse_down(
@@ -480,7 +501,7 @@ pub(super) fn render_stage_editor_assignees_section(
                                 FontWeight::NORMAL
                             })
                             .text_color(if is_picked {
-                                theme.accent
+                                theme.accent_text
                             } else {
                                 theme.text_secondary
                             })
@@ -749,6 +770,19 @@ pub(super) fn render_stage_wait_editor(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {
                     cx.stop_propagation();
+                    let is_dirty = this.stage_wait_editor().is_some_and(|ed| {
+                        let saved = this
+                            .tasks
+                            .iter()
+                            .find(|t| t.id == ed.task_id)
+                            .and_then(|t| t.stages.iter().find(|s| s.id == ed.stage_id))
+                            .and_then(|s| s.wait_reason.as_deref())
+                            .unwrap_or("");
+                        ed.input.read(cx).value().trim() != saved.trim()
+                    });
+                    if is_dirty {
+                        return;
+                    }
                     this.close_stage_wait_editor(cx);
                     window.focus(&this.focus_handle, cx);
                 }),

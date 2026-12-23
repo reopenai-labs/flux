@@ -344,10 +344,10 @@ pub(super) fn render_table_header_row(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(
-                                        move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                        move |this, event: &gpui::MouseDownEvent, window, cx| {
                                             cx.stop_propagation();
                                             if event.click_count >= 2 {
-                                                this.auto_fit_single_column(col_idx, cx);
+                                                this.auto_fit_single_column(col_idx, window, cx);
                                             } else {
                                                 let start_x: f32 = event.position.x.into();
                                                 this.start_column_resize(col_idx, start_x, cx);
@@ -423,25 +423,6 @@ pub(super) fn render_table_group_box(
         })
         .child("⋮⋮");
 
-    let group_header_opacity = {
-        let today = flux_core::CivilDate::today();
-        let tier = flux_core::group_lifecycle_tier(tasks, &view.project_releases, today);
-        let base = match tier {
-            flux_core::TaskLifecycleTier::Active => 1.0_f32,
-            flux_core::TaskLifecycleTier::CoolingOff => 0.78_f32,
-            flux_core::TaskLifecycleTier::Historical => 0.72_f32,
-        };
-        let fade = tasks
-            .iter()
-            .filter_map(|t| view.history_fade_in.get(&t.id))
-            .min()
-            .map_or(1.0_f32, |started| {
-                let t = (started.elapsed().as_secs_f32() / 0.115).clamp(0.0, 1.0);
-                1.0 - (1.0 - t) * (1.0 - t)
-            });
-        base * fade
-    };
-
     let header_bar = div()
         .id(("group-header-bar", raw_gid))
         .relative()
@@ -455,9 +436,6 @@ pub(super) fn render_table_group_box(
         .bg(group_color.opacity(0.055))
         .border_b_1()
         .border_color(group_color.opacity(0.14))
-        .when(group_header_opacity < 0.999, |el| {
-            el.opacity(group_header_opacity)
-        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _event, window, cx| {
@@ -710,17 +688,7 @@ pub(super) fn render_task_table_row(
             0.72 * fade
         }
     };
-    let row_opacity = if view.hovered_release_ids.is_empty() {
-        base_opacity
-    } else if task
-        .release_id
-        .is_some_and(|rid| view.hovered_release_ids.contains(&rid))
-    {
-        base_opacity.max(0.95)
-    } else {
-        base_opacity * 0.42
-    };
-
+    let _ = base_opacity;
     div()
         .id(("task-row-container", raw_id))
         .relative()
@@ -728,7 +696,6 @@ pub(super) fn render_task_table_row(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .when(row_opacity < 0.999, |el| el.opacity(row_opacity))
         .when(!hide_bottom_border, |el| {
             el.border_b_1().border_color(if is_selected {
                 theme.accent.opacity(0.4)
@@ -1128,12 +1095,13 @@ fn render_title_link_pill(
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> gpui::Stateful<Div> {
+    let group_name: SharedString = format!("title-link-icon-group-{raw_id}").into();
     if total_links <= 1 {
         let tooltip_text: SharedString = format!("{} ↗", first_link.display_title()).into();
         let url = first_link.url.clone();
         div()
             .id(("task-link-pill", raw_id))
-            .group("title-link-icon-group")
+            .group(group_name.clone())
             .flex_shrink_0()
             .size(px(20.0))
             .rounded(px(4.0))
@@ -1162,15 +1130,13 @@ fn render_title_link_pill(
                     .size(px(12.0))
                     .flex_shrink_0()
                     .text_color(theme.text_muted)
-                    .group_hover("title-link-icon-group", move |s| {
-                        s.text_color(theme.text_primary)
-                    }),
+                    .group_hover(group_name, move |s| s.text_color(theme.text_primary)),
             )
     } else {
         let tooltip_text: SharedString = format!("{total_links} 个关联链接").into();
         div()
             .id(("task-link-pill", raw_id))
-            .group("title-link-icon-group")
+            .group(group_name.clone())
             .flex_shrink_0()
             .h(px(20.0))
             .px_1()
@@ -1201,7 +1167,7 @@ fn render_title_link_pill(
                     .size(px(12.0))
                     .flex_shrink_0()
                     .text_color(theme.text_muted)
-                    .group_hover("title-link-icon-group", move |s| {
+                    .group_hover(group_name.clone(), move |s| {
                         s.text_color(theme.text_primary)
                     }),
             )
@@ -1210,9 +1176,7 @@ fn render_title_link_pill(
                     .text_size(theme.font_px(10.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_muted)
-                    .group_hover("title-link-icon-group", move |s| {
-                        s.text_color(theme.text_primary)
-                    })
+                    .group_hover(group_name, move |s| s.text_color(theme.text_primary))
                     .child(format!("{total_links}")),
             )
     }
@@ -1315,6 +1279,17 @@ pub(super) fn render_task_links_popover(
                             MouseButton::Left,
                             cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
                         )
+                        .on_mouse_down_out(cx.listener({
+                            let popover_gen = view.popover_gen;
+                            move |this, _event, window, cx| {
+                                this.schedule_popover_dismiss_on_outside_click(
+                                    popover_gen,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
                         .child(list)
                         .child(div().h(px(1.0)).mx_1().bg(theme.grid_line))
                         .child(
@@ -1518,6 +1493,17 @@ pub(super) fn render_priority_dropdown_cell(
                                         cx.stop_propagation();
                                     }),
                                 )
+                                .on_mouse_down_out(cx.listener({
+                                    let popover_gen = view.popover_gen;
+                                    move |this, _event, window, cx| {
+                                        this.schedule_popover_dismiss_on_outside_click(
+                                            popover_gen,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
                                 .children(TaskPriority::ALL.into_iter().enumerate().map(
                                     |(idx, opt)| {
                                         let opt_pair = theme.priority_pair(opt);
@@ -1605,11 +1591,13 @@ pub(super) fn render_stage_dropdown_cell(
         flux_core::TaskLifecycle::WaitingForStage(_) => {
             (theme.surface, color.opacity(0.60), Some("○"))
         }
-        flux_core::TaskLifecycle::ActiveStage(_) => {
-            (color.opacity(0.15), color.opacity(0.28), Some("●"))
-        }
+        flux_core::TaskLifecycle::ActiveStage(_) => (
+            theme.opaque_tint_on_light(color, 0.10, 0.15),
+            color.opacity(0.28),
+            Some("●"),
+        ),
         flux_core::TaskLifecycle::ReadyToShip | flux_core::TaskLifecycle::Shipped { .. } => (
-            theme.stage_release.fill.opacity(0.15),
+            theme.opaque_tint_on_light(theme.stage_release.fill, 0.10, 0.15),
             theme.stage_release.text.opacity(0.35),
             Some("●"),
         ),

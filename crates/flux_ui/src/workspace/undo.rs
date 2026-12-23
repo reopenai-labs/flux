@@ -348,11 +348,12 @@ impl WorkspaceView {
         self.status_message = None;
         let task_repo = self.task_repo.clone();
         let calendar_repo = self.calendar_repo.clone();
+        let guard = super::task_queue::InFlightGuard::acquire(signal);
         cx.spawn(async move |this, cx| {
-            let signal_bg = Arc::clone(&signal);
             let (entry, result) = cx
                 .background_executor()
                 .spawn(async move {
+                    let _guard = guard;
                     let result = execute_undo_op(
                         &task_repo,
                         &calendar_repo,
@@ -360,10 +361,6 @@ impl WorkspaceView {
                         &entry.op,
                         direction,
                     );
-                    if let Ok(mut guard) = signal_bg.0.lock() {
-                        *guard = false;
-                        signal_bg.1.notify_all();
-                    }
                     (entry, result)
                 })
                 .await;

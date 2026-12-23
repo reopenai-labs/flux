@@ -6,9 +6,9 @@ use std::sync::Arc;
 use flux_config::{AppConfig, AppState};
 use flux_core::{
     AppPaths, CivilDate, NewTask, Project, ProjectId, ProjectMember, ProjectRelease,
-    ProjectReleaseId, ProjectTaskSummary, StageAction, StageId, StageKey, StageState, Task,
-    TaskGroup, TaskGroupId, TaskId, TaskPriority, TaskStage, TaskStatus, UpdateStage,
-    UpdateStagePlan, UpdateStageWait, WorkCalendar, WorkdayOverride,
+    ProjectReleaseId, ProjectTaskSummary, StageAction, StageId, StageKey, Task, TaskGroup,
+    TaskGroupId, TaskId, TaskPriority, TaskStatus, UpdateStage, UpdateStagePlan, UpdateStageWait,
+    WorkCalendar, WorkdayOverride,
 };
 use flux_storage::{CalendarRepository, CalendarSyncState, ProjectRepository, TaskRepository};
 use gpui::{
@@ -61,6 +61,9 @@ pub(crate) const SIDEBAR_RESIZABLE: bool = true;
 
 /// Maximum allowed width (in logical px) for table columns.
 pub(crate) const MAX_COL_WIDTH: f32 = 420.0;
+
+/// Maximum allowed width (in logical px) for the task title column (index 0).
+pub(crate) const MAX_TITLE_COL_WIDTH: f32 = 480.0;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 256.0;
 const MIN_SIDEBAR_WIDTH: f32 = DEFAULT_SIDEBAR_WIDTH;
@@ -650,7 +653,7 @@ pub(crate) enum StagePopoverAction {
     Start {
         stage_id: StageId,
     },
-    Skip {
+    MarkWaiting {
         stage_id: StageId,
     },
     Complete {
@@ -673,10 +676,10 @@ pub(crate) enum StagePopoverAction {
     ResetStage {
         stage_id: StageId,
     },
-    EditWaitInfo {
+    ClearWaiting {
         stage_id: StageId,
     },
-    ClearWaitReason {
+    EditWaitInfo {
         stage_id: StageId,
     },
 }
@@ -688,7 +691,8 @@ impl StagePopoverAction {
             Self::Initialize
                 | Self::BindRelease
                 | Self::Start { .. }
-                | Self::Skip { .. }
+                | Self::MarkWaiting { .. }
+                | Self::EditWaitInfo { .. }
                 | Self::Complete { .. }
                 | Self::CompleteAndStart { .. }
                 | Self::CompleteWithReason { .. }
@@ -730,6 +734,10 @@ pub(crate) struct StagePopoverState {
     pub confirm: Option<StagePopoverConfirm>,
     /// Keyboard sub-mode while focused on a `JumpTo` row; `true` means start immediately.
     pub keyboard_jump_start: bool,
+    /// Stage row currently hovered by the pointer for progressive action disclosure.
+    pub hovered_stage_id: Option<StageId>,
+    /// Whether the user has actively navigated with keyboard arrows/Tab in this popover session.
+    pub keyboard_nav_active: bool,
 }
 
 impl Default for StagePopoverState {
@@ -739,6 +747,8 @@ impl Default for StagePopoverState {
             inline_reason: None,
             confirm: None,
             keyboard_jump_start: true,
+            hovered_stage_id: None,
+            keyboard_nav_active: false,
         }
     }
 }
@@ -749,6 +759,8 @@ impl StagePopoverState {
         self.inline_reason = None;
         self.confirm = None;
         self.keyboard_jump_start = true;
+        self.hovered_stage_id = None;
+        self.keyboard_nav_active = false;
     }
 }
 
@@ -987,6 +999,7 @@ pub struct WorkspaceView {
     pub(crate) inspector_departed_expanded: bool,
     pub(crate) inspector_color_picker_open: bool,
     pub(crate) inspector_group_picker_open: bool,
+    pub(crate) popover_gen: u64,
     pub(crate) show_inspector_rail_labels: bool,
     pub(crate) hovered_rail_tab: Option<InspectorTab>,
     _inspector_subscriptions: Vec<Subscription>,
@@ -1041,18 +1054,6 @@ mod tasks;
 mod undo;
 pub(crate) use undo::UndoOp;
 
-/// Whether jumping away from `current` leaves a previous completed stage in the
-/// pipeline, meaning the target stage will enter `Waiting` instead of `NotStarted`.
-pub(crate) fn jump_waits_after(task: &Task, current: &TaskStage) -> bool {
-    if current.state() == StageState::InProgress {
-        return true;
-    }
-    let current_key = current.order_key();
-    task.stages
-        .iter()
-        .any(|stage| stage.order_key() < current_key && stage.state() == StageState::Done)
-}
-
 fn compute_default_left_date(today: CivilDate, earliest_start: Option<CivilDate>) -> CivilDate {
     let Some(earliest) = earliest_start else {
         return today.add_days(-1);
@@ -1086,10 +1087,17 @@ pub(crate) fn summarize_tasks(tasks: &[Task]) -> ProjectTaskSummary {
 fn estimate_text_width(text: &str) -> f32 {
     let mut width = 0.0_f32;
     for ch in text.chars() {
-        if ch.is_ascii() {
-            width += 6.5;
+        if !ch.is_ascii() {
+            width += 14.0;
+        } else if matches!(
+            ch,
+            'i' | 'l' | 't' | 'f' | 'j' | '1' | '.' | ',' | ':' | ';' | ' ' | '!' | '|' | '\''
+        ) {
+            width += 4.5;
+        } else if ch.is_ascii_uppercase() || matches!(ch, 'm' | 'w' | '@' | '%' | '#' | '&') {
+            width += 9.6;
         } else {
-            width += 13.0;
+            width += 7.8;
         }
     }
     width
@@ -1129,5 +1137,22 @@ mod tests {
             "2026-12-10"
         );
         Ok(())
+    }
+
+    #[test]
+    fn v81_long_title_width_estimate_exceeds_legacy_260_cap() {
+        let en = "Webhook transaction details enhancement";
+        let mixed = "merchant portal新建用户没法登录排查";
+        // With drag handle + padding + 1 link (24px) + 16px safety margin,
+        // both long titles must exceed the old 260px cap and stay within 480px.
+        let en_col = super::estimate_text_width(en) + 38.0 + 24.0 + 16.0;
+        let mixed_col = super::estimate_text_width(mixed) + 38.0 + 24.0 + 16.0;
+        assert!(en_col > 260.0, "expected en_col ({en_col}) > 260.0");
+        assert!(
+            mixed_col > 260.0,
+            "expected mixed_col ({mixed_col}) > 260.0"
+        );
+        assert!(en_col <= super::MAX_TITLE_COL_WIDTH);
+        assert!(mixed_col <= super::MAX_TITLE_COL_WIDTH);
     }
 }

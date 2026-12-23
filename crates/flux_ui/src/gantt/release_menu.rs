@@ -120,6 +120,7 @@ impl WorkspaceView {
 
         let handle = version_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+        self.bump_popover_gen();
         self.timeline_release_editor = Some(TimelineReleaseEditor {
             position,
             editing_release_id,
@@ -291,7 +292,13 @@ pub(super) fn render_timeline_release_menu(
                     cx.notify();
                 }
             }),
-        );
+        )
+        .on_mouse_down_out(cx.listener({
+            let popover_gen = view.popover_gen;
+            move |this, _event, window, cx| {
+                this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+            }
+        }));
 
     let menu_item = |id: &'static str,
                      label: String,
@@ -512,7 +519,7 @@ pub(super) fn render_timeline_release_menu(
                                         .rounded(px(4.0))
                                         .cursor_pointer()
                                         .text_size(theme.font_px(10.5))
-                                        .text_color(theme.danger)
+                                        .text_color(theme.danger_text)
                                         .hover(move |s| s.bg(theme.danger.opacity(0.14)))
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -927,7 +934,7 @@ pub(super) fn render_publish_release_dialog(
                     div()
                         .text_size(theme.font_px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.success)
+                        .text_color(theme.success_text)
                         .child(format!("{done_count} 项待上线 / 已完成")),
                 )
                 .child(
@@ -1002,6 +1009,7 @@ pub(super) fn render_publish_release_dialog(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _window, cx| {
                                     cx.stop_propagation();
+                                    this.set_active_date_picker(None);
                                     if let Some(d) = this.publish_release_dialog.as_mut() {
                                         let target = d
                                             .last_selected_existing_id
@@ -1102,6 +1110,7 @@ pub(super) fn render_publish_release_dialog(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, window, cx| {
                                     cx.stop_propagation();
+                                    this.set_active_date_picker(None);
                                     if let Some(d) = this.publish_release_dialog.as_mut() {
                                         d.choice = PublishUnfinishedChoice::MoveToNew;
                                         d.error = None;
@@ -1170,6 +1179,7 @@ pub(super) fn render_publish_release_dialog(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _window, cx| {
                             cx.stop_propagation();
+                            this.set_active_date_picker(None);
                             if let Some(d) = this.publish_release_dialog.as_mut() {
                                 d.choice = PublishUnfinishedChoice::Unbind;
                                 d.error = None;
@@ -1193,7 +1203,7 @@ pub(super) fn render_publish_release_dialog(
         card = card.child(
             div()
                 .text_size(theme.font_px(11.5))
-                .text_color(theme.danger)
+                .text_color(theme.danger_text)
                 .child(err),
         );
     }
@@ -1214,7 +1224,8 @@ pub(super) fn render_publish_release_dialog(
             .items_center()
             .justify_end()
             .gap_2()
-            .child(
+            .child({
+                let submitting = dialog.submitting;
                 div()
                     .id("publish-dialog-cancel")
                     .h(px(30.0))
@@ -1224,20 +1235,23 @@ pub(super) fn render_publish_release_dialog(
                     .border_color(theme.border)
                     .flex()
                     .items_center()
-                    .cursor_pointer()
                     .text_size(theme.font_px(12.5))
                     .text_color(theme.text_secondary)
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.close_publish_release_dialog(cx);
-                            window.focus(&this.focus_handle, cx);
-                        }),
-                    )
-                    .child("取消"),
-            )
+                    .when(submitting, |el| el.opacity(0.5))
+                    .when(!submitting, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_publish_release_dialog(cx);
+                                    window.focus(&this.focus_handle, cx);
+                                }),
+                            )
+                    })
+                    .child("取消")
+            })
             .child({
                 let submitting = dialog.submitting;
                 div()
@@ -1349,6 +1363,12 @@ pub(super) fn render_timeline_release_editor(
                 }
             }),
         )
+        .on_mouse_down_out(cx.listener({
+            let popover_gen = view.popover_gen;
+            move |this, _event, window, cx| {
+                this.schedule_popover_dismiss_on_outside_click(popover_gen, false, window, cx);
+            }
+        }))
         .child(
             div()
                 .text_size(theme.font_px(12.0))
@@ -1426,18 +1446,23 @@ pub(super) fn render_timeline_release_editor(
                         .rounded(px(5.0))
                         .flex()
                         .items_center()
-                        .cursor_pointer()
                         .text_size(theme.font_px(11.5))
                         .text_color(theme.text_muted)
-                        .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, window, cx| {
-                                cx.stop_propagation();
-                                this.close_timeline_release_editor(cx);
-                                window.focus(&this.focus_handle, cx);
-                            }),
-                        )
+                        .when(submitting, |el| el.opacity(0.5))
+                        .when(!submitting, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(theme.surface_hover).text_color(theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_timeline_release_editor(cx);
+                                        window.focus(&this.focus_handle, cx);
+                                    }),
+                                )
+                        })
                         .child("取消"),
                 )
                 .child(

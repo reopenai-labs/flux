@@ -215,6 +215,8 @@ impl WorkspaceView {
                         this.persist_selected_project(created.id, cx);
                         this.reload_calendar(cx);
                         this.load_project_metadata(created.id, cx);
+                    } else {
+                        this.reload_projects_async(cx);
                     }
                 }
                 Err(err) => {
@@ -238,6 +240,8 @@ impl WorkspaceView {
         let projects_epoch = self.next_projects_epoch();
         let _ = self.next_releases_epoch();
         let _ = self.next_members_epoch();
+        self.task_write_queue
+            .retain(|op| op.project_id() != Some(project_id));
 
         self.enqueue_workspace_write(
             None,

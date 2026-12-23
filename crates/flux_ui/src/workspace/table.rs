@@ -444,7 +444,116 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn measure_text_width(
+        &self,
+        text: &str,
+        base_font_px: f32,
+        weight: gpui::FontWeight,
+        window: Option<&Window>,
+    ) -> f32 {
+        let font_size_px = (base_font_px + self.config.font_size.delta_px()).max(10.0);
+        if text.is_empty() {
+            return 0.0;
+        }
+        if let Some(window) = window {
+            let mut style = window.text_style();
+            style.font_weight = weight;
+            let run = gpui::TextRun {
+                len: text.len(),
+                font: style.font(),
+                color: gpui::Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                gpui::SharedString::from(text.to_string()),
+                px(font_size_px),
+                &[run],
+                None,
+            );
+            return f32::from(shaped.width).ceil();
+        }
+        let scale = (font_size_px / 13.0).max(0.8);
+        estimate_text_width(text) * scale
+    }
+
+    fn measure_task_cell_width(
+        &self,
+        task: &flux_core::Task,
+        col_index: usize,
+        scale: f32,
+        today: CivilDate,
+        window: Option<&Window>,
+    ) -> f32 {
+        match col_index {
+            0 => {
+                let link_width = match task.links.len() {
+                    0 => 0.0,
+                    1 => 24.0,
+                    _ => 38.0,
+                };
+                self.measure_text_width(&task.title, 13.0, gpui::FontWeight::MEDIUM, window)
+                    + 38.0
+                    + link_width
+                    + 16.0
+            }
+            1 => 64.0 * scale,
+            2 => {
+                let assignees_str = format_assignees(&task.assignees);
+                self.measure_text_width(&assignees_str, 12.5, gpui::FontWeight::NORMAL, window)
+                    + 28.0
+            }
+            3 => {
+                self.measure_text_width(
+                    &task.stage_display_label(),
+                    12.0,
+                    gpui::FontWeight::MEDIUM,
+                    window,
+                ) + 54.0
+            }
+            4 => {
+                let label_w = task
+                    .release_id
+                    .and_then(|rid| self.project_releases.iter().find(|r| r.id == rid))
+                    .map_or(48.0, |rel| {
+                        let extra = if rel.released {
+                            34.0
+                        } else if task.is_release_overdue(rel.release_date) {
+                            52.0
+                        } else if task.status != flux_core::TaskStatus::Done
+                            && rel.release_date.is_some_and(|d| {
+                                let days = today.days_between(d);
+                                (0..=3).contains(&days)
+                            })
+                        {
+                            48.0
+                        } else {
+                            22.0
+                        };
+                        self.measure_text_width(
+                            &rel.version,
+                            12.0,
+                            gpui::FontWeight::MEDIUM,
+                            window,
+                        ) + extra
+                    });
+                label_w.max(76.0 * scale)
+            }
+            5 | 6 => 102.0 * scale,
+            _ => MIN_COL_WIDTHS[col_index],
+        }
+    }
+
     pub(super) fn compute_fitted_column_width(&self, col_index: usize) -> f32 {
+        self.compute_fitted_column_width_in_window(col_index, None)
+    }
+
+    pub(super) fn compute_fitted_column_width_in_window(
+        &self,
+        col_index: usize,
+        window: Option<&Window>,
+    ) -> f32 {
         const HEADERS: [&str; 8] = [
             "任务名称",
             "优先级",
@@ -463,7 +572,9 @@ impl WorkspaceView {
         }
         let scale = ((13.0 + self.config.font_size.delta_px()) / 13.0).max(0.8);
         let mut fitted =
-            (estimate_text_width(HEADERS[col_index]) * scale + 22.0).max(MIN_COL_WIDTHS[col_index]);
+            (self.measure_text_width(HEADERS[col_index], 12.0, gpui::FontWeight::MEDIUM, window)
+                + 22.0)
+                .max(MIN_COL_WIDTHS[col_index]);
 
         // Fit against the rows actually displayed in the current table view:
         // - With active search/filters: all matched rows (including matched historical releases).
@@ -500,73 +611,30 @@ impl WorkspaceView {
         };
 
         for task in sample {
-            let cell_w = match col_index {
-                0 => {
-                    let link_width = match task.links.len() {
-                        0 => 0.0,
-                        1 => 24.0,
-                        _ => 34.0,
-                    };
-                    estimate_text_width(&task.title) * scale + 38.0 + link_width + 12.0
-                }
-                1 => 64.0 * scale,
-                2 => {
-                    let assignees_str = format_assignees(&task.assignees);
-                    estimate_text_width(&assignees_str) * scale + 28.0
-                }
-                3 => estimate_text_width(&task.stage_display_label()) * scale + 54.0,
-                4 => {
-                    let label_w = task
-                        .release_id
-                        .and_then(|rid| self.project_releases.iter().find(|r| r.id == rid))
-                        .map_or(48.0, |rel| {
-                            let extra = if rel.released {
-                                // Renders `"{version} ✓"`.
-                                34.0
-                            } else if task.is_release_overdue(rel.release_date) {
-                                // Renders `"{version} (+Xd)"`.
-                                52.0
-                            } else if task.status != flux_core::TaskStatus::Done
-                                && rel.release_date.is_some_and(|d| {
-                                    let days = today.days_between(d);
-                                    (0..=3).contains(&days)
-                                })
-                            {
-                                // Renders `"{version} · 今"` or `"{version} · Xd"`.
-                                48.0
-                            } else {
-                                22.0
-                            };
-                            estimate_text_width(&rel.version) * scale + extra
-                        });
-                    label_w.max(76.0 * scale)
-                }
-                5 | 6 => 102.0 * scale,
-                _ => MIN_COL_WIDTHS[col_index],
-            };
+            let cell_w = self.measure_task_cell_width(task, col_index, scale, today, window);
             fitted = fitted.max(cell_w);
         }
 
         let cap = if col_index == 0 {
-            260.0
+            super::MAX_TITLE_COL_WIDTH
         } else {
             super::MAX_COL_WIDTH
         };
         fitted.clamp(MIN_COL_WIDTHS[col_index], cap)
     }
 
-    pub(super) fn compute_fitted_column_widths(&self) -> [f32; 8] {
+    pub(super) fn compute_fitted_column_widths(&self, window: Option<&Window>) -> [f32; 8] {
         let mut fitted = [0.0_f32; 8];
         for (idx, w) in fitted.iter_mut().enumerate() {
-            *w = self.compute_fitted_column_width(idx);
+            *w = self.compute_fitted_column_width_in_window(idx, window);
         }
         fitted
     }
 
     /// Auto-fits all 8 data columns to the optimal width for their headers and cell contents.
-    pub(crate) fn auto_fit_column_widths(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn auto_fit_column_widths(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
         self.clear_all_popovers();
-        self.col_widths = self.compute_fitted_column_widths();
+        self.col_widths = self.compute_fitted_column_widths(Some(window));
         let total = self.total_table_columns_width();
         self.table_pane_width = total.clamp(MIN_TABLE_PANE_WIDTH, MAX_TABLE_PANE_WIDTH);
         self.table_h_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -575,12 +643,17 @@ impl WorkspaceView {
     }
 
     /// Auto-fits a single column to the optimal width for its header and cell contents.
-    pub(crate) fn auto_fit_single_column(&mut self, col_index: usize, cx: &mut Context<'_, Self>) {
+    pub(crate) fn auto_fit_single_column(
+        &mut self,
+        col_index: usize,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if col_index >= self.col_widths.len() {
             return;
         }
         self.clear_all_popovers();
-        let fitted = self.compute_fitted_column_widths();
+        let fitted = self.compute_fitted_column_widths(Some(window));
         let old_w = self.col_widths[col_index];
         let new_w = fitted[col_index];
         self.col_widths[col_index] = new_w;

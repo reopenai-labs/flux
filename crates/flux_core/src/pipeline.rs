@@ -519,6 +519,12 @@ pub enum StageAction {
     /// Starts the current stage from `NotStarted` or `Waiting`, preserving its
     /// wait anchor so elapsed waiting days are locked.
     Start { stage_id: StageId },
+    /// Explicitly marks the current `NotStarted` stage (non-`Release`) as
+    /// `Waiting` starting at `now` (`ready_at = now`).
+    MarkWaiting { stage_id: StageId },
+    /// Clears an explicit wait on the current `Waiting` stage when no preceding
+    /// stage is completed, returning it to `NotStarted`.
+    ClearWaiting { stage_id: StageId },
     /// Completes the current in-progress stage. The next unstarted unskipped
     /// stage becomes `Waiting` on this completion day; an optional reason is
     /// stored on that next stage.
@@ -534,8 +540,9 @@ pub enum StageAction {
     },
     /// Skips every stage through the target. The current in-progress stage is
     /// completed instead of skipped. When `start_immediately` is true the target
-    /// starts right away; otherwise it is left to the wait-anchor pipeline,
-    /// becoming `Waiting` when a previous stage is done or `NotStarted` otherwise.
+    /// starts right away; otherwise a non-`Release` target enters `Waiting`
+    /// (`ready_at = COALESCE(ready_at, effective_start)`) and `Release` enters
+    /// `ReadyToShip`.
     JumpTo {
         target_stage_id: StageId,
         start_immediately: bool,
@@ -699,12 +706,19 @@ impl Task {
                 TaskLifecycle::NotStarted
             };
         }
+        if self.status == crate::TaskStatus::Done {
+            return TaskLifecycle::Shipped {
+                completed_at: self
+                    .completed_at
+                    .or_else(|| derive_completed_date(&self.stages)),
+            };
+        }
         let Some(stage) = self.current_stage() else {
             let any_completed = self
                 .stages
                 .iter()
                 .any(|s| !s.skipped && s.completed_at.is_some());
-            return if self.status == crate::TaskStatus::Done || any_completed {
+            return if any_completed {
                 TaskLifecycle::Shipped {
                     completed_at: self
                         .completed_at

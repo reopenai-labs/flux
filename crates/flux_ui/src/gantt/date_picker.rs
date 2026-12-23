@@ -141,7 +141,16 @@ pub(super) fn render_active_task_date_picker(
         }
     };
     Some(
-        render_calendar_popover(picker, selected_date, min_date, &[], theme, cx).into_any_element(),
+        render_calendar_popover(
+            picker,
+            view.popover_gen,
+            selected_date,
+            min_date,
+            &[],
+            theme,
+            cx,
+        )
+        .into_any_element(),
     )
 }
 
@@ -242,6 +251,7 @@ impl CalendarPickerTarget {
 
 pub(crate) fn render_calendar_popover(
     picker: ActiveDatePicker,
+    popover_gen: u64,
     selected_date: Option<CivilDate>,
     min_date: Option<CivilDate>,
     occupied_dates: &[(CivilDate, String)],
@@ -286,6 +296,14 @@ pub(crate) fn render_calendar_popover(
                             cx.stop_propagation();
                         }),
                     )
+                    .on_mouse_down_out(cx.listener(move |this, _event, window, cx| {
+                        this.schedule_popover_dismiss_on_outside_click(
+                            popover_gen,
+                            true,
+                            window,
+                            cx,
+                        );
+                    }))
                     .child(render_calendar_grid(
                         target,
                         picker.view_month,
@@ -298,7 +316,7 @@ pub(crate) fn render_calendar_popover(
                     )),
             ),
     )
-    .with_priority(5)
+    .with_priority(6)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -525,7 +543,7 @@ fn render_calendar_grid(
                             .text_size(theme.font_px(12.0))
                             .text_color(theme.text_muted)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(theme.surface_hover).text_color(theme.danger))
+                            .hover(move |s| s.bg(theme.surface_hover).text_color(theme.danger_text))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _event, window, cx| {

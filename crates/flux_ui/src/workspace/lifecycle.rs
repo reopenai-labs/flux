@@ -81,8 +81,13 @@ impl WorkspaceView {
         col_visible[0] = true;
         col_visible[super::REMARKS_COL_INDEX] = false;
         let col_order = sanitize_col_order(state.col_order);
-        for (width, min) in col_widths.iter_mut().zip(MIN_COL_WIDTHS.iter()) {
-            *width = width.clamp(*min, MAX_COL_WIDTH);
+        for (idx, (width, min)) in col_widths.iter_mut().zip(MIN_COL_WIDTHS.iter()).enumerate() {
+            let max_w = if idx == 0 {
+                super::MAX_TITLE_COL_WIDTH
+            } else {
+                MAX_COL_WIDTH
+            };
+            *width = width.clamp(*min, max_w);
         }
         let default_pane_width: f32 = col_widths
             .iter()
@@ -531,6 +536,7 @@ impl WorkspaceView {
             inspector_departed_expanded: false,
             inspector_color_picker_open: false,
             inspector_group_picker_open: false,
+            popover_gen: 0,
             show_inspector_rail_labels,
             hovered_rail_tab: None,
             _inspector_subscriptions: inspector_subscriptions,
@@ -1083,7 +1089,6 @@ impl WorkspaceView {
         self.inspector_adding_release = false;
         self.inspector_adding_member = false;
         self.member_draft_token = self.member_draft_token.wrapping_add(1);
-        self.deleting_task_ids.clear();
         self.inspector_adding_link = false;
         self.inspector_link_edit_index = None;
         self.inspector_link_custom_mode = false;
@@ -1147,7 +1152,11 @@ impl WorkspaceView {
                 }
                 match result {
                     Ok((tasks, groups, members, releases)) => {
-                        this.tasks = tasks;
+                        this.tasks = tasks
+                            .into_iter()
+                            .filter(|t| !this.deleting_task_ids.contains(&t.id))
+                            .map(|task| this.reapply_pending_task_ops(task))
+                            .collect();
                         this.task_groups = groups;
                         this.project_members = members;
                         this.releases_by_project
@@ -1223,7 +1232,11 @@ impl WorkspaceView {
                 }
                 match result {
                     Ok((tasks, groups)) => {
-                        this.tasks = tasks;
+                        this.tasks = tasks
+                            .into_iter()
+                            .filter(|t| !this.deleting_task_ids.contains(&t.id))
+                            .map(|task| this.reapply_pending_task_ops(task))
+                            .collect();
                         this.task_groups = groups;
                         this.bump_tasks_version();
                         this.set_single_selected_task(None);
@@ -1374,6 +1387,57 @@ impl WorkspaceView {
             )
         }) {
             self.markdown_edit = None;
+        }
+        if self
+            .duplicate_prompt()
+            .is_some_and(|p| !task_exists(p.existing_task_id))
+        {
+            self.set_duplicate_prompt(None);
+        }
+        self.prune_stale_task_drag_and_hover(&live_task_ids);
+    }
+
+    fn prune_stale_task_drag_and_hover(
+        &mut self,
+        live_task_ids: &std::collections::HashSet<TaskId>,
+    ) {
+        let task_exists = |id: TaskId| live_task_ids.contains(&id);
+        let stale_drag = match &self.active_drag {
+            Some(super::ActiveDrag::TaskBar(d)) => !task_exists(d.task_id),
+            Some(super::ActiveDrag::StageSegment(d)) => !task_exists(d.task_id),
+            Some(super::ActiveDrag::ExpectedMarker(d)) => !task_exists(d.task_id),
+            _ => false,
+        };
+        if stale_drag {
+            self.active_drag = None;
+        }
+        if self
+            .hovered_timeline_task
+            .is_some_and(|id| !task_exists(id))
+        {
+            self.hovered_timeline_task = None;
+        }
+        if self.bar_hovered_task.is_some_and(|id| !task_exists(id)) {
+            self.bar_hovered_task = None;
+        }
+        if self.hover_pending_task.is_some_and(|id| !task_exists(id)) {
+            self.hover_pending_task = None;
+            self.hover_task_timer = None;
+        }
+        if self.hovered_stage.is_some_and(|(id, _)| !task_exists(id)) {
+            self.hovered_stage = None;
+        }
+        if self
+            .hovered_wait_stage
+            .is_some_and(|(id, _)| !task_exists(id))
+        {
+            self.hovered_wait_stage = None;
+        }
+        if self
+            .hovered_expected_stage
+            .is_some_and(|(id, _)| !task_exists(id))
+        {
+            self.hovered_expected_stage = None;
         }
     }
 
@@ -1559,17 +1623,19 @@ impl WorkspaceView {
     /// task title column (index 0) reserves 20% manual headroom beyond its
     /// auto-fitted width; all other columns lock to their fitted width.
     pub(crate) fn max_col_width(&self, col_index: usize) -> f32 {
-        let min_w = MIN_COL_WIDTHS
-            .get(col_index)
-            .copied()
-            .unwrap_or(super::MAX_COL_WIDTH);
+        let cap = if col_index == 0 {
+            super::MAX_TITLE_COL_WIDTH
+        } else {
+            super::MAX_COL_WIDTH
+        };
+        let min_w = MIN_COL_WIDTHS.get(col_index).copied().unwrap_or(cap);
         let fitted = self.compute_fitted_column_width(col_index);
         let allowed = if col_index == 0 {
             fitted * 1.20
         } else {
             fitted
         };
-        allowed.clamp(min_w, super::MAX_COL_WIDTH)
+        allowed.clamp(min_w, cap)
     }
 
     /// Ensures the derived Gantt cache matches the current workspace inputs.

@@ -241,6 +241,17 @@ fn render_project_header(
                 .flex()
                 .items_center()
                 .gap_2()
+                .on_mouse_down_out(cx.listener({
+                    let popover_gen = view.popover_gen;
+                    move |this, _event, window, cx| {
+                        this.schedule_popover_dismiss_on_outside_click(
+                            popover_gen,
+                            false,
+                            window,
+                            cx,
+                        );
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),

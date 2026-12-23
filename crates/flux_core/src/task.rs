@@ -484,6 +484,7 @@ impl TaskFieldSlice {
             stage_planned_ends: task
                 .stages
                 .iter()
+                .filter(|stage| !stage.skipped)
                 .map(|stage| (stage.id, stage.planned_end))
                 .collect(),
         }

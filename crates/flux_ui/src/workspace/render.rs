@@ -155,11 +155,11 @@ impl Render for WorkspaceView {
                 }
                 this.toggle_calendar_only(cx);
             }))
-            .on_action(cx.listener(|this, _: &AutoFitColumns, _window, cx| {
+            .on_action(cx.listener(|this, _: &AutoFitColumns, window, cx| {
                 if !this.can_handle_workspace_action() {
                     return;
                 }
-                this.auto_fit_column_widths(cx);
+                this.auto_fit_column_widths(window, cx);
             }))
             .on_action(cx.listener(|this, _: &UndoAction, _window, cx| {
                 if !this.can_handle_workspace_action() {
@@ -257,43 +257,6 @@ impl Render for WorkspaceView {
                 })
                 .child(render_gantt(self, window, cx))
                 .child(self.hover_card_view.clone())
-                .when(self.has_dismissible_popover(), |el| {
-                    el.child(
-                        gpui::deferred(
-                            div()
-                                .id("popover-dismiss-backdrop")
-                                .absolute()
-                                .inset_0()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _event, window, cx| {
-                                        cx.stop_propagation();
-                                        if !this.close_nested_date_picker_only() {
-                                            this.clear_all_popovers();
-                                            this.inspector_color_picker_open = false;
-                                            this.inspector_group_picker_open = false;
-                                            window.focus(&this.focus_handle, cx);
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(|this, _event, window, cx| {
-                                        cx.stop_propagation();
-                                        if !this.close_nested_date_picker_only() {
-                                            this.clear_all_popovers();
-                                            this.inspector_color_picker_open = false;
-                                            this.inspector_group_picker_open = false;
-                                            window.focus(&this.focus_handle, cx);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .with_priority(1),
-                    )
-                })
                 .when_some(self.confirm_dialog(), |el, dialog| {
                     el.child(render_confirm_dialog(dialog, self.confirm_focus, theme, cx))
                 })
@@ -1151,7 +1114,11 @@ mod tests {
         ));
         assert!(matches!(
             actions.get(1),
-            Some(crate::workspace::StagePopoverAction::Skip { .. })
+            Some(crate::workspace::StagePopoverAction::MarkWaiting { .. })
+        ));
+        assert!(matches!(
+            actions.get(2),
+            Some(crate::workspace::StagePopoverAction::JumpTo { .. })
         ));
 
         let paths = AppPaths::from_root(PathBuf::from("/tmp/flux-test-stage-skip"));
@@ -1191,10 +1158,10 @@ mod tests {
                     .iter()
                     .find(|candidate| candidate.id == full_task.id)
                     .expect("task reloaded");
-                assert_eq!(updated.stages[0].state(), flux_core::StageState::Skipped);
+                assert_eq!(updated.stages[0].state(), flux_core::StageState::Waiting);
                 assert_eq!(
                     updated.current_stage().map(|stage| stage.stage_key),
-                    Some(flux_core::StageKey::Dev)
+                    Some(flux_core::StageKey::Design)
                 );
             });
         });
@@ -2744,12 +2711,48 @@ mod tests {
         visual.run_until_parked();
         visual.update(|_window, cx| {
             root.update(cx, |view, cx| {
+                use gpui::AppContext as _;
                 let group_id = view.task_groups.first().expect("group created").id;
                 view.selected_group_id = Some(group_id);
                 let version_before = view.tasks_version;
                 view.dissolve_group(group_id, cx);
                 assert!(view.tasks_version > version_before);
                 assert_eq!(view.selected_group_id, None);
+
+                // 6. v8-P0-1 regression: commit_release_rename with unchanged version or missing
+                //    release_id must cleanly clear state without infinite recursion.
+                let rel = view
+                    .project_repo
+                    .create_release(project.id, "v8.1.0", None, "")
+                    .expect("create release");
+                view.project_releases.push(rel.clone());
+                let unchanged_input = cx.new(|cx| {
+                    let mut input = crate::text_input::TextInput::new("", cx);
+                    input.set_value("v8.1.0", cx);
+                    input
+                });
+                let sub = cx.subscribe(&unchanged_input, |_, _, _, _| {});
+                view.inspector_release_rename = Some(crate::workspace::ReleaseRenameState {
+                    release_id: rel.id,
+                    input: unchanged_input,
+                    _subscription: sub,
+                });
+                view.commit_release_rename(cx);
+                assert!(view.inspector_release_rename.is_none());
+
+                let missing_input = cx.new(|cx| {
+                    let mut input = crate::text_input::TextInput::new("", cx);
+                    input.set_value("v9.9.9", cx);
+                    input
+                });
+                let sub2 = cx.subscribe(&missing_input, |_, _, _, _| {});
+                view.inspector_release_rename = Some(crate::workspace::ReleaseRenameState {
+                    release_id: flux_core::ProjectReleaseId(999_999),
+                    input: missing_input,
+                    _subscription: sub2,
+                });
+                view.commit_release_rename(cx);
+                assert!(view.inspector_release_rename.is_none());
             });
         });
         visual.run_until_parked();

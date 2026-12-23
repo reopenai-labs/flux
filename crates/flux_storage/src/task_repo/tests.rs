@@ -743,19 +743,18 @@ fn phase2_storage_and_state_machine_regressions() -> Result<(), Box<dyn std::err
     );
     assert!(project_repo.delete_release(project.id, rel.id).is_err());
 
-    // r5-P2-3: rollback completed Release clears started_at so it returns to Waiting (待上线).
-    let rolled = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::RollbackTo {
-            target_stage_id: release_stage,
-        },
-        day_ts(1),
-    )?;
-    let rel_st = stage_by_key(&rolled, StageKey::Release)?;
-    assert_ne!(rel_st.state(), StageState::InProgress);
-    assert_eq!(rel_st.started_at, None);
-    assert_eq!(rel_st.completed_at, None);
-    assert_eq!(rolled.stage_display_label(), "待上线");
+    // v8-P1-1: rollback on a shipped/published task is rejected.
+    assert!(
+        task_repo
+            .apply_stage_action(
+                task.id,
+                &StageAction::RollbackTo {
+                    target_stage_id: release_stage,
+                },
+                day_ts(1),
+            )
+            .is_err()
+    );
 
     // r6-P2-3: migration 022 trigger blocks end_date < start_date at SQLite level.
     let bad_sql = db.with_connection(|conn| {
@@ -849,10 +848,16 @@ fn jump_to_wait_from_first_not_started_keeps_target_not_started()
         stage_by_key(&jumped, StageKey::Integration)?.state(),
         StageState::Skipped
     );
+    // v8.1 dual-source wait model: jumping with start_immediately=false from a
+    // NotStarted pipeline explicitly enters Waiting on the target stage.
     let test_stage = stage_by_key(&jumped, StageKey::Test)?;
-    assert_eq!(test_stage.state(), StageState::NotStarted);
-    assert_eq!(test_stage.ready_at, None);
+    assert_eq!(test_stage.state(), StageState::Waiting);
+    assert_eq!(test_stage.ready_at, Some(day_ts(1)));
     assert_eq!(test_stage.started_at, None);
+    assert_eq!(
+        jumped.lifecycle(),
+        flux_core::TaskLifecycle::WaitingForStage(StageKey::Test)
+    );
     Ok(())
 }
 
@@ -997,35 +1002,17 @@ fn rollback_and_reset_stage_restores_previous_states() -> Result<(), Box<dyn std
         v_ship.id,
         &crate::UnfinishedReleasePolicy::KeepBound,
     )?;
-    let rolled_from_done = task_repo.apply_stage_action(
-        task.id,
-        &StageAction::RollbackTo {
-            target_stage_id: test,
-        },
-        day_ts(13),
-    )?;
-    assert_eq!(rolled_from_done.stage_display_label(), "测试中");
-    assert_eq!(
-        by_key(&rolled_from_done, StageKey::Release).map(|s| s.state()),
-        Some(StageState::NotStarted)
-    );
+    // v8-P1-1: published/shipped task cannot be rolled back directly.
     assert!(
-        rolled_from_done
-            .milestone(MilestoneKey::Release)
-            .and_then(|m| m.actual_at)
-            .is_none()
-    );
-    assert!(
-        rolled_from_done
-            .milestone(MilestoneKey::UatDelivery)
-            .and_then(|m| m.actual_at)
-            .is_none()
-    );
-    assert!(
-        rolled_from_done
-            .milestone(MilestoneKey::TestSubmit)
-            .and_then(|m| m.actual_at)
-            .is_some()
+        task_repo
+            .apply_stage_action(
+                task.id,
+                &StageAction::RollbackTo {
+                    target_stage_id: test,
+                },
+                day_ts(13),
+            )
+            .is_err()
     );
     Ok(())
 }
@@ -2104,9 +2091,12 @@ fn backfill_repairs_dirty_wait_anchors_and_preserves_updated_at()
             .find(|stage| stage.stage_key == key)
             .cloned()
     };
+    // Under the v8.1 dual-source wait model, an explicit ready_at on the first
+    // stage (no preceding done stage) is preserved across backfill, while
+    // orphaned anchors on post-active stages are still cleared.
     let design = by_key(StageKey::Design).ok_or("design stage")?;
-    assert_eq!(design.ready_at, None);
-    assert_eq!(design.wait_reason, None);
+    assert_eq!(design.ready_at, Some(day_ts(1)));
+    assert_eq!(design.wait_reason.as_deref(), Some("stale"));
     let dev = by_key(StageKey::Dev).ok_or("dev stage")?;
     assert_eq!(dev.state(), StageState::Waiting);
     assert_eq!(dev.ready_date(), Some(day(2)));
@@ -2918,5 +2908,217 @@ fn backlog_task_crud_schedule_transitions_and_check_constraint()
     assert!(returned_to_backlog.is_in_backlog());
     assert!(returned_to_backlog.is_backlog());
     assert_eq!(returned_to_backlog.release_id, None);
+    Ok(())
+}
+
+#[test]
+fn v81_dual_source_wait_model_and_clear_waiting_rules() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "WaitModel".into(),
+        description: String::new(),
+        color_hex: 0x0000_7AFF,
+        current_version: String::new(),
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "Wait test".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        release_id: None,
+        start_date: day(0),
+        end_date: day(10),
+        status: TaskStatus::Pending,
+    })?;
+    let design = stage_by_key(&task, StageKey::Design)?.id;
+    let dev = stage_by_key(&task, StageKey::Dev)?.id;
+
+    // 1. MarkWaiting on NotStarted first stage transitions to Waiting.
+    let waiting = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::MarkWaiting { stage_id: design },
+        day_ts(1),
+    )?;
+    assert_eq!(
+        stage_by_key(&waiting, StageKey::Design)?.state(),
+        StageState::Waiting
+    );
+    assert_eq!(
+        waiting.lifecycle(),
+        flux_core::TaskLifecycle::WaitingForStage(StageKey::Design)
+    );
+
+    // 2. ClearWaiting with no preceding Done stage returns to NotStarted.
+    let cleared = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::ClearWaiting { stage_id: design },
+        day_ts(2),
+    )?;
+    assert_eq!(
+        stage_by_key(&cleared, StageKey::Design)?.state(),
+        StageState::NotStarted
+    );
+    assert_eq!(stage_by_key(&cleared, StageKey::Design)?.ready_at, None);
+
+    // 3. Explicit wait preserved after Start & Complete (wait days kept).
+    let waiting2 = task_repo.apply_stage_action(
+        task.id,
+        &StageAction::MarkWaiting { stage_id: design },
+        day_ts(1),
+    )?;
+    assert_eq!(
+        stage_by_key(&waiting2, StageKey::Design)?.ready_at,
+        Some(day_ts(1))
+    );
+    let started = start_stage(&task_repo, task.id, design, day_ts(3))?;
+    assert_eq!(
+        stage_by_key(&started, StageKey::Design)?.ready_at,
+        Some(day_ts(1))
+    );
+    let completed = complete_stage(&task_repo, task.id, design, day_ts(4))?;
+    assert_eq!(
+        stage_by_key(&completed, StageKey::Design)?.ready_at,
+        Some(day_ts(1))
+    );
+    assert_eq!(
+        stage_by_key(&completed, StageKey::Dev)?.state(),
+        StageState::Waiting
+    );
+    assert_eq!(
+        stage_by_key(&completed, StageKey::Dev)?.ready_at,
+        Some(day_ts(4))
+    );
+
+    // 4. ClearWaiting is rejected when a preceding stage is Done.
+    assert!(
+        task_repo
+            .apply_stage_action(
+                task.id,
+                &StageAction::ClearWaiting { stage_id: dev },
+                day_ts(5)
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn v81_batch_reschedule_and_undo_with_skipped_stage_succeeds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "BatchSkipped".into(),
+        description: String::new(),
+        color_hex: 0x0000_7AFF,
+        current_version: String::new(),
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "Skipped stage task".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        release_id: None,
+        start_date: day(0),
+        end_date: day(10),
+        status: TaskStatus::Pending,
+    })?;
+    let design = stage_by_key(&task, StageKey::Design)?.id;
+    let dev = stage_by_key(&task, StageKey::Dev)?.id;
+    // Skip Design, set planned_end on Dev.
+    let task = delete_stage_action(&task_repo, task.id, design, day_ts(1))?;
+    let task = task_repo.update_stage_plan(
+        task.id,
+        dev,
+        &flux_core::UpdateStagePlan {
+            planned_end: Some(day(5)),
+        },
+        day_ts(1),
+    )?;
+    let before = flux_core::TaskFieldSlice::from_task(&task);
+    // Skipped stage must be excluded from TaskFieldSlice::from_task.
+    assert!(
+        !before
+            .stage_planned_ends
+            .iter()
+            .any(|(id, _)| *id == design),
+        "skipped stage must not be included in batch slice"
+    );
+    let mut after = before.clone();
+    after.schedule = flux_core::TaskSchedule::Scheduled {
+        start_date: day(2),
+        end_date: day(12),
+    };
+    for (id, end) in &mut after.stage_planned_ends {
+        if *id == dev {
+            *end = Some(day(7));
+        }
+    }
+    task_repo.apply_batch_task_fields(project.id, std::slice::from_ref(&after))?;
+    let updated = task_repo.list_by_project(project.id)?.remove(0);
+    assert_eq!(
+        stage_by_key(&updated, StageKey::Dev)?.planned_end,
+        Some(day(7))
+    );
+
+    // Batch undo restores original planned_end cleanly.
+    task_repo.restore_batch_task_fields(project.id, std::slice::from_ref(&before))?;
+    let restored = task_repo.list_by_project(project.id)?.remove(0);
+    assert_eq!(
+        stage_by_key(&restored, StageKey::Dev)?.planned_end,
+        Some(day(5))
+    );
+    Ok(())
+}
+
+#[test]
+fn v81_backlog_guard_rejects_tasks_with_started_stages_and_migration_blocks_p3()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db.clone());
+    let project = project_repo.create(&NewProject {
+        name: "Guards".into(),
+        description: String::new(),
+        color_hex: 0x0000_7AFF,
+        current_version: String::new(),
+    })?;
+    let task = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "Started task".into(),
+        priority: TaskPriority::P1,
+        assignees: Vec::new(),
+        release_id: None,
+        start_date: day(0),
+        end_date: day(5),
+        status: TaskStatus::Pending,
+    })?;
+    let design = stage_by_key(&task, StageKey::Design)?.id;
+    let _started = start_stage(&task_repo, task.id, design, day_ts(1))?;
+    // Moving a task with a started stage to Backlog must be rejected.
+    assert!(
+        task_repo
+            .patch_task(
+                task.id,
+                &TaskPatch {
+                    schedule: Some(flux_core::TaskSchedule::Backlog),
+                    ..TaskPatch::default()
+                },
+            )
+            .is_err()
+    );
+    // Migration 023 trigger rejects P3 priority at SQLite level.
+    let bad_p3 = db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO gantt_tasks (project_id, title, priority, sort_order)
+             VALUES (?1, 'Bad P3', 'P3', 99)",
+            rusqlite::params![project.id.as_i64()],
+        )?;
+        Ok(())
+    });
+    assert!(bad_p3.is_err());
     Ok(())
 }

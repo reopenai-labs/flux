@@ -154,6 +154,12 @@ impl TaskRepository {
             }
             match action {
                 StageAction::Start { stage_id } => apply_start(tx, task_id, *stage_id, now)?,
+                StageAction::MarkWaiting { stage_id } => {
+                    apply_mark_waiting(tx, task_id, *stage_id, now)?;
+                }
+                StageAction::ClearWaiting { stage_id } => {
+                    apply_clear_waiting(tx, task_id, *stage_id)?;
+                }
                 StageAction::Complete {
                     stage_id,
                     next_wait_reason,
@@ -395,6 +401,61 @@ fn apply_start(
     Ok(())
 }
 
+fn apply_mark_waiting(
+    conn: &Connection,
+    task_id: TaskId,
+    stage_id: StageId,
+    now: i64,
+) -> Result<(), StorageError> {
+    let stages = query_stages_for_task(conn, task_id)?;
+    let stage = require_current_stage(&stages, stage_id)?;
+    if stage.stage_key == StageKey::Release {
+        return Err(StorageError::InvalidData(
+            "上线阶段不可标记为等待状态".into(),
+        ));
+    }
+    if stage.state() != StageState::NotStarted {
+        return Err(StorageError::InvalidData(format!(
+            "stage {} can only be marked waiting from NotStarted",
+            stage_id.as_i64()
+        )));
+    }
+    conn.execute(
+        "UPDATE task_stages SET ready_at = ?1 WHERE id = ?2 AND task_id = ?3",
+        params![now, stage.id.as_i64(), task_id.as_i64()],
+    )?;
+    Ok(())
+}
+
+fn apply_clear_waiting(
+    conn: &Connection,
+    task_id: TaskId,
+    stage_id: StageId,
+) -> Result<(), StorageError> {
+    let stages = query_stages_for_task(conn, task_id)?;
+    let stage = require_current_stage(&stages, stage_id)?;
+    if stage.state() != StageState::Waiting {
+        return Err(StorageError::InvalidData(format!(
+            "stage {} is not waiting",
+            stage_id.as_i64()
+        )));
+    }
+    let stage_key = stage.order_key();
+    let has_prev_done = stages
+        .iter()
+        .any(|s| s.order_key() < stage_key && !s.skipped && s.completed_at.is_some());
+    if has_prev_done {
+        return Err(StorageError::InvalidData(
+            "存在前置已完成阶段，无法撤回为未开始".into(),
+        ));
+    }
+    conn.execute(
+        "UPDATE task_stages SET ready_at = NULL, wait_reason = NULL WHERE id = ?1 AND task_id = ?2",
+        params![stage.id.as_i64(), task_id.as_i64()],
+    )?;
+    Ok(())
+}
+
 fn apply_complete(
     conn: &Connection,
     task_id: TaskId,
@@ -545,11 +606,18 @@ fn apply_jump_to(
             mark_stage_skipped(conn, task_id, stage.id)?;
         }
     }
-    if start_immediately && target.stage_key != StageKey::Release {
-        conn.execute(
-            "UPDATE task_stages SET started_at = ?1 WHERE id = ?2 AND task_id = ?3",
-            params![effective_start, target.id.as_i64(), task_id.as_i64()],
-        )?;
+    if target.stage_key != StageKey::Release {
+        if start_immediately {
+            conn.execute(
+                "UPDATE task_stages SET started_at = ?1 WHERE id = ?2 AND task_id = ?3",
+                params![effective_start, target.id.as_i64(), task_id.as_i64()],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE task_stages SET ready_at = COALESCE(ready_at, ?1) WHERE id = ?2 AND task_id = ?3",
+                params![effective_start, target.id.as_i64(), task_id.as_i64()],
+            )?;
+        }
     }
     Ok(())
 }
@@ -574,11 +642,34 @@ fn apply_reset_stage(
     Ok(())
 }
 
+fn ensure_task_not_shipped(conn: &Connection, task_id: TaskId) -> Result<(), StorageError> {
+    let (status, released): (String, Option<i64>) = conn.query_row(
+        "SELECT t.status, r.released
+         FROM gantt_tasks t
+         LEFT JOIN project_releases r ON r.id = t.release_id
+         WHERE t.id = ?1",
+        params![task_id.as_i64()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if status == "done" {
+        return Err(StorageError::InvalidData(
+            "已上线任务不可回退阶段，请先在里程碑中取消上线".into(),
+        ));
+    }
+    if released == Some(1) {
+        return Err(StorageError::InvalidData(
+            "已绑定已上线里程碑的任务不可回退阶段，请先取消里程碑上线".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn apply_rollback_to(
     conn: &Connection,
     task_id: TaskId,
     target_stage_id: StageId,
 ) -> Result<(), StorageError> {
+    ensure_task_not_shipped(conn, task_id)?;
     let stages = query_stages_for_task(conn, task_id)?;
     let target = find_stage(&stages, target_stage_id)?;
     let current = current_active_stage(&stages);
@@ -633,7 +724,8 @@ fn apply_delete_stage(
     task_id: TaskId,
     stage_id: StageId,
 ) -> Result<(), StorageError> {
-    let stage = load_stage(conn, task_id, stage_id)?;
+    let stages = query_stages_for_task(conn, task_id)?;
+    let stage = find_stage(&stages, stage_id)?;
     if stage.stage_key == StageKey::Release {
         return Err(StorageError::InvalidData(
             "上线阶段不可删除，必须通过里程碑上线完成交付".into(),
@@ -645,15 +737,34 @@ fn apply_delete_stage(
             stage_id.as_i64()
         )));
     }
+    let was_done = stage.state() == StageState::Done;
+    let stage_key = stage.order_key();
     mark_stage_skipped(conn, task_id, stage.id)?;
+    if was_done {
+        let has_earlier_done = stages
+            .iter()
+            .any(|s| s.order_key() < stage_key && !s.skipped && s.completed_at.is_some());
+        if !has_earlier_done
+            && let Some(next) = next_unskipped_after(&stages, &stage)
+            && next.state() == StageState::Waiting
+        {
+            conn.execute(
+                "UPDATE task_stages SET ready_at = NULL, wait_reason = NULL
+                 WHERE id = ?1 AND task_id = ?2",
+                params![next.id.as_i64(), task_id.as_i64()],
+            )?;
+        }
+    }
     Ok(())
 }
 
-/// Enforces the single waiting-anchor invariant for every stage of a task.
+/// Enforces the dual-source waiting-anchor invariant for every stage of a task.
 ///
-/// The active stage (first non-done, non-skipped stage) is ready on the previous
-/// completed stage's completion day; stages after it are never ready. Any time
-/// `ready_at` becomes `NULL`, `wait_reason` is cleared alongside it.
+/// When a preceding completed stage exists, the active stage is automatically
+/// anchored to that completion day. When no preceding stage is completed, an
+/// explicit `ready_at` (and optional `wait_reason`) set on a non-`Release` stage
+/// is preserved. Skipped stages and stages after the active stage never carry a
+/// waiting anchor. Any time `ready_at` becomes `NULL`, `wait_reason` is cleared.
 fn reconcile_wait_anchors(
     conn: &Connection,
     task_id: TaskId,
@@ -666,12 +777,12 @@ fn reconcile_wait_anchors(
             (None, true)
         } else if !seen_active {
             if let Some(ts) = stage.completed_at {
-                let expected = last_completed_at;
+                let expected = last_completed_at.or(stage.ready_at);
                 last_completed_at = Some(ts);
                 (expected, expected.is_none())
             } else {
                 seen_active = true;
-                let expected = last_completed_at;
+                let expected = last_completed_at.or(stage.ready_at);
                 (expected, expected.is_none())
             }
         } else {

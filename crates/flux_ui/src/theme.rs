@@ -174,8 +174,8 @@ impl Theme {
             today_column_bg: Hsla::from(rgb(0x0025_63EB)).opacity(0.06),
             today_column_border: Hsla::from(rgb(0x0025_63EB)).opacity(0.14),
             release_flag_released: ReleaseFlagTokens {
-                bg: Hsla::from(rgb(0x0010_B981)).opacity(0.10),
-                bg_hover: Hsla::from(rgb(0x0010_B981)).opacity(0.18),
+                bg: rgb(0x00E7_F8F2).into(),
+                bg_hover: rgb(0x00D6_F3E8).into(),
                 pole: Hsla::from(rgb(0x0005_9669)).opacity(0.65),
                 text: rgb(0x0004_7857).into(),
                 line: Hsla::from(rgb(0x0005_9669)).opacity(0.24),
@@ -409,21 +409,32 @@ impl Theme {
         }
     }
 
+    /// Blends `tint` at `light_alpha` over opaque `#FFFFFF` in Light mode so
+    /// semantic badge pills remain invariant over hover/selected row surfaces
+    /// and always preserve >= 4.5:1 text contrast.
+    pub fn opaque_tint_on_light(&self, tint: Hsla, light_alpha: f32, dark_alpha: f32) -> Hsla {
+        if self.is_dark {
+            tint.opacity(dark_alpha)
+        } else {
+            let c = tint.to_rgb();
+            let a = light_alpha.clamp(0.0, 1.0);
+            gpui::Rgba {
+                r: c.r * a + (1.0 - a),
+                g: c.g * a + (1.0 - a),
+                b: c.b * a + (1.0 - a),
+                a: 1.0,
+            }
+            .into()
+        }
+    }
+
     /// Returns a calm, denoised badge background for a task priority.
     ///
     /// Keeps `P2` visually neutral so `P0` urgency and active stages stand out.
     pub fn priority_badge_bg(&self, priority: TaskPriority) -> Hsla {
         match priority {
-            TaskPriority::P0 => {
-                self.priority_p0
-                    .fill
-                    .opacity(if self.is_dark { 0.18 } else { 0.12 })
-            }
-            TaskPriority::P1 => {
-                self.priority_p1
-                    .fill
-                    .opacity(if self.is_dark { 0.15 } else { 0.11 })
-            }
+            TaskPriority::P0 => self.opaque_tint_on_light(self.priority_p0.fill, 0.10, 0.18),
+            TaskPriority::P1 => self.opaque_tint_on_light(self.priority_p1.fill, 0.10, 0.15),
             TaskPriority::P2 => self.sidebar,
         }
     }

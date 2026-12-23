@@ -168,11 +168,6 @@ impl WorkspaceView {
             || self.inspector_group_picker_open
         {
             self.clear_all_popovers();
-            self.close_assignee_picker(cx);
-            self.close_release_picker(cx);
-            self.close_timeline_release_editor(cx);
-            self.inspector_color_picker_open = false;
-            self.inspector_group_picker_open = false;
             window.focus(&self.focus_handle, cx);
             cx.notify();
             cx.stop_propagation();

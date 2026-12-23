@@ -847,7 +847,14 @@ fn mark_release_tasks_shipped(
              WHERE project_id = ?1
                AND release_id = ?2
                AND status <> 'done'
-               AND EXISTS (SELECT 1 FROM task_stages s WHERE s.task_id = gantt_tasks.id)
+               AND start_date IS NOT NULL
+               AND end_date IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM task_stages s
+                   WHERE s.task_id = gantt_tasks.id
+                     AND s.stage_key = 'release'
+                     AND s.skipped = 0
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM task_stages s
                    WHERE s.task_id = gantt_tasks.id

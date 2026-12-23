@@ -399,10 +399,21 @@ fn resolve_patched_schedule(
         }
     }
     if let Some(explicit) = patch.schedule {
-        if explicit.is_backlog() && existing.status == flux_core::TaskStatus::Done {
-            return Err(StorageError::InvalidData(
-                "已上线任务不能移入规划事项".into(),
-            ));
+        if explicit.is_backlog() {
+            if existing.status == flux_core::TaskStatus::Done {
+                return Err(StorageError::InvalidData(
+                    "已上线任务不能移入规划事项".into(),
+                ));
+            }
+            let has_started_stage = existing
+                .stages
+                .iter()
+                .any(|s| !s.skipped && (s.started_at.is_some() || s.completed_at.is_some()));
+            if has_started_stage {
+                return Err(StorageError::InvalidData(
+                    "已有开始或完成阶段的任务不能移入规划事项".into(),
+                ));
+            }
         }
         return Ok(match explicit {
             TaskSchedule::Backlog => TaskSchedule::Backlog,
