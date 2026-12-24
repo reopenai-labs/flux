@@ -149,9 +149,18 @@ fn render_single_task(
         notes_bounds.0
     };
     let needs_scroll = other_h + effective_notes_h > body_viewport_h + 1.0;
+    let today = flux_core::CivilDate::today();
+    let delay_info =
+        crate::gantt::task_delay_info(task, &view.project_releases, today, &view.calendar);
     let mut panel = div().flex().flex_col().w_full();
     panel = panel.child(render_task_header(view, task, theme, cx));
-    panel = panel.child(render_task_properties(view, task, theme, cx));
+    panel = panel.child(render_task_properties(
+        view,
+        task,
+        delay_info.as_ref(),
+        theme,
+        cx,
+    ));
     panel = panel.child(render_task_links(view, task, theme, cx));
     panel = panel.child(render_inline_markdown_section(
         view,
@@ -162,7 +171,7 @@ fn render_single_task(
         theme,
         cx,
     ));
-    panel = panel.child(render_task_stages(task, theme, cx));
+    panel = panel.child(render_task_stages(task, delay_info.as_ref(), theme, cx));
     if let Some(error) = view.inspector_error.clone() {
         panel = panel.child(
             div()
@@ -336,20 +345,22 @@ fn render_property_row(label: &'static str, value: AnyElement, theme: Theme) -> 
 fn render_task_properties(
     view: &WorkspaceView,
     task: &Task,
+    delay_info: Option<&crate::gantt::TaskDelayInfo>,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
     let task_id = task.id;
     let assignee_btn = render_task_assignee_button(view, task, theme, cx);
     let group_btn = render_task_group_dropdown(view, task, theme, cx);
-    let release_btn = render_task_release_button(view, task, theme, cx);
+    let release_btn = render_task_release_button(view, task, delay_info, theme, cx);
     let is_backlog = task.is_in_backlog();
     let can_return_backlog = !is_backlog && task.status != flux_core::TaskStatus::Done;
+    let past_end_days = delay_info.and_then(|info| info.past_end_days);
     let start_btn = render_date_field_button(
         task_id,
         DateField::StartDate,
         task.start_date(),
-        false,
+        None,
         theme,
         cx,
     );
@@ -357,7 +368,7 @@ fn render_task_properties(
         task_id,
         DateField::EndDate,
         task.end_date(),
-        false,
+        past_end_days,
         theme,
         cx,
     );
@@ -446,6 +457,7 @@ fn render_task_properties(
 fn render_task_release_button(
     view: &WorkspaceView,
     task: &Task,
+    delay_info: Option<&crate::gantt::TaskDelayInfo>,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> AnyElement {
@@ -453,13 +465,24 @@ fn render_task_release_button(
     let release = task
         .release_id
         .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid));
+    let launch_at_risk = delay_info.is_some_and(|info| info.launch_at_risk);
+    let ready_to_ship_overdue_note = delay_info
+        .filter(|info| info.ready_to_ship_milestone_overdue)
+        .map(|info| {
+            info.release_overdue_days.map_or_else(
+                || "所属里程碑已逾期尚未发布".to_string(),
+                |days| format!("所属里程碑已逾期 {days} 天尚未发布"),
+            )
+        });
     let (label, color): (SharedString, Hsla) = if let Some(rel) = release {
         if rel.released {
             let suffix = rel
                 .release_date
                 .map_or_else(String::new, |d| format!(" · {}", d.format_iso()));
             (format!("{} ✓{suffix}", rel.version).into(), theme.success)
-        } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
+        } else if launch_at_risk
+            && let Some(overdue) = delay_info.and_then(|info| info.release_overdue_days)
+        {
             (
                 format!("⚠ {} (+{overdue}d)", rel.version).into(),
                 theme.danger,
@@ -477,7 +500,7 @@ fn render_task_release_button(
         ("未分配".into(), theme.text_muted)
     };
 
-    div()
+    let button = div()
         .id("inspector-task-release-btn")
         .w_full()
         .h(px(28.0))
@@ -507,8 +530,27 @@ fn render_task_release_button(
                 .size(px(12.0))
                 .flex_shrink_0()
                 .text_color(theme.text_muted),
-        )
-        .into_any_element()
+        );
+
+    if let Some(note) = ready_to_ship_overdue_note {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(button)
+            .child(
+                div()
+                    .px_2()
+                    .text_size(theme.font_px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.danger)
+                    .child(note),
+            )
+            .into_any_element()
+    } else {
+        button.into_any_element()
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -686,11 +728,16 @@ fn render_task_group_dropdown(
                             } else {
                                 theme.text_muted
                             })
-                            .child(
-                                current_group
-                                    .as_ref()
-                                    .map_or_else(|| "无分组".to_string(), |g| g.name.clone()),
-                            ),
+                            .child(current_group.as_ref().map_or_else(
+                                || "无分组".to_string(),
+                                |g| {
+                                    if g.name.trim().is_empty() {
+                                        "未命名分组".to_string()
+                                    } else {
+                                        g.name.clone()
+                                    }
+                                },
+                            )),
                     ),
             )
             .child(
@@ -801,7 +848,11 @@ fn render_task_group_dropdown(
                                     .truncate()
                                     .text_size(theme.font_px(12.0))
                                     .text_color(theme.text_primary)
-                                    .child(group.name),
+                                    .child(if group.name.trim().is_empty() {
+                                        "未命名分组".to_string()
+                                    } else {
+                                        group.name
+                                    }),
                             ),
                     )
                     .when(selected, |el| {
@@ -825,7 +876,7 @@ fn render_date_field_button(
     task_id: TaskId,
     field: DateField,
     value: Option<flux_core::CivilDate>,
-    danger: bool,
+    overdue_days: Option<i64>,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> AnyElement {
@@ -834,11 +885,10 @@ fn render_date_field_button(
         DateField::EndDate => "inspector-date-end",
     };
     let text: SharedString = match value {
-        Some(date) if danger => format!("⚠ {}", date.format_iso()).into(),
         Some(date) => date.format_iso().into(),
         None => "未设置".into(),
     };
-    let text_color = if danger {
+    let text_color = if overdue_days.is_some() {
         theme.danger
     } else if value.is_some() {
         theme.text_primary
@@ -875,7 +925,25 @@ fn render_date_field_button(
                 this.open_date_picker(task_id, field, pos, cx);
             }),
         )
-        .child(text)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(div().whitespace_nowrap().child(text))
+                .when_some(overdue_days, |el, days| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger)
+                            .child(format!("逾期 {days} 天")),
+                    )
+                }),
+        )
         .child(
             svg()
                 .path("settings-calendar.svg")
@@ -1423,7 +1491,12 @@ fn render_task_links(
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_task_stages(task: &Task, theme: Theme, cx: &mut Context<'_, WorkspaceView>) -> Div {
+fn render_task_stages(
+    task: &Task,
+    delay_info: Option<&crate::gantt::TaskDelayInfo>,
+    theme: Theme,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
     let task_id = task.id;
     let mut section = div()
         .w_full()
@@ -1446,26 +1519,40 @@ fn render_task_stages(task: &Task, theme: Theme, cx: &mut Context<'_, WorkspaceV
         let stage_id = stage.id;
         let raw_id = u64::try_from(stage_id.as_i64()).unwrap_or(0);
         let state = stage.state();
+        let is_ready_to_ship =
+            stage.stage_key == flux_core::StageKey::Release && state == StageState::Waiting;
         let dot_color = match state {
             StageState::Done => theme.success,
             StageState::InProgress => theme.stage_pair(stage.stage_key).text,
+            StageState::Blocked => theme.danger,
+            StageState::Waiting if is_ready_to_ship => theme.success,
             StageState::Waiting => theme.warning.fill,
             StageState::Skipped | StageState::NotStarted => theme.border,
         };
         let summary: SharedString = match (state, stage.started_date(), stage.completed_date()) {
             (StageState::Skipped, _, _) => "已跳过".into(),
+            (StageState::Blocked, _, _) => "阻塞中".into(),
             (_, Some(s), Some(e)) => format!("{} → {}", s.format_short(), e.format_short()).into(),
             (_, Some(s), None) => format!("{} 起", s.format_short()).into(),
+            (StageState::Waiting, _, _) if is_ready_to_ship => "待上线".into(),
             (StageState::Waiting, _, _) => "等待中".into(),
             _ => "未开始".into(),
         };
         let summary_color = match state {
             StageState::Done | StageState::InProgress => theme.text_secondary,
+            StageState::Blocked => theme.danger,
+            StageState::Waiting if is_ready_to_ship => theme.success_text,
             StageState::Waiting => theme.warning.text,
             StageState::Skipped | StageState::NotStarted => theme.text_muted,
         };
 
         let skipped = state == StageState::Skipped;
+        let stage_overdue_days = delay_info.and_then(|info| {
+            info.overdue_stages
+                .iter()
+                .find(|&&(sid, _, _)| sid == stage_id)
+                .map(|&(_, _, days)| days)
+        });
         section = section.child(
             div()
                 .id(("inspector-stage-row", raw_id))
@@ -1518,12 +1605,31 @@ fn render_task_stages(task: &Task, theme: Theme, cx: &mut Context<'_, WorkspaceV
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_right()
-                        .truncate()
-                        .text_size(theme.font_px(11.5))
-                        .font_features(tabular_nums())
-                        .text_color(summary_color)
-                        .child(summary),
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme.font_px(11.5))
+                                .font_features(tabular_nums())
+                                .text_color(summary_color)
+                                .child(summary),
+                        )
+                        .when_some(stage_overdue_days, |el, late| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(theme.font_px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_features(tabular_nums())
+                                    .text_color(theme.danger)
+                                    .child(format!("逾期 {late}d")),
+                            )
+                        }),
                 ),
         );
     }

@@ -3122,3 +3122,105 @@ fn v81_backlog_guard_rejects_tasks_with_started_stages_and_migration_blocks_p3()
     assert!(bad_p3.is_err());
     Ok(())
 }
+
+#[test]
+fn v9_stage_blocked_round_trip_and_undo_prunes_single_task_groups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open_in_memory()?;
+    let project_repo = ProjectRepository::new(db.clone());
+    let task_repo = TaskRepository::new(db);
+    let project = project_repo.create(&NewProject {
+        name: "V9".into(),
+        description: String::new(),
+        color_hex: PROJECT_COLORS[0],
+        current_version: String::new(),
+    })?;
+
+    let t1 = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "A".into(),
+        priority: TaskPriority::P1,
+        assignees: vec![],
+        release_id: None,
+        start_date: day(0),
+        end_date: day(5),
+        status: TaskStatus::Pending,
+    })?;
+    let t2 = task_repo.create(&NewTask {
+        project_id: project.id,
+        title: "B".into(),
+        priority: TaskPriority::P1,
+        assignees: vec![],
+        release_id: None,
+        start_date: day(0),
+        end_date: day(5),
+        status: TaskStatus::Pending,
+    })?;
+
+    // 1. Stage Blocked state round-trip + ClearBlocked + Undo snapshot restore.
+    let design = stage_by_key(&t1, StageKey::Design)?.id;
+    let started = start_stage(&task_repo, t1.id, design, day_ts(1))?;
+    let blocked = task_repo.apply_stage_action(
+        t1.id,
+        &StageAction::MarkBlocked {
+            stage_id: design,
+            reason: Some("等待后端接口".into()),
+        },
+        day_ts(2),
+    )?;
+    assert_eq!(
+        stage_by_key(&blocked, StageKey::Design)?.state(),
+        StageState::Blocked
+    );
+    assert_eq!(
+        blocked.lifecycle(),
+        flux_core::TaskLifecycle::Blocked(StageKey::Design)
+    );
+    assert_eq!(blocked.stage_display_label(), "阻塞 · 方案设计");
+
+    let unblocked = task_repo.apply_stage_action(
+        t1.id,
+        &StageAction::ClearBlocked { stage_id: design },
+        day_ts(3),
+    )?;
+    assert_eq!(
+        stage_by_key(&unblocked, StageKey::Design)?.state(),
+        StageState::InProgress
+    );
+
+    // Restoring the blocked snapshot via Undo preserves `blocked = true`.
+    let _ = task_repo.restore_task_snapshot(&blocked)?;
+    let restored = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|t| t.id == t1.id)
+        .ok_or("restored task")?;
+    assert_eq!(
+        stage_by_key(&restored, StageKey::Design)?.state(),
+        StageState::Blocked
+    );
+    let _ = task_repo.restore_task_snapshot(&started)?;
+
+    // 2. Undo leaving a single-task group must automatically prune that undersized group.
+    let group = task_repo.create_group(
+        project.id,
+        "G1",
+        PROJECT_COLORS[1],
+        &[t1.id, t2.id],
+        &[t1.id, t2.id],
+    )?;
+    assert_eq!(task_repo.list_groups_by_project(project.id)?.len(), 1);
+    // Simulate Undo restoring `t1` to its pre-group snapshot (`group_id = None`), leaving only `t2` in `group`.
+    let mut t1_ungrouped = started;
+    t1_ungrouped.group_id = None;
+    let _ = task_repo.restore_task_snapshot(&t1_ungrouped)?;
+    assert_eq!(task_repo.list_groups_by_project(project.id)?.len(), 0);
+    let t2_after = task_repo
+        .list_by_project(project.id)?
+        .into_iter()
+        .find(|t| t.id == t2.id)
+        .ok_or("t2")?;
+    assert_eq!(t2_after.group_id, None);
+    let _ = group;
+    Ok(())
+}

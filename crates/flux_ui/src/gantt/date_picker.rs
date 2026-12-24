@@ -40,7 +40,6 @@ pub(super) fn render_date_picker_cell(
     };
 
     let display_text: SharedString = match selected_date {
-        Some(d) if is_danger => format!("⚠ {}", d.format_iso()).into(),
         Some(d) => d.format_iso().into(),
         None => "".into(),
     };

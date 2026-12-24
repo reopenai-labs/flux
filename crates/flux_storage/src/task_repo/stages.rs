@@ -160,6 +160,12 @@ impl TaskRepository {
                 StageAction::ClearWaiting { stage_id } => {
                     apply_clear_waiting(tx, task_id, *stage_id)?;
                 }
+                StageAction::MarkBlocked { stage_id, reason } => {
+                    apply_mark_blocked(tx, task_id, *stage_id, reason.as_deref())?;
+                }
+                StageAction::ClearBlocked { stage_id } => {
+                    apply_clear_blocked(tx, task_id, *stage_id)?;
+                }
                 StageAction::Complete {
                     stage_id,
                     next_wait_reason,
@@ -365,6 +371,7 @@ fn mark_stage_skipped(
     conn.execute(
         "UPDATE task_stages
          SET skipped = 1,
+             blocked = 0,
              ready_at = NULL,
              started_at = NULL,
              completed_at = NULL,
@@ -450,7 +457,61 @@ fn apply_clear_waiting(
         ));
     }
     conn.execute(
-        "UPDATE task_stages SET ready_at = NULL, wait_reason = NULL WHERE id = ?1 AND task_id = ?2",
+        "UPDATE task_stages SET ready_at = NULL, blocked = 0, wait_reason = NULL WHERE id = ?1 AND task_id = ?2",
+        params![stage.id.as_i64(), task_id.as_i64()],
+    )?;
+    Ok(())
+}
+
+fn apply_mark_blocked(
+    conn: &Connection,
+    task_id: TaskId,
+    stage_id: StageId,
+    reason: Option<&str>,
+) -> Result<(), StorageError> {
+    let stages = query_stages_for_task(conn, task_id)?;
+    let stage = require_current_stage(&stages, stage_id)?;
+    if stage.stage_key == StageKey::Release {
+        return Err(StorageError::InvalidData(
+            "上线阶段不可标记为阻塞状态".into(),
+        ));
+    }
+    if !matches!(stage.state(), StageState::Waiting | StageState::InProgress) {
+        return Err(StorageError::InvalidData(format!(
+            "stage {} can only be marked blocked from Waiting or InProgress",
+            stage_id.as_i64()
+        )));
+    }
+    let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(text) = clean_reason {
+        conn.execute(
+            "UPDATE task_stages SET blocked = 1, wait_reason = ?1 WHERE id = ?2 AND task_id = ?3",
+            params![text, stage.id.as_i64(), task_id.as_i64()],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE task_stages SET blocked = 1 WHERE id = ?1 AND task_id = ?2",
+            params![stage.id.as_i64(), task_id.as_i64()],
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_clear_blocked(
+    conn: &Connection,
+    task_id: TaskId,
+    stage_id: StageId,
+) -> Result<(), StorageError> {
+    let stages = query_stages_for_task(conn, task_id)?;
+    let stage = require_current_stage(&stages, stage_id)?;
+    if stage.state() != StageState::Blocked {
+        return Err(StorageError::InvalidData(format!(
+            "stage {} is not blocked",
+            stage_id.as_i64()
+        )));
+    }
+    conn.execute(
+        "UPDATE task_stages SET blocked = 0 WHERE id = ?1 AND task_id = ?2",
         params![stage.id.as_i64(), task_id.as_i64()],
     )?;
     Ok(())
@@ -703,7 +764,10 @@ fn apply_rollback_to(
                 params![target.id.as_i64(), task_id.as_i64()],
             )?;
         }
-        StageState::InProgress | StageState::Waiting | StageState::NotStarted => {}
+        StageState::InProgress
+        | StageState::Blocked
+        | StageState::Waiting
+        | StageState::NotStarted => {}
     }
     conn.execute(
         "UPDATE task_stages
@@ -711,6 +775,7 @@ fn apply_rollback_to(
              started_at = NULL,
              completed_at = NULL,
              skipped = 0,
+             blocked = 0,
              wait_reason = NULL
          WHERE task_id = ?1
            AND (sort_order > ?2 OR (sort_order = ?2 AND id > ?3))",
@@ -911,7 +976,7 @@ pub(crate) fn backfill_stage_invariants(conn: &Connection) -> Result<(), Storage
         let mut stmt = conn.prepare_cached(
             "SELECT id, task_id, stage_key, sort_order, planned_end,
                     ready_at, started_at, completed_at, skipped,
-                    wait_reason, note, assignees_json
+                    wait_reason, note, assignees_json, blocked
              FROM task_stages
              ORDER BY task_id ASC, sort_order ASC, id ASC",
         )?;

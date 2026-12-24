@@ -15,6 +15,17 @@ use gpui::Window;
 use gpui::prelude::*;
 use tracing::error;
 
+/// Group membership outcome when dropping dragged tasks relative to a target task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropGroupPolicy {
+    /// Inherit the target task's `group_id`.
+    InheritTarget,
+    /// Explicitly place the dragged tasks outside any group (`group_id = None`).
+    Ungroup,
+    /// Explicitly place the dragged tasks into the specified group.
+    Join(TaskGroupId),
+}
+
 impl WorkspaceView {
     pub(crate) fn open_group_context_menu(
         &mut self,
@@ -601,6 +612,25 @@ impl WorkspaceView {
         insert_after: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        self.move_tasks_to_target_with_group(
+            source_ids,
+            target_id,
+            insert_after,
+            DropGroupPolicy::InheritTarget,
+            cx,
+        );
+    }
+
+    /// Moves `source_ids` before or after `target_id`, applying `policy` to
+    /// determine the resulting `group_id`.
+    pub(crate) fn move_tasks_to_target_with_group(
+        &mut self,
+        source_ids: &[TaskId],
+        target_id: TaskId,
+        insert_after: bool,
+        policy: DropGroupPolicy,
+        cx: &mut Context<'_, Self>,
+    ) {
         if source_ids.is_empty() || source_ids.contains(&target_id) {
             return;
         }
@@ -613,7 +643,11 @@ impl WorkspaceView {
         if target_task.is_backlog() {
             return;
         }
-        let target_group_id = target_task.group_id;
+        let target_group_id = match policy {
+            DropGroupPolicy::InheritTarget => target_task.group_id,
+            DropGroupPolicy::Ungroup => None,
+            DropGroupPolicy::Join(gid) => Some(gid),
+        };
         let before_organization = self.capture_organization_snapshot();
 
         let mut moved = Vec::with_capacity(source_ids.len());

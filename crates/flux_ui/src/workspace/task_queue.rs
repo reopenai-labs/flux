@@ -53,6 +53,7 @@ fn seed_default_stages_optimistic(task: &mut Task) {
             started_at: None,
             completed_at: None,
             skipped: false,
+            blocked: false,
             wait_reason: None,
             note: None,
             assignees: Vec::new(),
@@ -141,7 +142,24 @@ fn apply_stage_action_optimistic(task: &mut Task, action: &flux_core::StageActio
         StageAction::ClearWaiting { stage_id } => {
             if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
                 s.ready_at = None;
+                s.blocked = false;
                 s.wait_reason = None;
+            }
+        }
+        StageAction::MarkBlocked {
+            stage_id,
+            ref reason,
+        } => {
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                s.blocked = true;
+                if let Some(text) = reason.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    s.wait_reason = Some(text.to_string());
+                }
+            }
+        }
+        StageAction::ClearBlocked { stage_id } => {
+            if let Some(s) = task.stages.iter_mut().find(|s| s.id == stage_id) {
+                s.blocked = false;
             }
         }
         StageAction::Complete {

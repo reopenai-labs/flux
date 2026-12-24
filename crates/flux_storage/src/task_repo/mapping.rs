@@ -200,6 +200,7 @@ pub(super) fn map_stage_row(row: &Row<'_>) -> rusqlite::Result<TaskStage> {
     let skipped_raw: i64 = row.get(8)?;
     let assignees_json: String = row.get(11)?;
     let assignees = parse_string_list_strict(&assignees_json, 11, "stage.assignees_json")?;
+    let blocked_raw: i64 = row.get(12)?;
 
     Ok(TaskStage {
         id: StageId(row.get(0)?),
@@ -211,6 +212,7 @@ pub(super) fn map_stage_row(row: &Row<'_>) -> rusqlite::Result<TaskStage> {
         started_at: row.get(6)?,
         completed_at: row.get(7)?,
         skipped: skipped_raw != 0,
+        blocked: blocked_raw != 0,
         wait_reason,
         note: row.get(10)?,
         assignees,
@@ -243,7 +245,7 @@ pub(super) fn query_stages_for_project(
 ) -> Result<HashMap<TaskId, Vec<TaskStage>>, StorageError> {
     let sql = "SELECT s.id, s.task_id, s.stage_key, s.sort_order, s.planned_end,
                 s.ready_at, s.started_at, s.completed_at, s.skipped, s.wait_reason,
-                s.note, s.assignees_json
+                s.note, s.assignees_json, s.blocked
          FROM task_stages s
          JOIN gantt_tasks t ON t.id = s.task_id
          WHERE t.project_id = ?1

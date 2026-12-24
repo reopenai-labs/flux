@@ -122,7 +122,9 @@ impl WorkspaceView {
 
         let start_date = stage.started_date();
         let end_date = stage.completed_date();
-        let ready_date = stage.ready_date();
+        let ready_date = (stage.stage_key != flux_core::StageKey::Release)
+            .then(|| stage.ready_date())
+            .flatten();
         let wait_text = stage.wait_reason.clone().unwrap_or_default();
         let picker_month = start_date
             .or(end_date)
@@ -554,7 +556,7 @@ impl WorkspaceView {
         else {
             return;
         };
-        if stage.skipped {
+        if stage.skipped || stage.stage_key == flux_core::StageKey::Release {
             return;
         }
         let Some(ready_date) = stage.ready_date() else {
@@ -900,6 +902,17 @@ impl WorkspaceView {
                 actions.push(StagePopoverAction::EditWaitInfo {
                     stage_id: current.id,
                 });
+                actions.push(StagePopoverAction::MarkBlocked {
+                    stage_id: current.id,
+                });
+            }
+            StageState::Blocked => {
+                actions.push(StagePopoverAction::ClearBlocked {
+                    stage_id: current.id,
+                });
+                actions.push(StagePopoverAction::EditWaitInfo {
+                    stage_id: current.id,
+                });
             }
             StageState::InProgress => {
                 actions.push(StagePopoverAction::Complete {
@@ -917,6 +930,9 @@ impl WorkspaceView {
                         stage_id: current.id,
                     });
                 }
+                actions.push(StagePopoverAction::MarkBlocked {
+                    stage_id: current.id,
+                });
             }
             StageState::Done | StageState::Skipped => {}
         }
@@ -952,7 +968,10 @@ impl WorkspaceView {
                         });
                     }
                 }
-                StageState::NotStarted | StageState::Waiting | StageState::InProgress => {
+                StageState::NotStarted
+                | StageState::Waiting
+                | StageState::Blocked
+                | StageState::InProgress => {
                     if let Some(current_key) = current_key
                         && key > current_key
                         && matches!(state, StageState::NotStarted | StageState::Waiting)
@@ -983,7 +1002,10 @@ impl WorkspaceView {
                         stage_id: current.id,
                     });
                 }
-                StageState::NotStarted | StageState::Done | StageState::Skipped => {}
+                StageState::Blocked
+                | StageState::NotStarted
+                | StageState::Done
+                | StageState::Skipped => {}
             }
         }
         actions
@@ -1020,6 +1042,21 @@ impl WorkspaceView {
             StagePopoverAction::MarkWaiting { stage_id } => {
                 self.close_stage_popover(window, cx);
                 self.apply_stage_action_async(task_id, StageAction::MarkWaiting { stage_id }, cx);
+            }
+            StagePopoverAction::MarkBlocked { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.apply_stage_action_async(
+                    task_id,
+                    StageAction::MarkBlocked {
+                        stage_id,
+                        reason: None,
+                    },
+                    cx,
+                );
+            }
+            StagePopoverAction::ClearBlocked { stage_id } => {
+                self.close_stage_popover(window, cx);
+                self.apply_stage_action_async(task_id, StageAction::ClearBlocked { stage_id }, cx);
             }
             StagePopoverAction::ClearWaiting { stage_id } => {
                 self.close_stage_popover(window, cx);

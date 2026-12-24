@@ -345,6 +345,10 @@ impl Theme {
             flux_core::TaskLifecycle::NotStarted => self.priority_p2,
             flux_core::TaskLifecycle::ActiveStage(key)
             | flux_core::TaskLifecycle::WaitingForStage(key) => self.stage_pair(key),
+            flux_core::TaskLifecycle::Blocked(_) => ColorPair {
+                fill: self.danger,
+                text: self.danger,
+            },
             flux_core::TaskLifecycle::ReadyToShip | flux_core::TaskLifecycle::Shipped { .. } => {
                 self.stage_release
             }

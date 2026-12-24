@@ -8,8 +8,8 @@ use crate::{Database, StorageError};
 
 const TASK_LIST_BY_PROJECT_SQL: &str = "SELECT id, project_id, title, priority, assignees_json, release_id, completed_at, start_date, end_date, status, sort_order, group_id, description, links_json FROM gantt_tasks WHERE project_id = ?1 ORDER BY sort_order ASC, id ASC";
 const TASK_BY_ID_SQL: &str = "SELECT id, project_id, title, priority, assignees_json, release_id, completed_at, start_date, end_date, status, sort_order, group_id, description, links_json FROM gantt_tasks WHERE id = ?1";
-const STAGE_FOR_TASK_SQL: &str = "SELECT id, task_id, stage_key, sort_order, planned_end, ready_at, started_at, completed_at, skipped, wait_reason, note, assignees_json FROM task_stages WHERE task_id = ?1 ORDER BY sort_order ASC, id ASC";
-const STAGE_BY_ID_SQL: &str = "SELECT id, task_id, stage_key, sort_order, planned_end, ready_at, started_at, completed_at, skipped, wait_reason, note, assignees_json FROM task_stages WHERE id = ?1 AND task_id = ?2";
+const STAGE_FOR_TASK_SQL: &str = "SELECT id, task_id, stage_key, sort_order, planned_end, ready_at, started_at, completed_at, skipped, wait_reason, note, assignees_json, blocked FROM task_stages WHERE task_id = ?1 ORDER BY sort_order ASC, id ASC";
+const STAGE_BY_ID_SQL: &str = "SELECT id, task_id, stage_key, sort_order, planned_end, ready_at, started_at, completed_at, skipped, wait_reason, note, assignees_json, blocked FROM task_stages WHERE id = ?1 AND task_id = ?2";
 const MILESTONE_FOR_TASK_SQL: &str = "SELECT task_id, key, planned_date, actual_at FROM task_milestones WHERE task_id = ?1 ORDER BY id ASC";
 
 #[derive(Clone)]

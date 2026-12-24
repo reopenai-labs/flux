@@ -10,9 +10,9 @@ use crate::{Database, StorageError};
 
 const PROJECT_LIST_SQL: &str = "SELECT id, name, description, color_hex, current_version, task_space_url, sort_order FROM projects ORDER BY sort_order ASC, id ASC";
 const PROJECT_BY_ID_SQL: &str = "SELECT id, name, description, color_hex, current_version, task_space_url, sort_order FROM projects WHERE id = ?1";
-const RELEASE_LIST_BY_PROJECT_SQL: &str = "SELECT id, project_id, version, release_date, released, notes FROM project_releases WHERE project_id = ?1 ORDER BY release_date IS NULL ASC, release_date ASC, id ASC";
-const RELEASE_LIST_ALL_SQL: &str = "SELECT id, project_id, version, release_date, released, notes FROM project_releases ORDER BY project_id ASC, release_date IS NULL ASC, release_date ASC, id ASC";
-const RELEASE_BY_ID_SQL: &str = "SELECT id, project_id, version, release_date, released, notes FROM project_releases WHERE id = ?1";
+const RELEASE_LIST_BY_PROJECT_SQL: &str = "SELECT id, project_id, version, release_date, released, notes, links_json FROM project_releases WHERE project_id = ?1 ORDER BY release_date IS NULL ASC, release_date ASC, id ASC";
+const RELEASE_LIST_ALL_SQL: &str = "SELECT id, project_id, version, release_date, released, notes, links_json FROM project_releases ORDER BY project_id ASC, release_date IS NULL ASC, release_date ASC, id ASC";
+const RELEASE_BY_ID_SQL: &str = "SELECT id, project_id, version, release_date, released, notes, links_json FROM project_releases WHERE id = ?1";
 
 /// How unfinished (`status != 'done'`) tasks bound to a release are handled when publishing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,6 +572,46 @@ impl ProjectRepository {
             )?;
             if was_released != 0 || released {
                 recompute_current_version(tx, project_id)?;
+            }
+            let mut stmt = tx.prepare_cached(RELEASE_BY_ID_SQL)?;
+            stmt.query_row(params![release_id.as_i64()], map_release_row)
+                .map_err(StorageError::from)
+        })
+    }
+
+    /// Updates the structured external links attached to a release milestone.
+    pub fn update_release_links(
+        &self,
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+        links: &[flux_core::TaskLink],
+    ) -> Result<ProjectRelease, StorageError> {
+        let mut normalized = Vec::with_capacity(links.len());
+        for link in links {
+            let trimmed_url = link.url.trim();
+            if let Err(err) = flux_core::validate_external_url(trimmed_url) {
+                return Err(StorageError::InvalidData(err.to_string()));
+            }
+            normalized.push(flux_core::TaskLink {
+                title: link.title.trim().to_string(),
+                url: trimmed_url.to_string(),
+            });
+        }
+        let encoded = serde_json::to_string(&normalized).map_err(|err| {
+            StorageError::InvalidData(format!("failed to encode release links: {err}"))
+        })?;
+        self.db.with_transaction(|tx| {
+            let affected = tx.execute(
+                "UPDATE project_releases
+                 SET links_json = ?1, updated_at = unixepoch()
+                 WHERE id = ?2 AND project_id = ?3",
+                params![encoded, release_id.as_i64(), project_id.as_i64()],
+            )?;
+            if affected == 0 {
+                return Err(StorageError::NotFound(format!(
+                    "release {}",
+                    release_id.as_i64()
+                )));
             }
             let mut stmt = tx.prepare_cached(RELEASE_BY_ID_SQL)?;
             stmt.query_row(params![release_id.as_i64()], map_release_row)
@@ -1183,13 +1223,29 @@ fn map_release_row(row: &Row<'_>) -> rusqlite::Result<ProjectRelease> {
         None => None,
     };
     let released_raw: i64 = row.get(4)?;
+    let links_raw: String = row.get(6)?;
+    let id = ProjectReleaseId(row.get(0)?);
+    let (links, links_raw_corrupted) =
+        match serde_json::from_str::<Vec<flux_core::TaskLink>>(&links_raw) {
+            Ok(links) => (links, None),
+            Err(err) => {
+                tracing::warn!(
+                    release_id = id.as_i64(),
+                    error = %err,
+                    "failed to parse release links_json; preserving raw value"
+                );
+                (Vec::new(), Some(links_raw))
+            }
+        };
     Ok(ProjectRelease {
-        id: ProjectReleaseId(row.get(0)?),
+        id,
         project_id: ProjectId(row.get(1)?),
         version: row.get(2)?,
         release_date,
         released: released_raw != 0,
         notes: row.get(5)?,
+        links,
+        links_raw_corrupted,
     })
 }
 
@@ -1576,6 +1632,37 @@ mod tests {
         assert_eq!(unbound.release_id, None);
         let reverted_empty = repo.unpublish_release(project.id, v2.id)?;
         assert!(!reverted_empty.released);
+        Ok(())
+    }
+
+    #[test]
+    fn release_links_persist_and_reload() -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let repo = ProjectRepository::new(db);
+        let project = repo.create(&NewProject {
+            name: "Links".into(),
+            description: String::new(),
+            color_hex: PROJECT_COLORS[0],
+            current_version: String::new(),
+        })?;
+        let rel = repo.create_release(project.id, "v2.5", None, "")?;
+        let linked = repo.update_release_links(
+            project.id,
+            rel.id,
+            &[flux_core::TaskLink {
+                title: "发布说明".into(),
+                url: "https://example.com/v2.5".into(),
+            }],
+        )?;
+        assert_eq!(linked.links.len(), 1);
+        assert_eq!(linked.links[0].title, "发布说明");
+        let reloaded = repo
+            .list_releases(project.id)?
+            .into_iter()
+            .find(|r| r.id == rel.id)
+            .ok_or("reloaded rel")?;
+        assert_eq!(reloaded.links.len(), 1);
+        assert_eq!(reloaded.links[0].url, "https://example.com/v2.5");
         Ok(())
     }
 }

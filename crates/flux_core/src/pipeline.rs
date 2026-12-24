@@ -128,6 +128,7 @@ impl MilestoneKey {
 pub enum StageState {
     NotStarted,
     Waiting,
+    Blocked,
     InProgress,
     Done,
     Skipped,
@@ -139,6 +140,7 @@ impl StageState {
         match self {
             Self::NotStarted => "未开始",
             Self::Waiting => "等待中",
+            Self::Blocked => "阻塞中",
             Self::InProgress => "进行中",
             Self::Done => "已完成",
             Self::Skipped => "已跳过",
@@ -199,7 +201,9 @@ pub struct TaskStage {
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
     pub skipped: bool,
-    /// Free-form text describing why this stage waited (similar to a note).
+    /// Whether this stage is explicitly marked as blocked (while waiting or in progress).
+    pub blocked: bool,
+    /// Free-form text describing why this stage waited or is blocked.
     pub wait_reason: Option<String>,
     pub note: Option<String>,
     /// Optional stage-specific assignees (empty means inherited from the task).
@@ -237,6 +241,8 @@ impl TaskStage {
             StageState::Skipped
         } else if self.completed_at.is_some() {
             StageState::Done
+        } else if self.blocked {
+            StageState::Blocked
         } else if self.started_at.is_some() {
             StageState::InProgress
         } else if self.ready_at.is_some() {
@@ -269,7 +275,7 @@ impl TaskStage {
     /// The ready day itself is excluded: it belongs to the previous stage's
     /// completion day, so starting the next day means zero waiting days.
     pub fn wait_calendar_days(&self, today: CivilDate) -> i64 {
-        if self.skipped {
+        if self.skipped || self.stage_key == StageKey::Release {
             return 0;
         }
         let Some(ready) = self.ready_date() else {
@@ -293,7 +299,7 @@ impl TaskStage {
         calendar: &WorkCalendar,
         project_id: ProjectId,
     ) -> i64 {
-        if self.skipped {
+        if self.skipped || self.stage_key == StageKey::Release {
             return 0;
         }
         let Some(ready) = self.ready_date() else {
@@ -525,6 +531,15 @@ pub enum StageAction {
     /// Clears an explicit wait on the current `Waiting` stage when no preceding
     /// stage is completed, returning it to `NotStarted`.
     ClearWaiting { stage_id: StageId },
+    /// Marks the current `Waiting` or `InProgress` stage (non-`Release`) as `Blocked`
+    /// with an optional reason.
+    MarkBlocked {
+        stage_id: StageId,
+        reason: Option<String>,
+    },
+    /// Clears the `Blocked` flag on the current stage, returning it to `InProgress`
+    /// (if started) or `Waiting` / `NotStarted`.
+    ClearBlocked { stage_id: StageId },
     /// Completes the current in-progress stage. The next unstarted unskipped
     /// stage becomes `Waiting` on this completion day; an optional reason is
     /// stored on that next stage.
@@ -680,6 +695,8 @@ pub enum TaskLifecycle {
     ActiveStage(StageKey),
     /// Waiting in handoff gap before the next pre-release stage begins.
     WaitingForStage(StageKey),
+    /// Explicitly blocked in a pre-release stage (`Design`..`Uat`).
+    Blocked(StageKey),
     /// All pre-release stages are finished/skipped; waiting for milestone release.
     ReadyToShip,
     /// Terminal shipped/completed state.
@@ -733,6 +750,7 @@ impl Task {
         }
         match stage.state() {
             StageState::InProgress => TaskLifecycle::ActiveStage(stage.stage_key),
+            StageState::Blocked => TaskLifecycle::Blocked(stage.stage_key),
             StageState::Waiting => TaskLifecycle::WaitingForStage(stage.stage_key),
             StageState::NotStarted => {
                 if self.has_previous_done(stage) {
@@ -806,6 +824,7 @@ impl Task {
             TaskLifecycle::NotStarted => "未开始".to_string(),
             TaskLifecycle::ActiveStage(key) => format!("{}中", key.label()),
             TaskLifecycle::WaitingForStage(key) => format!("等待{}", key.label()),
+            TaskLifecycle::Blocked(key) => format!("阻塞 · {}", key.label()),
             TaskLifecycle::ReadyToShip => "待上线".to_string(),
             TaskLifecycle::Shipped { .. } => {
                 let release_completed = self.stages.iter().any(|candidate| {
@@ -849,6 +868,7 @@ mod tests {
             started_at: None,
             completed_at: None,
             skipped: false,
+            blocked: false,
             wait_reason: None,
             note: None,
             assignees: Vec::new(),
@@ -1162,5 +1182,25 @@ mod tests {
             due.expected_delivery_status(monday, 3, &cal, pid),
             ExpectedDeliveryStatus::Overdue
         );
+    }
+
+    #[test]
+    fn release_stage_never_counts_waiting_days() {
+        let cal = calendar();
+        let pid = project();
+        let day1 = CivilDate::from_epoch_days(20_000);
+        let day5 = day1.add_days(4);
+
+        let mut release = stage(6, StageKey::Release, 5);
+        release.ready_at = Some(unix_day_start(day1));
+        assert_eq!(release.wait_calendar_days(day5), 0);
+        assert_eq!(release.wait_workdays(day5, &cal, pid), 0);
+        assert_eq!(release.wait_rest_days(day5, &cal, pid), 0);
+
+        release.started_at = Some(unix_day_start(day5));
+        release.completed_at = Some(unix_day_start(day5));
+        assert_eq!(release.wait_calendar_days(day5), 0);
+        assert_eq!(release.wait_workdays(day5, &cal, pid), 0);
+        assert_eq!(release.wait_rest_days(day5, &cal, pid), 0);
     }
 }

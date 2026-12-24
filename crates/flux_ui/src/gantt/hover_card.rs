@@ -1,4 +1,4 @@
-use super::layout::{EXPECTED_NEAR_DAYS, timeline_date_at_x};
+use super::layout::{EXPECTED_NEAR_DAYS, ROW_HEIGHT, f32_from_i64, timeline_date_at_x};
 use crate::Theme;
 use crate::workspace::{CalendarIdentity, TimelineScale, WorkspaceView};
 use flux_config::{FontSizePreset, ThemeMode};
@@ -10,31 +10,6 @@ use gpui::{
     BoxShadow, Context, Div, Entity, FontWeight, Hsla, IntoElement, Render, SharedString,
     Subscription, WeakEntity, Window, anchored, deferred, div, point, prelude::*, px,
 };
-
-pub(super) fn render_detail_field(
-    label: &'static str,
-    value: SharedString,
-    color: Hsla,
-    theme: Theme,
-) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .child(
-            div()
-                .text_size(theme.font_px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_muted)
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(theme.font_px(12.0))
-                .text_color(color)
-                .child(value),
-        )
-}
 
 pub(super) fn expected_status_color_and_glow(
     status: ExpectedDeliveryStatus,
@@ -79,7 +54,7 @@ pub(super) fn expected_status_color_and_glow(
     }
 }
 
-pub(super) fn expected_status_text(
+fn expected_status_text(
     stage: &flux_core::TaskStage,
     today: CivilDate,
     calendar: &WorkCalendar,
@@ -127,1161 +102,273 @@ pub(super) fn expected_status_text(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_timeline_hover_card(
     task: &Task,
-    release: Option<&flux_core::ProjectRelease>,
-    markdown_cache: &crate::markdown::MarkdownCache,
+    releases: &[flux_core::ProjectRelease],
     calendar: &WorkCalendar,
     hovered_date: CivilDate,
+    guide_x: f32,
     cursor: gpui::Point<gpui::Pixels>,
-    hovered_stage: Option<flux_core::StageId>,
-    hovered_wait_stage: Option<flux_core::StageId>,
-    hovered_expected_stage: Option<flux_core::StageId>,
-    cached_metrics: Option<HoverCardTaskMetrics>,
+    hovered_stage: Option<StageId>,
+    hovered_wait_stage: Option<StageId>,
+    hovered_expected_stage: Option<StageId>,
     today: CivilDate,
     theme: Theme,
 ) -> impl IntoElement {
-    let pos = point(cursor.x + px(14.0), cursor.y + px(16.0));
-
-    let format_stage_owner = |stage: &flux_core::TaskStage| -> (SharedString, Hsla) {
-        if !stage.assignees.is_empty() {
-            (
-                format_assignees(&stage.assignees).into(),
-                theme.text_primary,
-            )
-        } else if !task.assignees.is_empty() {
-            (
-                format!("{}（沿用任务）", format_assignees(&task.assignees)).into(),
-                theme.text_muted,
-            )
+    const HUD_WIDTH: f32 = 256.0;
+    const HUD_EST_HEIGHT: f32 = 118.0;
+    let flip_below = f32::from(cursor.y) < 186.0;
+    let hud_pos = point(
+        px((guide_x - HUD_WIDTH * 0.5).max(8.0)),
+        if flip_below {
+            cursor.y + px(24.0)
         } else {
-            ("未分配".into(), theme.text_muted)
-        }
+            (cursor.y - px(24.0 + HUD_EST_HEIGHT)).max(px(8.0))
+        },
+    );
+    let release = task
+        .release_id
+        .and_then(|rid| releases.iter().find(|r| r.id == rid));
+    let delay_info = super::task_delay_info(task, releases, today, calendar);
+
+    let priority_color: Hsla = theme.priority_pair(task.priority).text;
+    let status_color: Hsla = theme.task_stage_pair(task).text;
+    let stage_label: SharedString = task.stage_display_label().into();
+
+    let hovered_day_kind =
+        calendar.day_kind(hovered_date, WorkScope::task(task.project_id, task.id));
+    let day_tag: Option<(SharedString, Hsla)> = match hovered_day_kind {
+        DayKind::Workday => None,
+        DayKind::Weekend => Some(("周末".into(), theme.text_muted)),
+        DayKind::Holiday { name, .. } | DayKind::ManualRest { name } => Some((
+            if name.trim().is_empty() {
+                "休假".to_string()
+            } else {
+                name
+            }
+            .into(),
+            theme.holiday.text,
+        )),
+        DayKind::Overtime { name } | DayKind::MakeupWorkday { name, .. } => Some((
+            if name.trim().is_empty() {
+                "加班".to_string()
+            } else {
+                name
+            }
+            .into(),
+            theme.overtime.text,
+        )),
     };
 
-    // Optional top highlighted focus block matching the exact hovered region
-    // (expected pin, wait segment, or stage block), using one unified visual style.
-    let top_focus: Option<Div> = if let Some(stage_id) = hovered_expected_stage
+    let micro_bar = render_micro_lifecycle_bar(task, theme);
+
+    let focus_section: Div = if let Some(stage_id) = hovered_expected_stage
         && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
         && let Some(planned) = stage.planned_end
     {
         let status =
             stage.expected_delivery_status(today, EXPECTED_NEAR_DAYS, calendar, task.project_id);
         let stage_color = theme.stage_pair(stage.stage_key).text;
-        let (status_color, _) = expected_status_color_and_glow(status, stage_color, theme);
+        let (sc, _) = expected_status_color_and_glow(status, stage_color, theme);
         let status_text =
             expected_status_text(stage, today, calendar, task.project_id).unwrap_or_default();
-        let (stage_owner, stage_owner_color) = format_stage_owner(stage);
-        let completed_text = stage.completed_date().map(CivilDate::format_iso);
-
-        let focus_box = div()
-            .p_2p5()
-            .rounded(px(8.0))
-            .bg(if theme.is_dark {
-                theme.surface
-            } else {
-                theme.opaque_tint_on_light(status_color, 0.08, 0.0)
-            })
-            .border_1()
-            .border_color(status_color.opacity(0.28))
+        div()
             .flex()
-            .flex_col()
-            .gap_1p5()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(div().size(px(6.0)).rounded_full().flex_shrink_0().bg(sc))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .size(px(8.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(status_color),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.font_px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .truncate()
-                                    .child(format!("{} · 期望交付", stage.stage_key.label())),
-                            ),
-                    )
-                    .when(!status_text.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(4.0))
-                                .flex_shrink_0()
-                                .bg(if theme.is_dark {
-                                    theme.surface_elevated
-                                } else {
-                                    theme.opaque_tint_on_light(status_color, 0.10, 0.0)
-                                })
-                                .border_1()
-                                .border_color(status_color.opacity(0.32))
-                                .text_size(theme.font_px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(status_color)
-                                .child(status_text),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(render_detail_field(
-                        "目标日期",
-                        planned.format_iso().into(),
-                        theme.text_primary,
-                        theme,
-                    )))
-                    .child(div().flex_1().min_w_0().child(render_detail_field(
-                        "阶段负责人",
-                        stage_owner,
-                        stage_owner_color,
-                        theme,
-                    ))),
-            )
-            .when_some(completed_text, |el, done| {
-                el.child(render_detail_field(
-                    "实际完成",
-                    done.into(),
-                    theme.text_secondary,
-                    theme,
-                ))
-            });
-        Some(focus_box)
-    } else if let Some(stage_id) = hovered_wait_stage
-        && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
-    {
-        let wait_color = theme.warning.text;
-        let days = stage.wait_workdays(today, calendar, task.project_id);
-        let calendar_days = stage.wait_calendar_days(today);
-        let rest_days = stage.wait_rest_days(today, calendar, task.project_id);
-        let wait_badge = if days > 0 {
-            format!("已等待 {days} 个工作日")
-        } else {
-            "无工作日等待".to_string()
-        };
-        let reason_text: SharedString = stage
-            .wait_reason
-            .clone()
-            .filter(|r| !r.trim().is_empty())
-            .map_or_else(|| "未填写等待原因".into(), SharedString::from);
-        let has_reason = stage
-            .wait_reason
-            .as_ref()
-            .is_some_and(|r| !r.trim().is_empty());
-        let (stage_owner, stage_owner_color) = format_stage_owner(stage);
-        let ready_range: SharedString = match (stage.ready_date(), stage.started_date()) {
-            (Some(r), Some(s)) => format!("{} → {}", r.format_short(), s.format_short()).into(),
-            (Some(r), None) => format!("{} 起等待", r.format_short()).into(),
-            _ => "等待中".into(),
-        };
-
-        let focus_box = div()
-            .p_2p5()
-            .rounded(px(8.0))
-            .bg(wait_color.opacity(0.08))
-            .border_1()
-            .border_color(wait_color.opacity(0.24))
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().size(px(8.0)).rounded_full().bg(wait_color))
-                            .child(
-                                div()
-                                    .text_size(theme.font_px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(format!("等待{}", stage.stage_key.label())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.0))
-                            .bg(wait_color.opacity(0.16))
+                            .truncate()
                             .text_size(theme.font_px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(wait_color)
-                            .child(wait_badge),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(format!(
+                                "{}期望 · {}",
+                                stage.stage_key.label(),
+                                planned.format_short()
+                            )),
                     ),
             )
             .child(
                 div()
-                    .flex()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(render_detail_field(
-                        "阶段负责人",
-                        stage_owner,
-                        stage_owner_color,
-                        theme,
-                    )))
-                    .child(div().flex_1().min_w_0().child(render_detail_field(
-                        "等待周期",
-                        ready_range,
-                        theme.text_primary,
-                        theme,
-                    ))),
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(theme.font_px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(sc)
+                    .child(status_text),
             )
-            .child(render_detail_field(
-                "等待原因",
-                reason_text,
-                if has_reason {
-                    wait_color
-                } else {
-                    theme.text_muted
-                },
-                theme,
-            ))
-            .when(rest_days > 0, |el| {
-                el.child(render_detail_field(
-                    "等待构成",
-                    format!("日历 {calendar_days} 天 · 工作日 {days} 天 · 非工作日 {rest_days} 天")
-                        .into(),
-                    theme.text_secondary,
-                    theme,
-                ))
-            });
-        Some(focus_box)
+    } else if let Some(stage_id) = hovered_wait_stage
+        && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
+    {
+        let days = stage.wait_workdays(today, calendar, task.project_id);
+        let reason = stage
+            .wait_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let badge = if days > 0 {
+            format!("等待 {days} 个工作日")
+        } else {
+            "等待中".to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme.font_px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.warning.text)
+                            .child(format!("等待「{}」", stage.stage_key.label())),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(11.0))
+                            .text_color(theme.warning.text)
+                            .whitespace_nowrap()
+                            .child(badge),
+                    ),
+            )
+            .when_some(reason, |el, text| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.font_px(10.5))
+                        .text_color(theme.text_secondary)
+                        .child(text.to_string()),
+                )
+            })
     } else if let Some(stage_id) = hovered_stage
         && let Some(stage) = task.stages.iter().find(|s| s.id == stage_id)
     {
         let stage_color = theme.stage_pair(stage.stage_key).text;
-        let state_label = stage.state().label();
-        let span_days = stage.active_workdays(today, calendar, task.project_id);
-        let date_range: SharedString = match (stage.started_date(), stage.completed_date()) {
-            (Some(s), Some(e)) => format!(
-                "{} → {} ({span_days}天)",
-                s.format_short(),
-                e.format_short()
-            )
-            .into(),
-            (Some(s), None) => format!("{} → 进行中 ({span_days}天)", s.format_short()).into(),
-            _ => "未开始".into(),
+        let active_days = stage.active_workdays(today, calendar, task.project_id);
+        let range = match (stage.started_date(), stage.completed_date()) {
+            (Some(s), Some(e)) => format!("{} → {}", s.format_short(), e.format_short()),
+            (Some(s), None) => format!("{} 起进行中", s.format_short()),
+            _ => "未开始".to_string(),
         };
-        let (stage_owner, stage_owner_color) = format_stage_owner(stage);
-        let stage_note = stage.note.clone().filter(|n| !n.trim().is_empty());
-
-        let focus_box = div()
-            .p_2p5()
-            .rounded(px(8.0))
-            .bg(stage_color.opacity(0.08))
-            .border_1()
-            .border_color(stage_color.opacity(0.24))
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().size(px(8.0)).rounded_full().bg(stage_color))
-                            .child(
-                                div()
-                                    .text_size(theme.font_px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(format!("{}阶段", stage.stage_key.label())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.0))
-                            .bg(stage_color.opacity(0.16))
-                            .text_size(theme.font_px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(stage_color)
-                            .child(state_label),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(render_detail_field(
-                        "阶段负责人",
-                        stage_owner,
-                        stage_owner_color,
-                        theme,
-                    )))
-                    .child(div().flex_1().min_w_0().child(render_detail_field(
-                        "阶段周期",
-                        date_range,
-                        theme.text_primary,
-                        theme,
-                    ))),
-            )
-            .when_some(stage_note, |el, note| {
-                el.child(render_detail_field(
-                    "阶段备注",
-                    note.into(),
-                    theme.text_secondary,
-                    theme,
-                ))
-            });
-        Some(focus_box)
-    } else {
-        None
-    };
-
-    // Full Task Detail section (always shown below any hovered region focus block).
-    let color_idx = usize::try_from(task.id.as_i64().rem_euclid(6)).unwrap_or(0);
-    let accent: Hsla = theme.gantt_bar_color(color_idx);
-    let priority_color = theme.priority_pair(task.priority).text;
-    let status_color = theme.task_stage_pair(task).text;
-    let stage_label: SharedString = task.stage_display_label().into();
-    let assignees: SharedString = if task.assignees.is_empty() {
-        "未分配".into()
-    } else {
-        format_assignees(&task.assignees).into()
-    };
-    let remarks: SharedString = if task.description.trim().is_empty() {
-        "无".into()
-    } else {
-        markdown_cache.get_or_parse_preview(
-            crate::markdown::MarkdownEntityKey::Task(task.id),
-            &task.description,
-        )
-    };
-    let (release_text, release_color): (SharedString, Hsla) = if let Some(rel) = release {
-        if rel.released {
-            let text = match rel.release_date {
-                Some(d) => format!("{} · {} 已上线", rel.version, d.format_short()),
-                None => format!("{} · 已上线", rel.version),
-            };
-            (text.into(), theme.success_text)
-        } else if let Some(overdue) = task.release_overdue_days(rel.release_date) {
-            let date_part = rel
-                .release_date
-                .map_or_else(String::new, |d| format!(" · 预计 {}", d.format_iso()));
-            (
-                format!("{}{date_part}（排期晚于里程碑 {overdue} 天）", rel.version).into(),
-                theme.danger,
-            )
-        } else if task.status != flux_core::TaskStatus::Done
-            && rel.release_date.is_some_and(|d| {
-                let days = today.days_between(d);
-                (0..=EXPECTED_NEAR_DAYS).contains(&days)
-            })
-        {
-            let date_part = rel
-                .release_date
-                .map_or_else(String::new, |d| format!(" · 预计 {}", d.format_iso()));
-            (
-                format!("{}{date_part}（临近里程碑）", rel.version).into(),
-                theme.warning.text,
-            )
+        let owner = if !stage.assignees.is_empty() {
+            format_assignees(&stage.assignees)
+        } else if !task.assignees.is_empty() {
+            format_assignees(&task.assignees)
         } else {
-            let date_part = rel.release_date.map_or_else(
-                || " · 日期待定".to_string(),
-                |d| format!(" · 预计 {}", d.format_iso()),
-            );
-            (
-                format!("{}{date_part}", rel.version).into(),
-                theme.text_primary,
-            )
-        }
-    } else {
-        ("未分配".into(), theme.text_muted)
-    };
-    let note = task
-        .stages
-        .iter()
-        .rev()
-        .find_map(|stage| stage.note.clone().filter(|text| !text.trim().is_empty()));
-
-    let day_scope = WorkScope::task(task.project_id, task.id);
-    let day_kind = calendar.day_kind(hovered_date, day_scope);
-    let event_names: Vec<String> = calendar
-        .event_spans_in(hovered_date, hovered_date, day_scope)
-        .into_iter()
-        .map(|span| span.name)
-        .collect();
-    let day_annotation_spec = match &day_kind {
-        DayKind::Workday => {
-            if event_names.is_empty() {
-                None
-            } else {
-                Some((
-                    "日程",
-                    "仅展示 · 不影响排期",
-                    theme.calendar_event,
-                    Some(event_names.join("、")),
-                    false,
-                ))
-            }
-        }
-        DayKind::Weekend => Some(("周末", "休息 · 不计入排期", theme.priority_p2, None, true)),
-        DayKind::Holiday { name, .. } => Some((
-            "节假日",
-            "休息 · 不计入排期",
-            theme.holiday,
-            (!name.trim().is_empty()).then(|| name.trim().to_string()),
-            true,
-        )),
-        DayKind::ManualRest { name } => {
-            let trimmed = name.trim();
-            Some((
-                "休息日",
-                "休息 · 不计入排期",
-                theme.holiday,
-                (!trimmed.is_empty() && trimmed != "休息").then(|| trimmed.to_string()),
-                true,
-            ))
-        }
-        DayKind::MakeupWorkday { name, .. } => Some((
-            "调休补班",
-            "上班 · 计入排期",
-            theme.makeup,
-            (!name.trim().is_empty()).then(|| name.trim().to_string()),
-            true,
-        )),
-        DayKind::Overtime { name } => {
-            let trimmed = name.trim();
-            Some((
-                "加班",
-                "上班 · 计入排期",
-                theme.overtime,
-                (!trimmed.is_empty() && trimmed != "加班").then(|| trimmed.to_string()),
-                true,
-            ))
-        }
-    };
-    let day_annotation =
-        day_annotation_spec.map(|(kind_label, impact_label, pair, name, show_event_line)| {
-            div()
-                .px_2p5()
-                .py_2()
-                .rounded(px(8.0))
-                .bg(pair.fill.opacity(if theme.is_dark { 0.12 } else { 0.08 }))
-                .border_1()
-                .border_color(pair.fill.opacity(0.22))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .flex_shrink_0()
-                                        .bg(pair.fill),
-                                )
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_size(theme.font_px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pair.text)
-                                        .child(format!(
-                                            "{} · {}",
-                                            hovered_date.format_short(),
-                                            kind_label
-                                        )),
-                                )
-                                .when_some(name, |el, name| {
-                                    el.child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(theme.font_px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child(name),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_size(theme.font_px(10.5))
-                                .text_color(theme.text_muted)
-                                .child(impact_label),
-                        ),
-                )
-                .when(show_event_line && !event_names.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .pl(px(15.0))
-                            .text_size(theme.font_px(11.0))
-                            .text_color(theme.text_secondary)
-                            .child(format!("日程 · {}", event_names.join("、"))),
-                    )
-                })
-        });
-
-    let mut card = div()
-        .w(px(336.0))
-        .p_3()
-        .rounded(px(10.0))
-        .bg(theme.surface_elevated)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap_2p5()
-        .when_some(top_focus, gpui::ParentElement::child)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .size(px(9.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(accent),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme.font_px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .truncate()
-                        .child(task.title.clone()),
-                )
-                .child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .flex_shrink_0()
-                        .bg(theme.priority_badge_bg(task.priority))
-                        .text_size(theme.font_px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(priority_color)
-                        .child(task.priority.as_str()),
-                )
-                .child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .flex_shrink_0()
-                        .bg(status_color.opacity(0.14))
-                        .text_size(theme.font_px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_color)
-                        .child(stage_label),
-                ),
-        )
-        .when_some(day_annotation, gpui::ParentElement::child)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(div().flex_1().min_w_0().child(render_detail_field(
-                            "负责人",
-                            assignees,
-                            theme.text_primary,
-                            theme,
-                        )))
-                        .child(div().flex_1().min_w_0().child(render_detail_field(
-                            "备注",
-                            remarks,
-                            theme.text_primary,
-                            theme,
-                        ))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(
-                            div().flex_1().min_w_0().child(render_detail_field(
-                                "排期周期",
-                                match task.scheduled_dates() {
-                                    Some((start, end)) => format!(
-                                        "{} → {} ({}天)",
-                                        start.format_short(),
-                                        end.format_short(),
-                                        task.duration_workdays(calendar)
-                                    ),
-                                    None => "规划事项（未排期）".to_string(),
-                                }
-                                .into(),
-                                theme.text_primary,
-                                theme,
-                            )),
-                        )
-                        .child(div().flex_1().min_w_0().child(render_detail_field(
-                            "所属里程碑",
-                            release_text,
-                            release_color,
-                            theme,
-                        ))),
-                ),
-        );
-
-    if !task.links.is_empty() {
-        let shown = task.links.iter().take(4);
-        let rest = task.links.len().saturating_sub(4);
-        let mut pills = div().flex().flex_wrap().gap_1();
-        for link in shown {
-            pills = pills.child(
+            "未分配".to_string()
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
                 div()
-                    .h(px(20.0))
-                    .max_w(px(136.0))
-                    .px_1p5()
-                    .rounded(px(5.0))
-                    .bg(theme.surface_selected)
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
+                    .min_w_0()
                     .child(
-                        gpui::svg()
-                            .path("link.svg")
-                            .size(px(11.0))
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
                             .flex_shrink_0()
-                            .text_color(theme.accent_text),
+                            .bg(stage_color),
                     )
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .text_size(theme.font_px(11.0))
-                            .text_color(theme.text_secondary)
-                            .child(link.display_title()),
-                    ),
-            );
-        }
-        if rest > 0 {
-            pills = pills.child(
-                div()
-                    .h(px(20.0))
-                    .px_1p5()
-                    .rounded(px(5.0))
-                    .bg(theme.surface_selected)
-                    .flex()
-                    .items_center()
-                    .text_size(theme.font_px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(format!("+{rest}")),
-            );
-        }
-        card = card.child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(theme.font_px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_muted)
-                        .child("关联链接"),
-                )
-                .child(pills),
-        );
-    }
-
-    if !task.stages.is_empty() {
-        card = card.child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .child(render_stage_summary_section(
-                    task,
-                    calendar,
-                    today,
-                    cached_metrics,
-                    theme,
-                )),
-        );
-    }
-    if let Some(section) = render_expected_delivery_section(task, today, calendar, theme) {
-        card = card.child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .child(section),
-        );
-    }
-    if let Some(note) = note {
-        card = card.child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .child(render_detail_field(
-                    "阶段备注",
-                    note.into(),
-                    theme.text_primary,
-                    theme,
-                )),
-        );
-    }
-
-    deferred(
-        anchored()
-            .position(pos)
-            .snap_to_window_with_margin(px(12.0))
-            .child(card),
-    )
-    .with_priority(3)
-}
-
-pub(super) fn render_expected_delivery_section(
-    task: &Task,
-    today: CivilDate,
-    calendar: &WorkCalendar,
-    theme: Theme,
-) -> Option<Div> {
-    let stages: Vec<&flux_core::TaskStage> = task
-        .stages
-        .iter()
-        .filter(|stage| !stage.skipped && stage.planned_end.is_some())
-        .collect();
-    if stages.is_empty() {
-        return None;
-    }
-    let rows: Vec<Div> = stages
-        .into_iter()
-        .filter_map(|stage| {
-            let planned = stage.planned_end?;
-            let status = stage.expected_delivery_status(
-                today,
-                EXPECTED_NEAR_DAYS,
-                calendar,
-                task.project_id,
-            );
-            let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
-            let (status_color, _) = expected_status_color_and_glow(status, stage_color, theme);
-            let status_text =
-                expected_status_text(stage, today, calendar, task.project_id).unwrap_or_default();
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .text_size(theme.font_px(11.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(stage_color),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme.text_secondary)
-                                    .child(stage.stage_key.label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .text_color(theme.text_muted)
-                                    .child(planned.format_short()),
-                            )
-                            .child(div().text_color(status_color).child(status_text)),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(format!("{} · {range}", stage.stage_key.label())),
                     ),
             )
-        })
-        .collect();
-    Some(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
             .child(
                 div()
-                    .text_size(theme.font_px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(theme.font_px(10.5))
                     .text_color(theme.text_muted)
-                    .child("期望交付"),
+                    .child(format!("{active_days}天 · {owner}")),
             )
-            .children(rows),
-    )
-}
-
-#[allow(clippy::too_many_lines)]
-pub(super) fn render_stage_summary_section(
-    task: &Task,
-    calendar: &WorkCalendar,
-    today: CivilDate,
-    cached_metrics: Option<HoverCardTaskMetrics>,
-    theme: Theme,
-) -> Div {
-    let current_id = task.current_stage().map(|stage| stage.id);
-    let metrics =
-        cached_metrics.unwrap_or_else(|| compute_hover_card_metrics(task, today, calendar));
-    let total_days = metrics.total;
-    let total_wait_days = metrics.wait;
-    let overtime_days = metrics.overtime;
-    let dash = "—".to_string();
-    let mut rows: Vec<Div> = vec![
+    } else {
+        let schedule_text: SharedString = match task.scheduled_dates() {
+            Some((start, end)) => format!(
+                "{} → {} ({}天)",
+                start.format_short(),
+                end.format_short(),
+                task.duration_workdays(calendar)
+            )
+            .into(),
+            None => "规划事项".into(),
+        };
+        let schedule_color = if delay_info
+            .as_ref()
+            .is_some_and(|info| info.past_end_days.is_some())
+        {
+            theme.danger
+        } else {
+            theme.text_secondary
+        };
+        let right_text: SharedString = if let Some(rel) = release {
+            rel.version.clone().into()
+        } else if !task.assignees.is_empty() {
+            format_assignees(&task.assignees).into()
+        } else {
+            "未分配".into()
+        };
         div()
             .flex()
             .items_center()
-            .gap_1()
-            .h(px(16.0))
+            .justify_between()
+            .gap_2()
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
+                    .truncate()
                     .text_size(theme.font_px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_muted)
-                    .child("阶段"),
+                    .text_color(schedule_color)
+                    .child(schedule_text),
             )
-            .child(stage_table_cell(
-                "开始".into(),
-                38.0,
-                theme.text_muted,
-                false,
-                theme,
-            ))
-            .child(stage_table_cell(
-                "结束".into(),
-                48.0,
-                theme.text_muted,
-                false,
-                theme,
-            ))
-            .child(stage_table_cell(
-                "天数".into(),
-                36.0,
-                theme.text_muted,
-                false,
-                theme,
-            ))
-            .child(stage_table_cell(
-                "占比".into(),
-                38.0,
-                theme.text_muted,
-                true,
-                theme,
-            )),
-    ];
-    let mut ordered_stages: Vec<&flux_core::TaskStage> = task.stages.iter().collect();
-    ordered_stages.sort_by_key(|stage| stage.order_key());
-    for stage in ordered_stages {
-        let state = stage.state();
-        if matches!(state, StageState::Skipped) {
-            continue;
-        }
-        if matches!(state, StageState::NotStarted) && current_id != Some(stage.id) {
-            continue;
-        }
-        let color: Hsla = theme.stage_pair(stage.stage_key).text;
-        let active_days = stage_counted_active_days(stage, today, calendar, task.project_id);
-        let wait_days = stage_counted_wait_days(stage, today, calendar, task.project_id);
-        let active_pct = format_share_percent(active_days, total_days);
-        let wait_pct = format_share_percent(wait_days, total_days);
-        let started_text = stage
-            .started_date()
-            .map_or_else(|| dash.clone(), CivilDate::format_short);
-        let completed_text = stage
-            .completed_date()
-            .map_or_else(|| dash.clone(), CivilDate::format_short);
-        let (start_text, end_text, days_text, pct_text, end_color, label_color) =
-            if state == StageState::NotStarted {
-                (
-                    dash.clone(),
-                    dash.clone(),
-                    dash.clone(),
-                    dash.clone(),
-                    theme.text_muted,
-                    theme.text_primary,
-                )
-            } else if state == StageState::Waiting {
-                let days_text = if wait_days > 0 {
-                    format!("{wait_days}天")
-                } else {
-                    dash.clone()
-                };
-                (
-                    dash.clone(),
-                    "等待中".to_string(),
-                    days_text,
-                    wait_pct.unwrap_or_else(|| dash.clone()),
-                    theme.warning.text,
-                    theme.text_primary,
-                )
-            } else if state == StageState::InProgress {
-                (
-                    started_text,
-                    "进行中".to_string(),
-                    format!("{active_days}天"),
-                    active_pct.unwrap_or_else(|| dash.clone()),
-                    theme.text_secondary,
-                    theme.text_primary,
-                )
-            } else {
-                (
-                    started_text,
-                    completed_text,
-                    format!("{active_days}天"),
-                    active_pct.unwrap_or_else(|| dash.clone()),
-                    theme.text_muted,
-                    theme.text_primary,
-                )
-            };
-        rows.push(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .h(px(19.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(div().size(px(7.0)).rounded_full().flex_shrink_0().bg(color))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(theme.font_px(11.0))
-                                .text_color(label_color)
-                                .child(if stage.assignees.is_empty() {
-                                    SharedString::from(stage.stage_key.label())
-                                } else {
-                                    format!(
-                                        "{} · {}",
-                                        stage.stage_key.label(),
-                                        format_assignees(&stage.assignees)
-                                    )
-                                    .into()
-                                }),
-                        ),
-                )
-                .child(stage_table_cell(
-                    start_text,
-                    38.0,
-                    theme.text_muted,
-                    false,
-                    theme,
-                ))
-                .child(stage_table_cell(end_text, 48.0, end_color, false, theme))
-                .child(stage_table_cell(
-                    days_text,
-                    36.0,
-                    theme.text_muted,
-                    false,
-                    theme,
-                ))
-                .child(stage_table_cell(
-                    pct_text,
-                    38.0,
-                    theme.text_secondary,
-                    true,
-                    theme,
-                )),
-        );
-    }
-    if total_wait_days > 0 {
-        let wait_pct =
-            format_share_percent(total_wait_days, total_days).unwrap_or_else(|| "0%".into());
-        rows.push(
-            div()
-                .mt_1()
-                .pt_1()
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .flex()
-                .items_center()
-                .gap_1()
-                .h(px(19.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .size(px(7.0))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(theme.text_muted.opacity(0.55)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(theme.font_px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_secondary)
-                                .child("等待合计"),
-                        ),
-                )
-                .child(stage_table_cell(
-                    dash.clone(),
-                    38.0,
-                    theme.text_muted,
-                    false,
-                    theme,
-                ))
-                .child(stage_table_cell(
-                    dash.clone(),
-                    48.0,
-                    theme.text_muted,
-                    false,
-                    theme,
-                ))
-                .child(stage_table_cell(
-                    format!("{total_wait_days}天"),
-                    36.0,
-                    theme.text_secondary,
-                    false,
-                    theme,
-                ))
-                .child(stage_table_cell(
-                    wait_pct,
-                    38.0,
-                    theme.text_secondary,
-                    true,
-                    theme,
-                )),
-        );
-    }
-    if overtime_days > 0 {
-        let overtime_pct =
-            format_share_percent(overtime_days, total_days).unwrap_or_else(|| "0%".into());
-        rows.push(
-            div()
-                .mt_1()
-                .pt_1()
-                .border_t_1()
-                .border_color(theme.grid_line)
-                .flex()
-                .items_center()
-                .gap_1()
-                .h(px(19.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .size(px(7.0))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(theme.overtime.fill),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(theme.font_px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.overtime.text)
-                                .child("加班合计"),
-                        ),
-                )
-                .child(stage_table_cell(
-                    dash.clone(),
-                    38.0,
-                    theme.text_muted,
-                    false,
-                    theme,
-                ))
-                .child(stage_table_cell(
-                    dash.clone(),
-                    48.0,
-                    theme.text_muted,
-                    false,
-                    theme,
-                ))
-                .child(stage_table_cell(
-                    format!("{overtime_days}天"),
-                    36.0,
-                    theme.overtime.text,
-                    false,
-                    theme,
-                ))
-                .child(stage_table_cell(
-                    overtime_pct,
-                    38.0,
-                    theme.text_secondary,
-                    true,
-                    theme,
-                )),
-        );
-    }
-    div()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(96.0))
+                    .truncate()
+                    .text_size(theme.font_px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(right_text),
+            )
+    };
+
+    let card = div()
+        .w(px(HUD_WIDTH))
+        .px_2p5()
+        .py_2()
+        .rounded(px(9.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_md()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap_1p5()
         .child(
             div()
                 .flex()
@@ -1290,168 +377,179 @@ pub(super) fn render_stage_summary_section(
                 .gap_2()
                 .child(
                     div()
-                        .text_size(theme.font_px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(theme.font_px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
-                        .child("交付阶段"),
+                        .child(hovered_date.format_iso()),
                 )
-                .when(total_days > 0, |el| {
+                .when_some(day_tag, |el, (tag, color)| {
                     el.child(
                         div()
-                            .text_size(theme.font_px(11.0))
-                            .text_color(theme.text_muted)
-                            .child(format!("合计 {total_days}天")),
+                            .text_size(theme.font_px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(tag),
                     )
                 }),
         )
-        .children(rows)
-}
-
-pub(super) fn stage_table_cell(
-    value: String,
-    width: f32,
-    color: Hsla,
-    align_right: bool,
-    theme: Theme,
-) -> Div {
-    let cell = div()
-        .w(px(width))
-        .flex_shrink_0()
-        .flex()
-        .whitespace_nowrap()
-        .text_size(theme.font_px(11.0))
-        .text_color(color);
-    let cell = if align_right {
-        cell.justify_end()
-    } else {
-        cell
-    };
-    cell.child(value)
-}
-
-pub(super) fn task_overtime_days(task: &Task, today: CivilDate, calendar: &WorkCalendar) -> i64 {
-    let scope = WorkScope::task(task.project_id, task.id);
-    let mut days = std::collections::BTreeSet::new();
-    let mut ordered_stages: Vec<&flux_core::TaskStage> = task.stages.iter().collect();
-    ordered_stages.sort_by_key(|stage| stage.order_key());
-    for stage in ordered_stages {
-        if stage.skipped {
-            continue;
-        }
-        let Some(started) = stage.started_date() else {
-            continue;
-        };
-        let end = match stage.completed_date() {
-            Some(completed) => completed.max(started),
-            None => today.max(started),
-        };
-        let mut day = started;
-        while day <= end {
-            if matches!(calendar.day_kind(day, scope), DayKind::Overtime { .. }) {
-                days.insert(day.to_epoch_days());
-            }
-            day = day.add_days(1);
-        }
-    }
-    i64::try_from(days.len()).unwrap_or(0)
-}
-
-pub(super) fn task_recorded_total_days(
-    task: &Task,
-    today: CivilDate,
-    calendar: &WorkCalendar,
-) -> i64 {
-    task.stages
-        .iter()
-        .map(|stage| {
-            stage_counted_active_days(stage, today, calendar, task.project_id)
-                + stage_counted_wait_days(stage, today, calendar, task.project_id)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme.font_px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(task.title.clone()),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .py(px(1.0))
+                        .rounded(px(3.5))
+                        .flex_shrink_0()
+                        .bg(theme.priority_badge_bg(task.priority))
+                        .text_size(theme.font_px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(priority_color)
+                        .child(task.priority.as_str()),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .py(px(1.0))
+                        .rounded(px(3.5))
+                        .flex_shrink_0()
+                        .bg(status_color.opacity(0.14))
+                        .text_size(theme.font_px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(status_color)
+                        .child(stage_label),
+                ),
+        )
+        .child(micro_bar)
+        .when_some(delay_info.as_ref(), |el, info| {
+            let headline = if info.ready_to_ship_milestone_overdue {
+                info.release_overdue_days.map_or_else(
+                    || "里程碑已逾期".to_string(),
+                    |days| format!("里程碑已逾期 {days} 天"),
+                )
+            } else if let Some(days) = info.past_end_days {
+                format!("已延期 {days} 天")
+            } else if let Some(days) = info.overdue_stages.iter().map(|&(_, _, d)| d).max() {
+                format!("阶段逾期 {days} 个工作日")
+            } else {
+                "里程碑风险".to_string()
+            };
+            el.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.5))
+                    .bg(theme.danger.opacity(0.12))
+                    .border_1()
+                    .border_color(theme.danger.opacity(0.32))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .size(px(5.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(theme.danger),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme.font_px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger)
+                            .child(format!("{headline} · {}", info.tooltip_summary())),
+                    ),
+            )
         })
-        .sum()
+        .child(
+            div()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme.grid_line)
+                .child(focus_section),
+        );
+
+    let guide_top = (f32::from(cursor.y) - ROW_HEIGHT * 0.5).max(0.0);
+    deferred(
+        div()
+            .child(
+                anchored()
+                    .position(point(px(guide_x), px(guide_top)))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(ROW_HEIGHT))
+                            .bg(theme.accent.opacity(0.55)),
+                    ),
+            )
+            .child(
+                anchored()
+                    .position(hud_pos)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(card),
+            ),
+    )
+    .with_priority(1)
 }
 
-pub(super) fn stage_counted_active_days(
-    stage: &flux_core::TaskStage,
-    today: CivilDate,
-    calendar: &WorkCalendar,
-    project_id: ProjectId,
-) -> i64 {
-    if matches!(stage.state(), StageState::Done | StageState::InProgress) {
-        stage.active_workdays(today, calendar, project_id)
-    } else {
-        0
+fn render_micro_lifecycle_bar(task: &Task, theme: Theme) -> Div {
+    let stages: Vec<&flux_core::TaskStage> = task.stages.iter().filter(|s| !s.skipped).collect();
+    if stages.is_empty() {
+        let pct = f32::from(task.status.progress_percent()) / 100.0;
+        return div()
+            .w_full()
+            .h(px(3.0))
+            .rounded_full()
+            .bg(theme.grid_line)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h_full()
+                    .w(gpui::relative(pct))
+                    .bg(theme.task_stage_pair(task).fill),
+            );
     }
-}
-
-pub(super) fn stage_counted_wait_days(
-    stage: &flux_core::TaskStage,
-    today: CivilDate,
-    calendar: &WorkCalendar,
-    project_id: ProjectId,
-) -> i64 {
-    if matches!(
-        stage.state(),
-        StageState::Done | StageState::InProgress | StageState::Waiting
-    ) {
-        stage.wait_workdays(today, calendar, project_id).max(0)
-    } else {
-        0
+    let mut bar = div()
+        .w_full()
+        .h(px(3.0))
+        .rounded_full()
+        .overflow_hidden()
+        .flex()
+        .gap(px(1.5));
+    for stage in stages {
+        let color = match stage.state() {
+            StageState::Done => theme.stage_pair(stage.stage_key).fill.opacity(0.85),
+            StageState::InProgress => theme.stage_pair(stage.stage_key).fill,
+            StageState::Waiting if stage.stage_key == flux_core::StageKey::Release => {
+                theme.success.opacity(0.75)
+            }
+            StageState::Blocked => theme.danger,
+            StageState::Waiting => theme.warning.fill.opacity(0.8),
+            StageState::NotStarted | StageState::Skipped => theme.grid_line,
+        };
+        bar = bar.child(div().flex_1().h_full().rounded_full().bg(color));
     }
+    bar
 }
 
-pub(super) fn format_share_percent(days: i64, total: i64) -> Option<String> {
-    if days <= 0 || total <= 0 {
-        return None;
-    }
-    let rounded = days.saturating_mul(100).saturating_add(total / 2) / total;
-    Some(if rounded <= 0 {
-        "<1%".to_string()
-    } else {
-        format!("{rounded}%")
-    })
-}
-
-/// Cached per-task hover card statistics decoupled from cursor `(x, y)` coordinates
-/// so 1px mouse motion never re-runs the day-by-day overtime/wait scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HoverCardTaskMetrics {
-    pub(super) total: i64,
-    pub(super) wait: i64,
-    pub(super) overtime: i64,
-}
-
-#[derive(PartialEq)]
-struct HoverCardMetricsKey {
-    task_id: TaskId,
-    tasks_version: u64,
-    calendar: CalendarIdentity,
-    today: CivilDate,
-}
-
-fn compute_hover_card_metrics(
-    task: &Task,
-    today: CivilDate,
-    calendar: &WorkCalendar,
-) -> HoverCardTaskMetrics {
-    let total = task_recorded_total_days(task, today, calendar);
-    let wait: i64 = task
-        .stages
-        .iter()
-        .map(|stage| stage_counted_wait_days(stage, today, calendar, task.project_id))
-        .sum();
-    let overtime = task_overtime_days(task, today, calendar);
-    HoverCardTaskMetrics {
-        total,
-        wait,
-        overtime,
-    }
-}
-
-/// Independent GPUI entity rendering the timeline task hover card.
+/// Independent GPUI entity rendering the read-only timeline Scrubbing HUD.
 pub(crate) struct HoverCardView {
     workspace: WeakEntity<WorkspaceView>,
     last_key: Option<HoverCardKey>,
-    metrics_cache: Option<(HoverCardMetricsKey, HoverCardTaskMetrics)>,
     _subscription: Subscription,
 }
 
@@ -1546,7 +644,6 @@ impl HoverCardView {
         Self {
             workspace: workspace.downgrade(),
             last_key: None,
-            metrics_cache: None,
             _subscription: subscription,
         }
     }
@@ -1582,40 +679,26 @@ impl Render for HoverCardView {
                 .and_then(|(task_id, stage_id)| (task_id == task.id).then_some(stage_id));
             let today = CivilDate::today();
             let (timeline_start, _) = view.compute_timeline_window_at(today);
+            let day_width = view.day_width();
+            let origin_x = view.timeline_origin_x.get();
             let hovered_date = timeline_date_at_x(
-                view.timeline_origin_x.get(),
+                origin_x,
                 f32::from(view.hover_anchor.x),
                 timeline_start,
-                view.day_width(),
+                day_width,
             );
-            let release = task
-                .release_id
-                .and_then(|rid| view.project_releases.iter().find(|r| r.id == rid));
-            let metrics_key = HoverCardMetricsKey {
-                task_id: task.id,
-                tasks_version: view.tasks_version,
-                calendar: CalendarIdentity::new(&view.calendar),
-                today,
-            };
-            let metrics = match self.metrics_cache.as_ref() {
-                Some((cached_key, cached)) if *cached_key == metrics_key => *cached,
-                _ => {
-                    let computed = compute_hover_card_metrics(task, today, &view.calendar);
-                    self.metrics_cache = Some((metrics_key, computed));
-                    computed
-                }
-            };
+            let guide_x = origin_x
+                + (f32_from_i64(timeline_start.days_between(hovered_date)) + 0.5) * day_width;
             render_timeline_hover_card(
                 task,
-                release,
-                &view.markdown_cache,
+                &view.project_releases,
                 &view.calendar,
                 hovered_date,
+                guide_x,
                 view.hover_anchor,
                 hovered_stage,
                 hovered_wait,
                 hovered_expected,
-                Some(metrics),
                 today,
                 theme,
             )

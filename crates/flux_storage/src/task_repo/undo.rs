@@ -24,7 +24,11 @@ impl TaskRepository {
     /// Returns `Ok(true)` if the snapshot referenced a deleted release and had to
     /// gracefully fall back to `release_id = None`.
     pub fn restore_task_snapshot(&self, task: &Task) -> Result<bool, StorageError> {
-        self.db.with_transaction(|tx| write_task_snapshot(tx, task))
+        self.db.with_transaction(|tx| {
+            let fallback = write_task_snapshot(tx, task)?;
+            super::groups::prune_undersized_groups(tx, task.project_id)?;
+            Ok(fallback)
+        })
     }
 
     /// Applies batch-edited task fields and stage planned ends in one transaction.
@@ -33,8 +37,11 @@ impl TaskRepository {
         project_id: ProjectId,
         slices: &[TaskFieldSlice],
     ) -> Result<bool, StorageError> {
-        self.db
-            .with_transaction(|tx| write_batch_task_fields(tx, project_id, slices, false))
+        self.db.with_transaction(|tx| {
+            let fallback = write_batch_task_fields(tx, project_id, slices, false)?;
+            super::groups::prune_undersized_groups(tx, project_id)?;
+            Ok(fallback)
+        })
     }
 
     /// Restores batch-edited task fields and stage planned ends without triggering
@@ -44,8 +51,11 @@ impl TaskRepository {
         project_id: ProjectId,
         slices: &[TaskFieldSlice],
     ) -> Result<bool, StorageError> {
-        self.db
-            .with_transaction(|tx| write_batch_task_fields(tx, project_id, slices, true))
+        self.db.with_transaction(|tx| {
+            let fallback = write_batch_task_fields(tx, project_id, slices, true)?;
+            super::groups::prune_undersized_groups(tx, project_id)?;
+            Ok(fallback)
+        })
     }
 
     /// Restores soft-deleted tasks together with the group list, task slots,
@@ -95,6 +105,7 @@ impl TaskRepository {
                 }
                 crate::calendar_repo::write_override_row(tx, item)?;
             }
+            super::groups::prune_undersized_groups(tx, project_id)?;
             Ok(release_fallback_used)
         })
     }
@@ -140,6 +151,7 @@ impl TaskRepository {
                 upsert_group(tx, group)?;
             }
             apply_slots(tx, project_id, slots)?;
+            super::groups::prune_undersized_groups(tx, project_id)?;
             Ok(())
         })
     }
@@ -496,8 +508,8 @@ fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<bool,
     let mut stage_stmt = conn.prepare_cached(
         "INSERT INTO task_stages
             (id, task_id, stage_key, sort_order, planned_end, ready_at, started_at,
-             completed_at, skipped, wait_reason, note, assignees_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             completed_at, skipped, wait_reason, note, assignees_json, blocked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     for stage in &task.stages {
         let stage_assignees = serialize_string_list(&stage.assignees, "stage_assignees")?;
@@ -514,6 +526,7 @@ fn write_task_snapshot(conn: &rusqlite::Connection, task: &Task) -> Result<bool,
             stage.wait_reason,
             stage.note,
             stage_assignees,
+            i64::from(stage.blocked),
         ])?;
     }
     drop(stage_stmt);

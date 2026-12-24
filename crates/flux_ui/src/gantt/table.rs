@@ -451,23 +451,66 @@ pub(super) fn render_table_group_box(
                 this.open_group_context_menu(group_id, event.position, cx);
             }),
         )
-        .when_some(first_task_id, |el, target_tid| {
-            el.drag_over::<DraggedGroup>(move |style, _, _, _| {
-                style.border_t_2().border_color(group_color)
+        .when(cx.has_active_drag(), |el| {
+            el.when_some(first_task_id, |el, target_tid| {
+                let g_raw = u64::try_from(group_id.as_i64()).unwrap_or(0);
+                // Top 45%: full-width drop line places dragged tasks OUTSIDE above the group.
+                // Bottom 55%: indented group-colored line inserts dragged tasks INSIDE at the top.
+                el.child(
+                    div()
+                        .id(("group-drop-outside-above", g_raw))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(14.0))
+                        .drag_over::<DraggedGroup>(move |style, _, _, _| {
+                            style.border_t_2().border_color(theme.accent)
+                        })
+                        .drag_over::<DraggedTask>(move |style, _, _, _| {
+                            style.border_t_2().border_color(theme.accent)
+                        })
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                                this.reorder_group(dragged.group_id, target_tid, false, cx);
+                            }),
+                        )
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                                this.move_tasks_to_target_with_group(
+                                    &dragged.task_ids,
+                                    target_tid,
+                                    false,
+                                    crate::workspace::DropGroupPolicy::Ungroup,
+                                    cx,
+                                );
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("group-drop-inside-top", g_raw))
+                        .absolute()
+                        .bottom_0()
+                        .left(px(12.0))
+                        .right_0()
+                        .h(px(18.0))
+                        .drag_over::<DraggedTask>(move |style, _, _, _| {
+                            style.border_b_2().border_color(group_color)
+                        })
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                                this.move_tasks_to_target_with_group(
+                                    &dragged.task_ids,
+                                    target_tid,
+                                    false,
+                                    crate::workspace::DropGroupPolicy::Join(group_id),
+                                    cx,
+                                );
+                            }),
+                        ),
+                )
             })
-            .drag_over::<DraggedTask>(move |style, _, _, _| {
-                style.border_t_2().border_color(group_color)
-            })
-            .on_drop(
-                cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
-                    this.reorder_group(dragged.group_id, target_tid, false, cx);
-                }),
-            )
-            .on_drop(
-                cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
-                    this.move_tasks_to_target(&dragged.task_ids, target_tid, false, cx);
-                }),
-            )
         })
         .child(group_drag_handle)
         .child(if is_editing {
@@ -675,8 +718,14 @@ pub(super) fn render_task_table_row(
         }
     };
 
+    let today = flux_core::CivilDate::today();
+    let delay_info = super::task_delay_info(task, &view.project_releases, today, &view.calendar);
+    let is_past_end = delay_info
+        .as_ref()
+        .is_some_and(|info| info.past_end_days.is_some());
+
     let is_dragging = cx.has_active_drag();
-    let tier = task.lifecycle_tier(&view.project_releases, flux_core::CivilDate::today());
+    let tier = task.lifecycle_tier(&view.project_releases, today);
     let base_opacity = match tier {
         flux_core::TaskLifecycleTier::Active => 1.0,
         flux_core::TaskLifecycleTier::CoolingOff => 0.78,
@@ -753,6 +802,7 @@ pub(super) fn render_task_table_row(
                         widths[0],
                         title_text.clone(),
                         &task.links,
+                        delay_info.as_ref(),
                         drag_payload.clone(),
                         theme,
                         cx,
@@ -792,7 +842,7 @@ pub(super) fn render_task_table_row(
                             task_id,
                             field: DateField::EndDate,
                             selected_date: task.end_date(),
-                            is_danger: false,
+                            is_danger: is_past_end,
                             width: widths[6],
                             theme,
                         },
@@ -842,6 +892,7 @@ pub(super) fn render_task_table_row(
         )
         .when(is_dragging, |el| {
             let half_h = ROW_HEIGHT * 0.5;
+            let in_group_last_row = hide_bottom_border && task.group_id.is_some();
             el.child(
                 div()
                     .id(("task-drop-before", raw_id))
@@ -867,31 +918,85 @@ pub(super) fn render_task_table_row(
                         }),
                     ),
             )
-            .child(
-                div()
-                    .id(("task-drop-after", raw_id))
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(half_h))
-                    .drag_over::<DraggedTask>(move |style, _, _, _| {
-                        style.border_b_2().border_color(theme.accent)
-                    })
-                    .drag_over::<DraggedGroup>(move |style, _, _, _| {
-                        style.border_b_2().border_color(theme.accent)
-                    })
-                    .on_drop(
-                        cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
-                            this.move_tasks_to_target(&dragged.task_ids, task_id, true, cx);
-                        }),
-                    )
-                    .on_drop(
-                        cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
-                            this.reorder_group(dragged.group_id, task_id, true, cx);
-                        }),
-                    ),
-            )
+            .when(in_group_last_row, |el| {
+                // Split the bottom half of the last grouped row into an indented
+                // inner-bottom zone and a full-bleed outer-below exit zone.
+                el.child(
+                    div()
+                        .id(("task-drop-inside-bottom", raw_id))
+                        .absolute()
+                        .bottom(px(10.0))
+                        .left(px(12.0))
+                        .right_0()
+                        .h(px(10.0))
+                        .drag_over::<DraggedTask>(move |style, _, _, _| {
+                            style.border_b_2().border_color(theme.accent)
+                        })
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                                this.move_tasks_to_target(&dragged.task_ids, task_id, true, cx);
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("task-drop-outside-below", raw_id))
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(10.0))
+                        .drag_over::<DraggedTask>(move |style, _, _, _| {
+                            style.border_b_2().border_color(theme.accent)
+                        })
+                        .drag_over::<DraggedGroup>(move |style, _, _, _| {
+                            style.border_b_2().border_color(theme.accent)
+                        })
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                                this.move_tasks_to_target_with_group(
+                                    &dragged.task_ids,
+                                    task_id,
+                                    true,
+                                    crate::workspace::DropGroupPolicy::Ungroup,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                                this.reorder_group(dragged.group_id, task_id, true, cx);
+                            }),
+                        ),
+                )
+            })
+            .when(!in_group_last_row, |el| {
+                el.child(
+                    div()
+                        .id(("task-drop-after", raw_id))
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(half_h))
+                        .drag_over::<DraggedTask>(move |style, _, _, _| {
+                            style.border_b_2().border_color(theme.accent)
+                        })
+                        .drag_over::<DraggedGroup>(move |style, _, _, _| {
+                            style.border_b_2().border_color(theme.accent)
+                        })
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedTask, _window, cx| {
+                                this.move_tasks_to_target(&dragged.task_ids, task_id, true, cx);
+                            }),
+                        )
+                        .on_drop(
+                            cx.listener(move |this, dragged: &DraggedGroup, _window, cx| {
+                                this.reorder_group(dragged.group_id, task_id, true, cx);
+                            }),
+                        ),
+                )
+            })
         })
 }
 
@@ -902,6 +1007,7 @@ pub(super) fn render_title_cell_with_drag_handle(
     width: f32,
     display_text: SharedString,
     links: &[TaskLink],
+    delay_info: Option<&super::TaskDelayInfo>,
     drag_payload: DraggedTask,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
@@ -921,6 +1027,7 @@ pub(super) fn render_title_cell_with_drag_handle(
         width,
         display_text,
         links,
+        delay_info,
         active_input,
         theme,
         cx,
@@ -987,6 +1094,7 @@ fn render_title_content(
     width: f32,
     display_text: SharedString,
     links: &[TaskLink],
+    delay_info: Option<&super::TaskDelayInfo>,
     active_input: Option<Entity<TextInput>>,
     theme: Theme,
     cx: &mut Context<'_, WorkspaceView>,
@@ -1057,8 +1165,42 @@ fn render_title_content(
                         theme,
                         cx,
                     ))
+                })
+                .when_some(delay_info, |el, info| {
+                    el.child(render_title_delay_badge(raw_id, info, theme))
                 }),
         )
+}
+
+fn render_title_delay_badge(
+    raw_id: u64,
+    info: &super::TaskDelayInfo,
+    theme: Theme,
+) -> Stateful<Div> {
+    let tooltip_text: SharedString = info.tooltip_summary().into();
+    let label = info
+        .headline_days()
+        .map_or_else(|| "!".to_string(), |days| format!("{days}d"));
+    div()
+        .id(("task-delay-badge", raw_id))
+        .flex_shrink_0()
+        .h(px(16.0))
+        .min_w(px(24.0))
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .bg(theme.danger.opacity(0.88))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(theme.font_px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.on_accent)
+        .whitespace_nowrap()
+        .tooltip(move |_window, cx| {
+            let text = tooltip_text.clone();
+            cx.new(|_| LinkBadgeTooltip { text, theme }).into()
+        })
+        .child(label)
 }
 
 struct LinkBadgeTooltip {
@@ -1316,7 +1458,7 @@ pub(super) fn render_task_links_popover(
                                         );
                                     }),
                                 )
-                                .child("+ 管理 / 添加单据…"),
+                                .child("+ 管理 / 添加链接…"),
                         ),
                 ),
         )
@@ -1591,6 +1733,11 @@ pub(super) fn render_stage_dropdown_cell(
         flux_core::TaskLifecycle::WaitingForStage(_) => {
             (theme.surface, color.opacity(0.60), Some("○"))
         }
+        flux_core::TaskLifecycle::Blocked(_) => (
+            theme.danger.opacity(0.14),
+            theme.danger.opacity(0.55),
+            Some("⊗"),
+        ),
         flux_core::TaskLifecycle::ActiveStage(_) => (
             theme.opaque_tint_on_light(color, 0.10, 0.15),
             color.opacity(0.28),

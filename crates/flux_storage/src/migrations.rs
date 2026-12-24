@@ -46,6 +46,8 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "migrations/023_fix_task_triggers_and_backfill.sql"
         )),
+        M::up(include_str!("migrations/024_release_links.sql")),
+        M::up(include_str!("migrations/025_stage_blocked.sql")),
     ])
 }
 

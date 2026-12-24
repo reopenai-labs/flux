@@ -1006,6 +1006,8 @@ mod tests {
                 release_date: Some(today.add_days(-40)),
                 released: true,
                 notes: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
             },
             ProjectRelease {
                 id: ProjectReleaseId(2),
@@ -1014,6 +1016,8 @@ mod tests {
                 release_date: Some(today.add_days(10)),
                 released: false,
                 notes: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
             },
         ];
         let active_task = make(1, -2, 5, TaskStatus::InProgress, Some(2));
@@ -1127,6 +1131,8 @@ mod tests {
                 release_date: Some(today.add_days(-40)),
                 released: true,
                 notes: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
             },
             ProjectRelease {
                 id: ProjectReleaseId(2),
@@ -1135,6 +1141,8 @@ mod tests {
                 release_date: Some(today.add_days(-12)),
                 released: true,
                 notes: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
             },
             ProjectRelease {
                 id: ProjectReleaseId(3),
@@ -1143,6 +1151,8 @@ mod tests {
                 release_date: Some(today.add_days(10)),
                 released: false,
                 notes: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
             },
         ];
         let active_task = make(1, -2, 5, TaskStatus::InProgress, Some(3));

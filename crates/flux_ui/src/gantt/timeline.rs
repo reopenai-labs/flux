@@ -1068,10 +1068,10 @@ pub(super) fn render_timeline_row(
     });
     let color_idx = usize::try_from(task_id.as_i64().rem_euclid(6)).unwrap_or(0);
     let bar_color: Hsla = theme.gantt_bar_color(color_idx);
-    let has_pipeline_segments_raw = task
-        .stages
-        .iter()
-        .any(|stage| stage.started_date().is_some() || stage.ready_date().is_some());
+    let has_pipeline_segments_raw = task.stages.iter().any(|stage| {
+        stage.started_date().is_some()
+            || (stage.stage_key != flux_core::StageKey::Release && stage.ready_date().is_some())
+    });
     let can_drag_bar = task.status != flux_core::TaskStatus::Done && !has_pipeline_segments_raw;
     let drag_preview = view
         .bar_drag()
@@ -1100,19 +1100,14 @@ pub(super) fn render_timeline_row(
     };
     let effective_task = preview_task_owned.as_ref().unwrap_or(task);
 
-    let has_pipeline_segments = effective_task
-        .stages
-        .iter()
-        .any(|stage| stage.started_date().is_some() || stage.ready_date().is_some());
+    let has_pipeline_segments = effective_task.stages.iter().any(|stage| {
+        stage.started_date().is_some()
+            || (stage.stage_key != flux_core::StageKey::Release && stage.ready_date().is_some())
+    });
     let track_color = theme.gantt_bar_track(bar_color, has_pipeline_segments);
     let bar_border_color = theme.gantt_bar_border(bar_color, has_pipeline_segments);
-    let bound_release = effective_task.release_id.and_then(|release_id| {
-        view.project_releases
-            .iter()
-            .find(|release| release.id == release_id)
-    });
     let (bar_start_date, bar_end_date) = if has_pipeline_segments {
-        compute_pipeline_bar_bounds(effective_task, today, bound_release)
+        compute_pipeline_bar_bounds(effective_task, today)
     } else {
         effective_task
             .scheduled_dates()
@@ -1121,10 +1116,21 @@ pub(super) fn render_timeline_row(
 
     let start_offset = timeline_start.days_between(bar_start_date);
     let duration = bar_start_date.days_between(bar_end_date) + 1;
+    let compact_ribbon = has_pipeline_segments && day_width < 12.0;
     // The capsule extends 5px beyond the date range on both sides so its inner
     // blocks keep a symmetric gap from the border and the left accent rail.
-    let bar_left = f32_from_i64(start_offset) * day_width - GANTT_BAR_PADDING_X;
-    let bar_width = (f32_from_i64(duration) * day_width + GANTT_BAR_PADDING_X * 2.0).max(20.0);
+    // In compact month-view ribbon LOD, segments stitch seamlessly edge-to-edge.
+    let bar_pad_x = if compact_ribbon {
+        0.0
+    } else {
+        GANTT_BAR_PADDING_X
+    };
+    let bar_left = f32_from_i64(start_offset) * day_width - bar_pad_x;
+    let bar_width = (f32_from_i64(duration) * day_width + bar_pad_x * 2.0).max(if compact_ribbon {
+        6.0
+    } else {
+        20.0
+    });
     let fill_width = bar_width * (f32::from(task.status.progress_percent()) / 100.0);
 
     let bar_label: SharedString = view
@@ -1148,7 +1154,6 @@ pub(super) fn render_timeline_row(
             bar_start_date,
             bar_left,
             visible_left,
-            bound_release,
             cx,
         )
     } else {
@@ -1183,6 +1188,12 @@ pub(super) fn render_timeline_row(
 
     let inline_bar_label = !has_pipeline_segments && bar_width >= 88.0;
     let show_outside_title = has_pipeline_segments || !inline_bar_label;
+    let delay_info = super::task_delay_info(
+        effective_task,
+        &view.project_releases,
+        today,
+        &view.calendar,
+    );
     let timeline_end =
         timeline_start.add_days(i64::try_from(total_days.saturating_sub(1)).unwrap_or(0));
     let task_override_items: &[usize] = task_overrides.get(&task_id).map_or(&[][..], Vec::as_slice);
@@ -1284,14 +1295,15 @@ pub(super) fn render_timeline_row(
             div()
                 .id(("gantt-bar", raw_id))
                 .absolute()
-                .top(px(7.0))
+                .top(px(if compact_ribbon { 11.0 } else { 7.0 }))
                 .left(px(bar_left))
                 .w(px(bar_width))
-                .h(px(26.0))
-                .rounded(px(6.0))
+                .h(px(if compact_ribbon { 18.0 } else { 26.0 }))
+                .rounded(px(if compact_ribbon { 4.0 } else { 6.0 }))
                 .bg(track_color)
-                .border_1()
-                .border_color(bar_border_color)
+                .when(!compact_ribbon, |el| {
+                    el.border_1().border_color(bar_border_color)
+                })
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, is_hovered: &bool, window, cx| {
@@ -1419,38 +1431,70 @@ pub(super) fn render_timeline_row(
                     })
                 })
                 .when(has_pipeline_segments, |el| {
-                    el.children(fills).child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w(px(3.5))
-                            .h_full()
-                            .bg(bar_color),
-                    )
+                    el.children(fills).when(!compact_ribbon, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(px(3.5))
+                                .h_full()
+                                .bg(bar_color),
+                        )
+                    })
                 }),
         )
-        .when(show_outside_title && bar_drag_preview.is_none(), |el| {
-            let title_left = bar_left + bar_width + 8.0;
-            el.child(
-                div()
-                    .absolute()
-                    .top(px(11.0))
-                    .left(px(title_left))
-                    .h(px(18.0))
-                    .max_w(px(180.0))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(theme.font_px(12.0))
-                            .text_color(theme.text_secondary)
-                            .truncate()
-                            .child(task.title.clone()),
-                    ),
-            )
-        })
+        .when(
+            (show_outside_title || delay_info.is_some()) && bar_drag_preview.is_none(),
+            |el| {
+                let trailing_left = bar_left + bar_width + 8.0;
+                let delay_pill_text = delay_info.as_ref().map(|info| {
+                    info.headline_days()
+                        .map_or_else(|| "延期风险".to_string(), |days| format!("逾期 {days}d"))
+                });
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(11.0))
+                        .left(px(trailing_left))
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(delay_pill_text, |row, pill_text| {
+                            row.child(
+                                div()
+                                    .h(px(18.0))
+                                    .px_1p5()
+                                    .rounded(px(4.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .bg(theme.danger.opacity(0.16))
+                                    .border_1()
+                                    .border_color(theme.danger.opacity(0.45))
+                                    .text_size(theme.font_px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.danger)
+                                    .whitespace_nowrap()
+                                    .child(pill_text),
+                            )
+                        })
+                        .when(show_outside_title, |row| {
+                            row.child(
+                                div()
+                                    .max_w(px(180.0))
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(theme.font_px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .truncate()
+                                    .child(task.title.clone()),
+                            )
+                        }),
+                )
+            },
+        )
         .when_some(bar_drag_preview, |el, label| {
             el.child(
                 div()

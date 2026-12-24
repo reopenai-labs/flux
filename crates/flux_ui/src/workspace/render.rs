@@ -1513,9 +1513,10 @@ mod tests {
         visual.simulate_keystrokes("down");
         visual.simulate_keystrokes("down");
         visual.simulate_keystrokes("down");
+        visual.simulate_keystrokes("down");
         visual.update(|_window, cx| {
             root.update(cx, |view, _cx| {
-                assert_eq!(view.stage_popover_state.focus_index, 3);
+                assert_eq!(view.stage_popover_state.focus_index, 4);
                 assert!(view.stage_popover_state.keyboard_jump_start);
             });
         });

@@ -656,6 +656,12 @@ pub(crate) enum StagePopoverAction {
     MarkWaiting {
         stage_id: StageId,
     },
+    MarkBlocked {
+        stage_id: StageId,
+    },
+    ClearBlocked {
+        stage_id: StageId,
+    },
     Complete {
         stage_id: StageId,
     },
@@ -692,6 +698,8 @@ impl StagePopoverAction {
                 | Self::BindRelease
                 | Self::Start { .. }
                 | Self::MarkWaiting { .. }
+                | Self::MarkBlocked { .. }
+                | Self::ClearBlocked { .. }
                 | Self::EditWaitInfo { .. }
                 | Self::Complete { .. }
                 | Self::CompleteAndStart { .. }
@@ -813,6 +821,15 @@ impl StageWriteJob {
 }
 
 /// Root workspace view combining the left project sidebar and right spreadsheet-Gantt chart.
+pub(crate) struct ReleaseLinkEditState {
+    pub release_id: ProjectReleaseId,
+    pub edit_index: Option<usize>,
+    pub title_input: Entity<TextInput>,
+    pub url_input: Entity<TextInput>,
+    pub error: Option<String>,
+    pub _subscriptions: Vec<Subscription>,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceView {
     pub(crate) project_repo: ProjectRepository,
@@ -945,6 +962,10 @@ pub struct WorkspaceView {
     pub(crate) retained_history_revision: u64,
     /// Last integer day window `(view_start, view_end)` used to compute historical visibility.
     pub(crate) cached_history_view_range: Option<(CivilDate, CivilDate)>,
+    /// History expansion lock `(floor_date, zoom_view_start)` set on zoom-scale changes
+    /// so widening the viewport (Day -> Week/Month) does not auto-expand historical tasks
+    /// until the user actively scrolls left past `zoom_view_start`.
+    pub(crate) history_zoom_lock: Option<(CivilDate, CivilDate)>,
     /// Cached release-grouped viewport partition to avoid per-frame sorting during 120Hz scrolling.
     pub(crate) history_partition_cache:
         std::cell::RefCell<Option<crate::gantt::CachedViewportPartition>>,
@@ -970,6 +991,9 @@ pub struct WorkspaceView {
     pub(crate) inspector_release_rename: Option<ReleaseRenameState>,
     pub(crate) inspector_release_notes_edit: Option<ReleaseNotesEditState>,
     pub(crate) inspector_released_expanded: bool,
+    pub(crate) inspector_release_search_input: Entity<TextInput>,
+    pub(crate) inspector_released_toggled_months: HashSet<String>,
+    pub(crate) inspector_release_link_edit: Option<ReleaseLinkEditState>,
     pub(crate) inspector_highlighted_release_id: Option<ProjectReleaseId>,
     pub(crate) inspector_group_name_input: Entity<TextInput>,
     pub(crate) inspector_link_title_input: Entity<TextInput>,
@@ -1039,6 +1063,7 @@ impl ViewActions {
 mod calendar;
 mod dialogs;
 mod groups;
+pub(crate) use groups::DropGroupPolicy;
 mod keyboard;
 mod lifecycle;
 mod overlay_state;

@@ -63,6 +63,7 @@ pub(crate) enum Block {
 pub(crate) struct CachedMarkdown {
     pub(crate) blocks: Vec<Block>,
     pub(crate) first_line: SharedString,
+    #[allow(dead_code)]
     pub(crate) preview: SharedString,
 }
 
@@ -146,6 +147,7 @@ impl MarkdownCache {
         doc
     }
 
+    #[allow(dead_code)]
     pub(crate) fn get_or_parse_preview(
         &self,
         entity: MarkdownEntityKey,

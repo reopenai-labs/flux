@@ -707,6 +707,7 @@ pub(super) fn render_task_context_menu(
         task.and_then(|t| t.stages.iter().find(|s| s.id == sid))
             .map(|s| (s.id, s.stage_key.label()))
     });
+    let today = CivilDate::today();
     let wait_targets: Vec<(flux_core::StageId, &'static str)> = if !menu.from_timeline {
         Vec::new()
     } else if let Some(wait_sid) = menu.clicked_wait_stage_id {
@@ -714,17 +715,29 @@ pub(super) fn render_task_context_menu(
             .map_or_default(|s| vec![(s.id, s.stage_key.label())])
     } else if let Some(stage_sid) = menu.clicked_stage_id {
         task.and_then(|t| t.stages.iter().find(|s| s.id == stage_sid))
-            .filter(|s| s.ready_date().is_some())
+            .filter(|s| has_real_wait(s, today))
             .map_or_default(|s| vec![(s.id, s.stage_key.label())])
     } else {
+        task.filter(|t| t.status != flux_core::TaskStatus::Done)
+            .map_or_default(|t| {
+                t.stages
+                    .iter()
+                    .rev()
+                    .filter(|s| has_real_wait(s, today))
+                    .map(|s| (s.id, s.stage_key.label()))
+                    .collect()
+            })
+    };
+    let planned_on_date: Vec<(flux_core::StageId, &'static str)> = if menu.from_timeline {
         task.map_or_default(|t| {
             t.stages
                 .iter()
-                .rev()
-                .filter(|s| !s.skipped && s.ready_date().is_some())
+                .filter(|s| !s.skipped && s.planned_end == Some(date))
                 .map(|s| (s.id, s.stage_key.label()))
                 .collect()
         })
+    } else {
+        Vec::new()
     };
 
     let override_section = menu.from_timeline.then(|| {
@@ -735,7 +748,10 @@ pub(super) fn render_task_context_menu(
         render_override_menu_rows(view, project_id, task_id, date, theme, cx)
     });
     let mut panel = div()
+        .id("task-context-menu-panel")
         .w(px(if menu.from_timeline { 268.0 } else { 204.0 }))
+        .max_h(px(480.0))
+        .overflow_y_scroll()
         .p_1()
         .rounded(px(10.0))
         .bg(theme.surface_elevated)
@@ -812,19 +828,39 @@ pub(super) fn render_task_context_menu(
         ));
     }
 
-    panel = panel
-        .when(menu.from_timeline, |el| {
-            el.child(context_menu_action(
-                "ctx-set-delivery",
-                "设置本日期望交付…".into(),
-                theme.text_primary,
+    if menu.from_timeline {
+        for (idx, (stage_id, stage_label)) in planned_on_date.iter().copied().enumerate() {
+            panel = panel.child(context_menu_action(
+                ("ctx-clear-delivery", idx),
+                format!("删除「{stage_label}」本日期望交付").into(),
+                theme.danger,
                 theme,
                 cx,
                 move |this, _window, cx| {
-                    this.open_date_cell_menu(task_id, date, position, cx);
+                    this.set_stage_planned_end(task_id, stage_id, None, cx);
+                    this.clear_all_popovers();
+                    cx.notify();
                 },
-            ))
-        })
+            ));
+        }
+        let delivery_label: SharedString = if planned_on_date.is_empty() {
+            "设置本日期望交付…".into()
+        } else {
+            "调整本日期望交付…".into()
+        };
+        panel = panel.child(context_menu_action(
+            "ctx-set-delivery",
+            delivery_label,
+            theme.text_primary,
+            theme,
+            cx,
+            move |this, _window, cx| {
+                this.open_date_cell_menu(task_id, date, position, cx);
+            },
+        ));
+    }
+
+    panel = panel
         .when_some(override_section, |el, (day_kind, override_rows)| {
             el.child(div().h(px(1.0)).mx_1().my_0p5().bg(theme.grid_line))
                 .child(
@@ -844,7 +880,7 @@ pub(super) fn render_task_context_menu(
             if total == 1 {
                 let link = &task_links[0];
                 let url = link.url.clone();
-                let label = format!("打开单据 · {}", link.display_title());
+                let label = format!("打开链接 · {}", link.display_title());
                 el = el.child(render_context_link_row(
                     ("ctx-open-link", 0_usize),
                     label,
@@ -969,6 +1005,18 @@ pub(super) fn render_task_context_menu(
     )
     .with_priority(2)
     .into_any_element()
+}
+
+fn has_real_wait(stage: &flux_core::TaskStage, today: CivilDate) -> bool {
+    if stage.skipped || stage.stage_key == flux_core::StageKey::Release {
+        return false;
+    }
+    stage.state() == flux_core::StageState::Waiting
+        || stage.wait_calendar_days(today) > 0
+        || stage
+            .wait_reason
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
 }
 
 fn render_context_link_row(

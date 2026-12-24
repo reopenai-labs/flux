@@ -1874,6 +1874,197 @@ impl WorkspaceView {
         );
     }
 
+    pub(crate) fn start_release_link_add(
+        &mut self,
+        release_id: ProjectReleaseId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.open_release_link_editor(release_id, None, "", "", window, cx);
+    }
+
+    pub(crate) fn start_release_link_edit(
+        &mut self,
+        release_id: ProjectReleaseId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(link) = self
+            .project_releases
+            .iter()
+            .find(|r| r.id == release_id)
+            .and_then(|r| r.links.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.open_release_link_editor(release_id, Some(index), &link.title, &link.url, window, cx);
+    }
+
+    fn open_release_link_editor(
+        &mut self,
+        release_id: ProjectReleaseId,
+        edit_index: Option<usize>,
+        initial_title: &str,
+        initial_url: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let return_focus = self.focus_handle.clone();
+        let title_owned = initial_title.to_string();
+        let url_owned = initial_url.to_string();
+        let title_input = cx.new(|cx| {
+            let mut input =
+                TextInput::new("标题（可选）", cx).with_return_focus(return_focus.clone());
+            input.set_value(&title_owned, cx);
+            input
+        });
+        let url_input = cx.new(|cx| {
+            let mut input = TextInput::new("https://…", cx).with_return_focus(return_focus.clone());
+            input.set_value(&url_owned, cx);
+            input
+        });
+        let sub_title = cx.subscribe(&title_input, |this, _, event, cx| match event {
+            TextInputEvent::Submit => this.submit_release_link_edit(cx),
+            TextInputEvent::Cancel => this.cancel_release_link_edit(cx),
+            _ => {}
+        });
+        let sub_url = cx.subscribe(&url_input, |this, _, event, cx| match event {
+            TextInputEvent::Submit => this.submit_release_link_edit(cx),
+            TextInputEvent::Cancel => this.cancel_release_link_edit(cx),
+            _ => {}
+        });
+        let url_focus = url_input.read(cx).focus_handle(cx);
+        self.inspector_release_link_edit = Some(crate::workspace::ReleaseLinkEditState {
+            release_id,
+            edit_index,
+            title_input,
+            url_input,
+            error: None,
+            _subscriptions: vec![sub_title, sub_url],
+        });
+        window.focus(&url_focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_release_link_edit(&mut self, cx: &mut Context<'_, Self>) {
+        if self.inspector_release_link_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_release_link_edit(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some(state) = self.inspector_release_link_edit.as_ref() else {
+            return;
+        };
+        let release_id = state.release_id;
+        let edit_index = state.edit_index;
+        let title = state.title_input.read(cx).value().trim().to_string();
+        let url = state.url_input.read(cx).value().trim().to_string();
+        if let Err(err) = flux_core::validate_external_url(&url) {
+            if let Some(state) = self.inspector_release_link_edit.as_mut() {
+                state.error = Some(err.to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(mut links) = self
+            .project_releases
+            .iter()
+            .find(|r| r.id == release_id)
+            .map(|r| r.links.clone())
+        else {
+            return;
+        };
+        let next_link = flux_core::TaskLink { title, url };
+        if let Some(idx) = edit_index {
+            if idx < links.len() {
+                links[idx] = next_link;
+            }
+        } else {
+            links.push(next_link);
+        }
+        self.inspector_release_link_edit = None;
+        self.persist_release_links(project_id, release_id, links, cx);
+    }
+
+    pub(crate) fn delete_release_link(
+        &mut self,
+        release_id: ProjectReleaseId,
+        index: usize,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(project_id) = self.selected_project_id else {
+            return;
+        };
+        let Some(mut links) = self
+            .project_releases
+            .iter()
+            .find(|r| r.id == release_id)
+            .map(|r| r.links.clone())
+        else {
+            return;
+        };
+        if index >= links.len() {
+            return;
+        }
+        links.remove(index);
+        if self
+            .inspector_release_link_edit
+            .as_ref()
+            .is_some_and(|s| s.release_id == release_id)
+        {
+            self.inspector_release_link_edit = None;
+        }
+        self.persist_release_links(project_id, release_id, links, cx);
+    }
+
+    fn persist_release_links(
+        &mut self,
+        project_id: ProjectId,
+        release_id: ProjectReleaseId,
+        links: Vec<flux_core::TaskLink>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let repo = self.project_repo.clone();
+        let switch_epoch = self.project_switch_epoch;
+        self.enqueue_workspace_write(
+            Some(project_id),
+            move || repo.update_release_links(project_id, release_id, &links),
+            move |this, result, cx| match result {
+                Ok(updated) => {
+                    if this.selected_project_id == Some(project_id)
+                        && this.project_switch_epoch == switch_epoch
+                    {
+                        if let Some(slot) = this
+                            .project_releases
+                            .iter_mut()
+                            .find(|r| r.id == updated.id)
+                        {
+                            *slot = updated;
+                        }
+                        this.project_meta_version = this.project_meta_version.wrapping_add(1);
+                        this.inspector_error = None;
+                        this.trigger_inspector_save_feedback(cx);
+                    }
+                    this.refresh_project_releases_for(project_id, cx);
+                }
+                Err(err) => {
+                    if this.selected_project_id == Some(project_id)
+                        && this.project_switch_epoch == switch_epoch
+                    {
+                        this.inspector_error = Some(err.to_string());
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn update_project_release_date(
         &mut self,
         project_id: ProjectId,
@@ -2776,6 +2967,8 @@ mod tests {
             release_date: date.and_then(|(y, m, d)| flux_core::CivilDate::new(y, m, d)),
             released: false,
             notes: String::new(),
+            links: Vec::new(),
+            links_raw_corrupted: None,
         };
         let releases = vec![
             make(1, "1.0.0", Some((2026, 10, 1))),

@@ -178,6 +178,10 @@ impl WorkspaceView {
         let inspector_member_search_input = cx.new(|cx| {
             TextInput::new_embedded("搜索...", cx).with_return_focus(workspace_focus.clone())
         });
+        let inspector_release_search_input = cx.new(|cx| {
+            TextInput::new_embedded("搜索版本号或说明…", cx)
+                .with_return_focus(workspace_focus.clone())
+        });
         let inspector_new_release_version_input = cx.new(|cx| {
             TextInput::new("如 v2.5 或 v2.4.1", cx).with_return_focus(workspace_focus.clone())
         });
@@ -287,6 +291,25 @@ impl WorkspaceView {
                     this.inspector_adding_member = false;
                     this.inspector_error = None;
                     cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        inspector_subscriptions.push(cx.observe(
+            &inspector_release_search_input,
+            |_this, _, cx| {
+                cx.notify();
+            },
+        ));
+        inspector_subscriptions.push(cx.subscribe(
+            &inspector_release_search_input,
+            |_this, entity, event, cx| match event {
+                TextInputEvent::Submit | TextInputEvent::Cancel => {
+                    let has_text = !entity.read(cx).value().trim().is_empty();
+                    if has_text {
+                        entity.update(cx, |input, cx| input.set_value("", cx));
+                        cx.notify();
+                    }
                 }
                 _ => {}
             },
@@ -487,6 +510,7 @@ impl WorkspaceView {
             retained_history_tasks: std::collections::HashSet::new(),
             retained_history_revision: 0,
             cached_history_view_range: None,
+            history_zoom_lock: None,
             history_partition_cache: std::cell::RefCell::new(None),
             history_fade_in: std::collections::HashMap::new(),
             history_fade_task: None,
@@ -508,6 +532,9 @@ impl WorkspaceView {
             inspector_release_rename: None,
             inspector_release_notes_edit: None,
             inspector_released_expanded: false,
+            inspector_release_search_input,
+            inspector_released_toggled_months: std::collections::HashSet::new(),
+            inspector_release_link_edit: None,
             inspector_highlighted_release_id: None,
             inspector_group_name_input,
             inspector_link_title_input,
@@ -1070,6 +1097,7 @@ impl WorkspaceView {
         self.retained_history_tasks.clear();
         self.retained_history_revision = self.retained_history_revision.wrapping_add(1);
         self.cached_history_view_range = None;
+        self.history_zoom_lock = None;
         self.history_partition_cache.borrow_mut().take();
         self.history_fade_in.clear();
         self.history_fade_task = None;
@@ -1080,6 +1108,8 @@ impl WorkspaceView {
         self.inspector_release_rename = None;
         self.inspector_release_notes_edit = None;
         self.inspector_released_expanded = false;
+        self.inspector_released_toggled_months.clear();
+        self.inspector_release_link_edit = None;
         self.inspector_highlighted_release_id = None;
         self.inspector_new_release_date = None;
         self.inspector_link_error = None;
@@ -1577,27 +1607,51 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Switches the timeline density while preserving the left-most visible date.
+    /// Switches the timeline density using a today-first, viewport-center fallback anchor,
+    /// decoupling zoom-induced viewport widening from automatic historical task expansion.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub(crate) fn set_timeline_scale(&mut self, scale: TimelineScale, cx: &mut Context<'_, Self>) {
         if self.timeline_scale == scale {
             return;
         }
         self.clear_timeline_hover();
+        let today = CivilDate::today();
+        let (timeline_start, total_days) = self.compute_timeline_window_at(today);
         let old_width = self.day_width();
-        let offset = self.timeline_h_scroll.offset();
-        let old_scroll = (-f32::from(offset.x)).max(0.0);
-        let viewed_days = (old_scroll / old_width).round() as i64;
+        let viewport_w = f32::from(self.timeline_h_scroll.bounds().size.width).max(240.0);
+        let old_scroll = (-f32::from(self.timeline_h_scroll.offset().x)).max(0.0);
+        let prev_view_start = timeline_start.add_days((old_scroll / old_width).floor() as i64);
+        let history_floor = self
+            .history_zoom_lock
+            .map_or(prev_view_start, |(floor, _)| floor.max(prev_view_start));
+        let today_offset_days = timeline_start.days_between(today) as f32;
+        let today_old_x = today_offset_days * old_width;
+        let today_in_viewport = today_old_x >= old_scroll && today_old_x <= old_scroll + viewport_w;
+
         self.timeline_scale = scale;
         let new_width = self.day_width();
-        let (_, total_days) = self.compute_timeline_window();
         let total_w = (total_days as f32) * new_width;
-        let viewport_w = f32::from(self.timeline_h_scroll.bounds().size.width).max(240.0);
         let max_scroll = (total_w - viewport_w).max(0.0);
-        let next_scroll = ((viewed_days as f32) * new_width).clamp(0.0, max_scroll);
-        self.cached_history_view_range = None;
+        let next_scroll = if today_in_viewport {
+            let today_rel_x = today_old_x - old_scroll;
+            (today_offset_days * new_width - today_rel_x).clamp(0.0, max_scroll)
+        } else {
+            let center_days = (old_scroll + viewport_w * 0.5) / old_width;
+            (center_days * new_width - viewport_w * 0.5).clamp(0.0, max_scroll)
+        };
+        let (new_view_start, new_view_end) = self.timeline_viewport_date_range(today, -next_scroll);
+        if new_view_start < history_floor {
+            self.history_zoom_lock = Some((history_floor, new_view_start));
+        } else {
+            self.history_zoom_lock = None;
+        }
+        self.cached_history_view_range = Some((
+            self.history_zoom_lock
+                .map_or(new_view_start, |(floor, _)| new_view_start.max(floor)),
+            new_view_end,
+        ));
+        self.history_partition_cache.borrow_mut().take();
         self.apply_timeline_horizontal_scroll(next_scroll, cx);
-        self.on_timeline_viewport_moved(-next_scroll, cx);
         self.persist_ui_state(cx);
         cx.notify();
     }

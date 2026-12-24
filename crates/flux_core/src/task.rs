@@ -845,6 +845,8 @@ mod tests {
                 release_date: Some(today.add_days(-1)),
                 released: true,
                 notes: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
             },
             ProjectRelease {
                 id: ProjectReleaseId(2),
@@ -853,6 +855,8 @@ mod tests {
                 release_date: Some(today.add_days(5)),
                 released: false,
                 notes: String::new(),
+                links: Vec::new(),
+                links_raw_corrupted: None,
             },
         ];
 

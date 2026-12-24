@@ -292,18 +292,28 @@ impl WorkspaceView {
             }
             let bar_changed = self.bar_hovered_task != Some(task_id);
             self.bar_hovered_task = Some(task_id);
-            if self.hovered_timeline_task == Some(task_id)
-                || self.hover_pending_task == Some(task_id)
-            {
+            self.hover_anchor = window.mouse_position();
+            if self.hovered_timeline_task == Some(task_id) {
+                // Cancel any pending exit hysteresis timer when re-entering the same row.
+                self.hover_task_timer = None;
                 return;
             }
-            let had_visible_card = self.hovered_timeline_task.is_some();
+            // Cross-row switch while HUD is already visible: 0ms instant response.
+            if self.hovered_timeline_task.is_some() {
+                self.hover_pending_task = None;
+                self.hover_task_timer = None;
+                self.hovered_timeline_task = Some(task_id);
+                cx.notify();
+                return;
+            }
+            if self.hover_pending_task == Some(task_id) {
+                return;
+            }
+            // Cold start delay: 160ms.
             self.hover_pending_task = Some(task_id);
-            self.hovered_timeline_task = None;
-            self.hover_anchor = window.mouse_position();
             self.hover_task_timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(150))
+                    .timer(Duration::from_millis(160))
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.hover_pending_task == Some(task_id) {
@@ -317,7 +327,7 @@ impl WorkspaceView {
                     }
                 });
             }));
-            if had_visible_card || bar_changed {
+            if bar_changed {
                 cx.notify();
             }
         } else {
@@ -335,8 +345,23 @@ impl WorkspaceView {
                     .hovered_expected_stage
                     .is_none_or(|(expected_task, _)| expected_task != task_id)
             {
-                self.hovered_timeline_task = None;
-                changed = true;
+                // Exit hysteresis: 70ms grace window prevents flicker when scrubbing across rows.
+                self.hover_task_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(70))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.bar_hovered_task.is_none()
+                            && this.hovered_timeline_task == Some(task_id)
+                            && this
+                                .hovered_expected_stage
+                                .is_none_or(|(expected_task, _)| expected_task != task_id)
+                        {
+                            this.hovered_timeline_task = None;
+                            cx.notify();
+                        }
+                    });
+                }));
             }
             if changed {
                 cx.notify();
@@ -445,7 +470,7 @@ impl WorkspaceView {
             .or_else(|| self.expected_marker_drag().map(|drag| drag.task_id))
     }
 
-    fn timeline_viewport_date_range(
+    pub(super) fn timeline_viewport_date_range(
         &self,
         today: CivilDate,
         scroll_left: f32,
@@ -613,7 +638,16 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let today = CivilDate::today();
-        let (view_start, view_end) = self.timeline_viewport_date_range(today, scroll_left);
+        let (raw_view_start, view_end) = self.timeline_viewport_date_range(today, scroll_left);
+        if let Some((_, zoom_start)) = self.history_zoom_lock
+            && raw_view_start < zoom_start
+        {
+            // User actively scrolled left into history: release the zoom lock.
+            self.history_zoom_lock = None;
+        }
+        let view_start = self
+            .history_zoom_lock
+            .map_or(raw_view_start, |(floor, _)| raw_view_start.max(floor));
         // Day-boundary caching: skip all historical filtering/sorting when scrolling within the same day window.
         if self.cached_history_view_range == Some((view_start, view_end)) {
             return;

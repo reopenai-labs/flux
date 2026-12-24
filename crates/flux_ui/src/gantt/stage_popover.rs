@@ -670,6 +670,10 @@ pub(super) fn render_stage_menu(
                             .w_full(),
                         );
                     } else {
+                        let mark_blocked_action = StagePopoverAction::MarkBlocked {
+                            stage_id: cur_stage_id,
+                        };
+                        let mark_blocked_focused = is_action_focused(mark_blocked_action);
                         let row = div()
                             .flex()
                             .items_center()
@@ -703,9 +707,106 @@ pub(super) fn render_stage_menu(
                                     cx,
                                 )
                                 .flex_shrink_0(),
+                            )
+                            .child(
+                                action_button(
+                                    "stage-mark-blocked",
+                                    raw_id.saturating_add(6),
+                                    "阻塞",
+                                    mark_blocked_action,
+                                    task_id,
+                                    mark_blocked_focused,
+                                    pending,
+                                    false,
+                                    theme,
+                                    cx,
+                                )
+                                .flex_shrink_0(),
                             );
                         panel = panel.child(row);
                     }
+                }
+                StageState::Blocked => {
+                    let cur_stage_id = current.id;
+                    let unblock_action = StagePopoverAction::ClearBlocked {
+                        stage_id: cur_stage_id,
+                    };
+                    let unblock_focused = is_action_focused(unblock_action);
+                    let edit_reason_action = StagePopoverAction::EditWaitInfo {
+                        stage_id: cur_stage_id,
+                    };
+                    let edit_reason_focused = is_action_focused(edit_reason_action);
+                    let reason = current
+                        .wait_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    panel = panel.child(
+                        div()
+                            .mb_1()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(theme.danger.opacity(0.12))
+                            .border_1()
+                            .border_color(theme.danger.opacity(0.45))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.danger)
+                                    .child(format!("⊗ 「{}」已阻塞", current.stage_key.label())),
+                            )
+                            .when_some(reason, |el, text| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(theme.font_px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(text),
+                                )
+                            }),
+                    );
+                    let row = div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            action_button(
+                                "stage-clear-blocked",
+                                raw_id.saturating_add(7),
+                                format!("▶ 解除「{}」阻塞", current.stage_key.label()),
+                                unblock_action,
+                                task_id,
+                                unblock_focused,
+                                pending,
+                                true,
+                                theme,
+                                cx,
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            action_button(
+                                "stage-blocked-reason",
+                                raw_id.saturating_add(8),
+                                "✎ 原因",
+                                edit_reason_action,
+                                task_id,
+                                edit_reason_focused,
+                                pending,
+                                false,
+                                theme,
+                                cx,
+                            )
+                            .flex_shrink_0(),
+                        );
+                    panel = panel.child(row);
                 }
                 StageState::InProgress => {
                     let mut row = div().flex().items_center().gap_1p5();
@@ -771,6 +872,25 @@ pub(super) fn render_stage_menu(
                             .px_0(),
                         );
                     }
+                    let block_action = StagePopoverAction::MarkBlocked {
+                        stage_id: current.id,
+                    };
+                    let block_focused = is_action_focused(block_action);
+                    row = row.child(
+                        action_button(
+                            "stage-in-progress-block",
+                            raw_id.saturating_add(9),
+                            "阻塞",
+                            block_action,
+                            task_id,
+                            block_focused,
+                            pending,
+                            false,
+                            theme,
+                            cx,
+                        )
+                        .flex_shrink_0(),
+                    );
                     panel = panel.child(row);
                 }
                 StageState::Done | StageState::Skipped => {}
@@ -825,37 +945,66 @@ pub(super) fn render_stage_menu(
     let today = CivilDate::today();
     let calendar = view.calendar.as_ref();
     let stage_count = sorted.len();
+    let preview_jump_target_idx = hovered_stage_id
+        .filter(|&sid| has_jump_action(&actions, sid))
+        .and_then(|sid| sorted.iter().position(|s| s.id == sid));
     for (idx, stage) in sorted.iter().enumerate() {
         let stage_id = stage.id;
         let state = stage.state();
         let is_current = current_id == Some(stage_id);
         let stage_color: Hsla = theme.stage_pair(stage.stage_key).text;
+        let is_release_stage = stage.stage_key == flux_core::StageKey::Release;
+        let is_ready_to_ship = is_release_stage && state == StageState::Waiting;
+        let will_auto_complete = preview_jump_target_idx.is_some_and(|target_idx| {
+            idx < target_idx && matches!(state, StageState::InProgress | StageState::Blocked)
+        });
+        let will_auto_skip = preview_jump_target_idx.is_some_and(|target_idx| {
+            idx < target_idx && matches!(state, StageState::NotStarted | StageState::Waiting)
+        });
         let (icon, icon_color) = match state {
             StageState::Done => ("✓", theme.success_text),
             StageState::Skipped => ("⊘", theme.text_muted),
+            StageState::Blocked => ("⊗", theme.danger),
             StageState::InProgress => ("●", stage_color),
+            StageState::Waiting if is_ready_to_ship => ("●", theme.success_text),
             StageState::Waiting => ("◌", theme.warning.text),
             StageState::NotStarted => ("○", theme.text_muted),
         };
-        let status_text: SharedString = match state {
-            StageState::Waiting => {
-                let days = stage.wait_workdays(today, calendar, task.project_id).max(0);
-                if days >= 1 {
-                    format!("等待中 · {days}天").into()
-                } else {
-                    "等待中".into()
+        let status_text: SharedString = if will_auto_complete {
+            "将完成".into()
+        } else if will_auto_skip {
+            "将跳过".into()
+        } else {
+            match state {
+                StageState::Waiting if is_ready_to_ship => "待上线".into(),
+                StageState::Waiting => {
+                    let days = stage.wait_workdays(today, calendar, task.project_id).max(0);
+                    if days >= 1 {
+                        format!("等待中 · {days}天").into()
+                    } else {
+                        "等待中".into()
+                    }
                 }
+                StageState::Blocked => "阻塞中".into(),
+                StageState::Skipped => "已跳过".into(),
+                other => other.label().into(),
             }
-            StageState::Skipped => "已跳过".into(),
-            other => other.label().into(),
         };
-        let status_color = match state {
-            StageState::InProgress => stage_color,
-            StageState::Waiting => theme.warning.text,
-            StageState::Done => theme.success_text,
-            StageState::Skipped | StageState::NotStarted => theme.text_muted,
+        let status_color = if will_auto_complete {
+            theme.success_text
+        } else if will_auto_skip {
+            theme.warning.text
+        } else {
+            match state {
+                StageState::InProgress => stage_color,
+                StageState::Blocked => theme.danger,
+                StageState::Waiting if is_ready_to_ship => theme.success_text,
+                StageState::Waiting => theme.warning.text,
+                StageState::Done => theme.success_text,
+                StageState::Skipped | StageState::NotStarted => theme.text_muted,
+            }
         };
-        let label_color = if state == StageState::Skipped {
+        let label_color = if state == StageState::Skipped || will_auto_skip {
             theme.text_muted
         } else {
             theme.text_primary
@@ -871,6 +1020,7 @@ pub(super) fn render_stage_menu(
                 FontWeight::NORMAL
             })
             .text_color(label_color)
+            .when(will_auto_skip, gpui::Styled::line_through)
             .child(stage.stage_key.label());
 
         let rollback_action = StagePopoverAction::RollbackTo {
@@ -882,7 +1032,6 @@ pub(super) fn render_stage_menu(
         let is_row_hovered = hovered_stage_id == Some(stage_id);
         let show_row_actions =
             (is_jumpable || is_rollbackable) && (is_row_hovered || is_row_focused);
-        let is_release_stage = stage.stage_key == flux_core::StageKey::Release;
 
         // Vertical track connector colors: soft green along completed segments, subtle border otherwise.
         let prev_done = idx > 0
@@ -900,7 +1049,7 @@ pub(super) fn render_stage_menu(
             theme.border
         };
 
-        let node_dot: gpui::AnyElement = if state == StageState::Waiting {
+        let node_dot: gpui::AnyElement = if state == StageState::Waiting && !is_ready_to_ship {
             div()
                 .size(px(9.5))
                 .rounded_full()
@@ -950,7 +1099,12 @@ pub(super) fn render_stage_menu(
             .flex()
             .items_center()
             .gap_1p5()
-            .when(is_current || is_row_focused, |el| el.bg(current_row_bg))
+            .when(will_auto_complete, |el| el.bg(theme.success.opacity(0.10)))
+            .when(will_auto_skip, |el| el.bg(theme.warning.fill.opacity(0.10)))
+            .when(
+                (is_current || is_row_focused) && !will_auto_complete && !will_auto_skip,
+                |el| el.bg(current_row_bg),
+            )
             .when(is_jumpable || is_rollbackable, |el| {
                 el.hover(move |s| s.bg(current_row_bg))
                     .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {

@@ -673,8 +673,11 @@ fn render_gantt_body(
     let view_start_offset = ((-timeline_scroll_left).max(0.0) / day_width).floor() as i64;
     #[allow(clippy::cast_possible_truncation)]
     let view_span_days = (timeline_viewport_width / day_width).ceil().max(1.0) as i64;
-    let view_start = ctx.timeline_start.add_days(view_start_offset);
-    let view_end = view_start.add_days(view_span_days);
+    let raw_view_start = ctx.timeline_start.add_days(view_start_offset);
+    let view_start = view
+        .history_zoom_lock
+        .map_or(raw_view_start, |(floor, _)| raw_view_start.max(floor));
+    let view_end = raw_view_start.add_days(view_span_days);
     let dragged_task_id = match view.active_drag {
         Some(crate::workspace::ActiveDrag::TaskBar(bar)) => Some(bar.task_id),
         Some(crate::workspace::ActiveDrag::StageSegment(stage)) => Some(stage.task_id),
@@ -1833,9 +1836,9 @@ impl ProgressBucket {
     /// Whether a task matches the bucket when used as a bottom-bar filter.
     pub(crate) fn matches_task(self, task: &Task) -> bool {
         match self {
-            Self::Waiting => {
-                task.current_stage().map(flux_core::TaskStage::state) == Some(StageState::Waiting)
-            }
+            Self::Waiting => task.current_stage().is_some_and(|stage| {
+                stage.stage_key != StageKey::Release && stage.state() == StageState::Waiting
+            }),
             Self::Delayed => false,
             _ => Self::for_task(task) == self,
         }
@@ -1896,6 +1899,137 @@ fn task_progress_bucket(task: &Task) -> ProgressBucket {
     }
 }
 
+/// Single source of truth describing why an unfinished task is delayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskDelayInfo {
+    /// Calendar days elapsed past `task.end_date` when `task.end_date < today`.
+    pub(crate) past_end_days: Option<i64>,
+    /// Whether the task's bound unreleased milestone is at risk or already overdue.
+    pub(crate) launch_at_risk: bool,
+    /// Calendar days by which the task or its unreleased milestone is past `release_date`.
+    pub(crate) release_overdue_days: Option<i64>,
+    /// True when the task is `ReadyToShip` (all pre-release stages delivered) and its
+    /// bound unreleased milestone has passed its planned release date.
+    pub(crate) ready_to_ship_milestone_overdue: bool,
+    /// Non-skipped incomplete pre-release stages whose expected delivery date is overdue,
+    /// paired with their overdue workday count.
+    pub(crate) overdue_stages: Vec<(flux_core::StageId, StageKey, i64)>,
+}
+
+impl TaskDelayInfo {
+    /// Compact primary delay figure for inline badges: prefers `past_end_days`,
+    /// then the maximum overdue workday count across overdue stages, then
+    /// `release_overdue_days`.
+    pub(crate) fn headline_days(&self) -> Option<i64> {
+        self.past_end_days
+            .or_else(|| self.overdue_stages.iter().map(|&(_, _, days)| days).max())
+            .or(self.release_overdue_days)
+    }
+
+    /// Multi-reason tooltip copy explaining every active delay cause.
+    pub(crate) fn tooltip_summary(&self) -> String {
+        if self.ready_to_ship_milestone_overdue {
+            return self.release_overdue_days.map_or_else(
+                || "所属里程碑已逾期尚未发布".to_string(),
+                |days| format!("所属里程碑已逾期 {days} 天尚未发布"),
+            );
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(days) = self.past_end_days {
+            parts.push(format!("已过计划结束日 {days} 天"));
+        }
+        if let Some(days) = self.release_overdue_days {
+            parts.push(format!("超出所属里程碑计划日 {days} 天"));
+        } else if self.launch_at_risk {
+            parts.push("超出所属里程碑计划日".to_string());
+        }
+        for &(_, key, days) in &self.overdue_stages {
+            parts.push(format!("{}期望交付逾期 {days} 个工作日", key.label()));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Computes the structured delay breakdown for a task according to its
+/// [`flux_core::TaskLifecycle`], returning `None` for backlog, shipped/done,
+/// or on-track tasks.
+pub(crate) fn task_delay_info(
+    task: &Task,
+    releases: &[flux_core::ProjectRelease],
+    today: CivilDate,
+    calendar: &WorkCalendar,
+) -> Option<TaskDelayInfo> {
+    let lifecycle = task.lifecycle();
+    if task.is_in_backlog()
+        || matches!(task.status, TaskStatus::Done)
+        || matches!(lifecycle, flux_core::TaskLifecycle::Shipped { .. })
+    {
+        return None;
+    }
+
+    let bound_release = task
+        .release_id
+        .and_then(|rid| releases.iter().find(|r| r.id == rid));
+
+    if matches!(lifecycle, flux_core::TaskLifecycle::ReadyToShip) {
+        let overdue_days = bound_release
+            .filter(|rel| !rel.released)
+            .and_then(|rel| rel.release_date)
+            .filter(|&release_date| release_date < today)
+            .map(|release_date| release_date.days_between(today))?;
+        return Some(TaskDelayInfo {
+            past_end_days: None,
+            launch_at_risk: true,
+            release_overdue_days: Some(overdue_days),
+            ready_to_ship_milestone_overdue: true,
+            overdue_stages: Vec::new(),
+        });
+    }
+
+    let past_end_days = task
+        .end_date()
+        .filter(|&end| end < today)
+        .map(|end| end.days_between(today));
+    let mut overdue_stage_refs: Vec<&flux_core::TaskStage> = task
+        .stages
+        .iter()
+        .filter(|stage| {
+            stage.stage_key != StageKey::Release
+                && !stage.skipped
+                && stage.expected_delivery_status(today, 0, calendar, task.project_id)
+                    == ExpectedDeliveryStatus::Overdue
+        })
+        .collect();
+    overdue_stage_refs.sort_by_key(|stage| stage.order_key());
+    let overdue_stages: Vec<(flux_core::StageId, StageKey, i64)> = overdue_stage_refs
+        .into_iter()
+        .map(|stage| {
+            let days = stage.delivery_overdue_workdays(today, calendar, task.project_id);
+            (stage.id, stage.stage_key, days)
+        })
+        .collect();
+
+    let release_overdue_days = bound_release
+        .filter(|rel| !rel.released)
+        .and_then(|rel| rel.release_date)
+        .and_then(|release_date| {
+            let effective_end = task.end_date().map_or(today, |end| end.max(today));
+            (effective_end > release_date).then(|| release_date.days_between(effective_end))
+        });
+    let launch_at_risk = release_overdue_days.is_some();
+
+    if past_end_days.is_none() && !launch_at_risk && overdue_stages.is_empty() {
+        return None;
+    }
+    Some(TaskDelayInfo {
+        past_end_days,
+        launch_at_risk,
+        release_overdue_days,
+        ready_to_ship_milestone_overdue: false,
+        overdue_stages,
+    })
+}
+
 /// Whether a task is delayed: its schedule runs past its assigned release date,
 /// its end date is in the past while unfinished, or one of its stages has an
 /// overdue expected delivery date.
@@ -1905,23 +2039,7 @@ pub(crate) fn task_is_delayed(
     today: CivilDate,
     calendar: &WorkCalendar,
 ) -> bool {
-    if matches!(task.status, TaskStatus::Done) {
-        return false;
-    }
-    let release_date = task.release_id.and_then(|rid| {
-        releases
-            .iter()
-            .find(|r| r.id == rid)
-            .and_then(|r| r.release_date)
-    });
-    if task.is_release_overdue(release_date) || task.end_date().is_some_and(|end| end < today) {
-        return true;
-    }
-    task.stages.iter().any(|stage| {
-        !stage.skipped
-            && stage.expected_delivery_status(today, 0, calendar, task.project_id)
-                == ExpectedDeliveryStatus::Overdue
-    })
+    task_delay_info(task, releases, today, calendar).is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1944,7 +2062,9 @@ impl StatusBarStats {
                 continue;
             }
             bucket_counts[task_progress_bucket(task).index()] += 1;
-            if task.current_stage().map(flux_core::TaskStage::state) == Some(StageState::Waiting) {
+            if task.current_stage().is_some_and(|stage| {
+                stage.stage_key != StageKey::Release && stage.state() == StageState::Waiting
+            }) {
                 waiting += 1;
             }
             if task_is_delayed(task, releases, today, calendar) {
@@ -2430,6 +2550,7 @@ mod tests {
             started_at: started.map(|offset| unix_day_start(day(offset))),
             completed_at: completed.map(|offset| unix_day_start(day(offset))),
             skipped: false,
+            blocked: false,
             wait_reason: None,
             note: None,
             assignees: Vec::new(),
@@ -2531,13 +2652,21 @@ mod tests {
 
     #[test]
     fn release_stage_in_progress_or_waiting_is_not_counted_as_released() {
-        use super::{ProgressBucket, task_progress_bucket};
+        use super::{ProgressBucket, StatusBarStats, task_progress_bucket};
 
         let mut waiting_stages = completed_through_uat();
         waiting_stages[5].ready_at = Some(unix_day_start(day(5)));
         let mut waiting = task(waiting_stages);
         waiting.status = TaskStatus::Uat;
         assert_eq!(task_progress_bucket(&waiting), ProgressBucket::Release);
+        assert!(!ProgressBucket::Waiting.matches_task(&waiting));
+        let stats = StatusBarStats::compute(
+            std::slice::from_ref(&waiting),
+            &[],
+            day(8),
+            &flux_core::WorkCalendar::weekday_only(),
+        );
+        assert_eq!(stats.bucket_counts[ProgressBucket::Waiting.index()], 0);
 
         let mut started_stages = completed_through_uat();
         started_stages[5].started_at = Some(unix_day_start(day(6)));
@@ -2655,6 +2784,8 @@ mod tests {
             release_date: Some(day(5)),
             released: false,
             notes: String::new(),
+            links: Vec::new(),
+            links_raw_corrupted: None,
         }];
         let stats = StatusBarStats::compute(
             &[delayed],
@@ -2668,8 +2799,8 @@ mod tests {
     }
 
     #[test]
-    fn delayed_covers_overdue_stage_and_past_end_date() {
-        use super::task_is_delayed;
+    fn delayed_covers_overdue_stage_and_past_end_date() -> Result<(), &'static str> {
+        use super::{task_delay_info, task_is_delayed};
 
         let calendar = flux_core::WorkCalendar::weekday_only();
         let today = day(5);
@@ -2681,6 +2812,16 @@ mod tests {
             end_date: day(4),
         };
         assert!(task_is_delayed(&past_end, &[], today, &calendar));
+        let info = task_delay_info(&past_end, &[], today, &calendar).ok_or("past_end delayed")?;
+        assert_eq!(info.past_end_days, Some(1));
+        assert!(!info.launch_at_risk);
+        assert_eq!(info.overdue_stages.len(), 0);
+        assert_eq!(info.headline_days(), Some(1));
+        assert_eq!(info.tooltip_summary(), "已过计划结束日 1 天");
+
+        let mut done_past_end = past_end.clone();
+        done_past_end.status = TaskStatus::Done;
+        assert!(task_delay_info(&done_past_end, &[], today, &calendar).is_none());
 
         let mut overdue_stage = stage(1, StageKey::Design, 0, None, None);
         overdue_stage.planned_end = Some(day(1));
@@ -2690,6 +2831,12 @@ mod tests {
             end_date: day(20),
         };
         assert!(task_is_delayed(&stage_task, &[], today, &calendar));
+        let stage_info =
+            task_delay_info(&stage_task, &[], today, &calendar).ok_or("overdue stage delayed")?;
+        assert_eq!(stage_info.past_end_days, None);
+        assert_eq!(stage_info.overdue_stages.len(), 1);
+        assert_eq!(stage_info.overdue_stages[0].1, StageKey::Design);
+        assert!(stage_info.headline_days().is_some_and(|d| d > 0));
 
         let mut healthy = task(Vec::new());
         healthy.status = TaskStatus::InProgress;
@@ -2698,6 +2845,8 @@ mod tests {
             end_date: day(20),
         };
         assert!(!task_is_delayed(&healthy, &[], today, &calendar));
+        assert!(task_delay_info(&healthy, &[], today, &calendar).is_none());
+        Ok(())
     }
 
     #[test]
@@ -2725,5 +2874,126 @@ mod tests {
         assert_eq!(stats.bucket_counts.len(), PROGRESS_BUCKET_COUNT);
         assert_eq!(stats.bucket_counts[ProgressBucket::Dev.index()], 1);
         assert_eq!(stats.bucket_counts[ProgressBucket::Waiting.index()], 1);
+    }
+
+    fn make_release(
+        id: i64,
+        version: &str,
+        release_date: Option<CivilDate>,
+        released: bool,
+    ) -> flux_core::ProjectRelease {
+        flux_core::ProjectRelease {
+            id: flux_core::ProjectReleaseId(id),
+            project_id: flux_core::ProjectId(1),
+            version: version.into(),
+            release_date,
+            released,
+            notes: String::new(),
+            links: Vec::new(),
+            links_raw_corrupted: None,
+        }
+    }
+
+    #[test]
+    fn ready_to_ship_with_future_milestone_is_not_delayed() {
+        use super::{PROGRESS_BUCKET_COUNT, ProgressBucket, StatusBarStats, task_delay_info};
+
+        let calendar = flux_core::WorkCalendar::weekday_only();
+        let uat_done_day = day(5);
+        let today = day(6);
+        let future_release = make_release(1, "1.0.4", Some(day(13)), false);
+
+        let mut stages = completed_through_uat();
+        stages[5].ready_at = Some(unix_day_start(uat_done_day));
+        let mut ready_task = task(stages);
+        ready_task.status = TaskStatus::Uat;
+        ready_task.release_id = Some(future_release.id);
+        ready_task.schedule = flux_core::TaskSchedule::Scheduled {
+            start_date: day(0),
+            end_date: uat_done_day,
+        };
+
+        assert_eq!(
+            ready_task.lifecycle(),
+            flux_core::TaskLifecycle::ReadyToShip
+        );
+        assert!(
+            task_delay_info(
+                &ready_task,
+                std::slice::from_ref(&future_release),
+                today,
+                &calendar,
+            )
+            .is_none()
+        );
+        let stats = StatusBarStats::compute(
+            std::slice::from_ref(&ready_task),
+            std::slice::from_ref(&future_release),
+            today,
+            &calendar,
+        );
+        assert_eq!(stats.bucket_counts.len(), PROGRESS_BUCKET_COUNT);
+        assert_eq!(stats.bucket_counts[ProgressBucket::Delayed.index()], 0);
+    }
+
+    #[test]
+    fn ready_to_ship_with_past_unreleased_milestone_is_delayed() -> Result<(), &'static str> {
+        use super::task_delay_info;
+
+        let calendar = flux_core::WorkCalendar::weekday_only();
+        let uat_done_day = day(5);
+        let today = day(6);
+        let past_release = make_release(2, "1.0.3", Some(day(4)), false);
+
+        let mut stages = completed_through_uat();
+        stages[5].ready_at = Some(unix_day_start(uat_done_day));
+        let mut ready_task = task(stages);
+        ready_task.status = TaskStatus::Uat;
+        ready_task.release_id = Some(past_release.id);
+        ready_task.schedule = flux_core::TaskSchedule::Scheduled {
+            start_date: day(0),
+            end_date: uat_done_day,
+        };
+
+        let info = task_delay_info(
+            &ready_task,
+            std::slice::from_ref(&past_release),
+            today,
+            &calendar,
+        )
+        .ok_or("expected overdue unreleased milestone delay")?;
+        assert_eq!(info.past_end_days, None);
+        assert!(info.launch_at_risk);
+        assert!(info.ready_to_ship_milestone_overdue);
+        assert_eq!(info.release_overdue_days, Some(2));
+        assert_eq!(info.overdue_stages.len(), 0);
+        assert_eq!(info.headline_days(), Some(2));
+        assert_eq!(info.tooltip_summary(), "所属里程碑已逾期 2 天尚未发布");
+        Ok(())
+    }
+
+    #[test]
+    fn ready_to_ship_without_milestone_is_not_delayed() {
+        use super::task_delay_info;
+
+        let calendar = flux_core::WorkCalendar::weekday_only();
+        let uat_done_day = day(5);
+        let today = day(10);
+
+        let mut stages = completed_through_uat();
+        stages[5].ready_at = Some(unix_day_start(uat_done_day));
+        let mut ready_task = task(stages);
+        ready_task.status = TaskStatus::Uat;
+        ready_task.release_id = None;
+        ready_task.schedule = flux_core::TaskSchedule::Scheduled {
+            start_date: day(0),
+            end_date: uat_done_day,
+        };
+
+        assert_eq!(
+            ready_task.lifecycle(),
+            flux_core::TaskLifecycle::ReadyToShip
+        );
+        assert!(task_delay_info(&ready_task, &[], today, &calendar).is_none());
     }
 }

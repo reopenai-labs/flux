@@ -128,6 +128,10 @@ pub struct ProjectRelease {
     pub release_date: Option<CivilDate>,
     pub released: bool,
     pub notes: String,
+    /// Structured external links attached to this milestone.
+    pub links: Vec<crate::TaskLink>,
+    /// Preserved raw `links_json` when an existing row failed JSON parsing.
+    pub links_raw_corrupted: Option<String>,
 }
 
 /// Selects the nearest unreleased version for sidebar/toolbar display.

@@ -55,8 +55,26 @@ pub(crate) fn render_releases_panel(
     let today = CivilDate::today();
     let releases = &view.project_releases;
     let next_release_id = upcoming_release(releases, today).map(|r| r.id);
+    let search_query = view
+        .inspector_release_search_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_lowercase();
+    let is_searching = !search_query.is_empty();
+    let matches_search = |r: &&ProjectRelease| -> bool {
+        if !is_searching {
+            return true;
+        }
+        r.version.to_lowercase().contains(&search_query)
+            || r.notes.to_lowercase().contains(&search_query)
+    };
 
-    let mut upcoming: Vec<&ProjectRelease> = releases.iter().filter(|r| !r.released).collect();
+    let mut upcoming: Vec<&ProjectRelease> = releases
+        .iter()
+        .filter(|r| !r.released)
+        .filter(matches_search)
+        .collect();
     upcoming.sort_by_key(|r| {
         let bucket = match r.release_date {
             Some(d) if d >= today => 0_u8,
@@ -66,7 +84,11 @@ pub(crate) fn render_releases_panel(
         (bucket, r.release_date, r.id)
     });
 
-    let mut shipped: Vec<&ProjectRelease> = releases.iter().filter(|r| r.released).collect();
+    let mut shipped: Vec<&ProjectRelease> = releases
+        .iter()
+        .filter(|r| r.released)
+        .filter(matches_search)
+        .collect();
     shipped.sort_by(|a, b| {
         a.release_date
             .is_none()
@@ -299,6 +321,49 @@ pub(crate) fn render_releases_panel(
         );
     }
 
+    // Search bar
+    panel = panel.child(
+        div()
+            .w_full()
+            .h(px(28.0))
+            .px_2()
+            .mb_1()
+            .rounded(px(6.0))
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.grid_line)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(view.inspector_release_search_input.clone()),
+            )
+            .when(is_searching, |el| {
+                el.child(
+                    div()
+                        .id("releases-search-clear")
+                        .px_1()
+                        .cursor_pointer()
+                        .text_size(theme.font_px(11.0))
+                        .text_color(theme.text_muted)
+                        .hover(move |s| s.text_color(theme.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.inspector_release_search_input
+                                    .update(cx, |input, cx| input.set_value("", cx));
+                                cx.notify();
+                            }),
+                        )
+                        .child("✕"),
+                )
+            }),
+    );
+
     // Upcoming section
     panel = panel.child(render_section_label("待上线", upcoming.len(), theme));
     if upcoming.is_empty() {
@@ -323,54 +388,100 @@ pub(crate) fn render_releases_panel(
         panel = panel.child(list);
     }
 
-    // Released section (collapsed to 5 by default)
+    // Released section (grouped & folded by YYYY-MM month)
     if !shipped.is_empty() {
-        const DEFAULT_RELEASED_LIMIT: usize = 5;
-        let expanded = view.inspector_released_expanded;
-        let visible_count = if expanded {
-            shipped.len()
-        } else {
-            shipped.len().min(DEFAULT_RELEASED_LIMIT)
-        };
-        let hidden_count = shipped.len().saturating_sub(DEFAULT_RELEASED_LIMIT);
-
         panel = panel.child(div().pt_2().child(render_section_label(
             "已上线",
             shipped.len(),
             theme,
         )));
-        let mut list = div().flex().flex_col().gap_1p5();
-        for release in shipped.iter().take(visible_count) {
-            list = list.child(render_release_card(view, release, false, theme, cx));
-        }
-        if hidden_count > 0 {
-            let toggle_label = if expanded {
-                "收起早期已上线里程碑".to_string()
+
+        let mut month_groups: Vec<(String, Vec<&ProjectRelease>)> = Vec::new();
+        for release in shipped {
+            let key = release.release_date.map_or_else(
+                || "未定日期".to_string(),
+                |d| {
+                    let iso = d.format_iso();
+                    iso.get(..7).unwrap_or(&iso).to_string()
+                },
+            );
+            if let Some(last) = month_groups.last_mut()
+                && last.0 == key
+            {
+                last.1.push(release);
             } else {
-                format!("展开其余 {hidden_count} 个已上线里程碑")
-            };
+                month_groups.push((key, vec![release]));
+            }
+        }
+        let default_open_key = month_groups
+            .iter()
+            .find(|(k, _)| k != "未定日期")
+            .or_else(|| month_groups.first())
+            .map(|(k, _)| k.clone());
+
+        let mut list = div().flex().flex_col().gap_1p5();
+        for (month_idx, (month_key, items)) in month_groups.into_iter().enumerate() {
+            let is_default_open = default_open_key.as_deref() == Some(month_key.as_str());
+            let is_toggled = view.inspector_released_toggled_months.contains(&month_key);
+            let is_open = is_searching || (is_default_open ^ is_toggled);
+            let count = items.len();
+            let toggle_key = month_key.clone();
+
             list = list.child(
                 div()
-                    .id("releases-toggle-history")
-                    .h(px(26.0))
-                    .rounded(px(6.0))
+                    .id(("releases-month-header", month_idx))
+                    .h(px(24.0))
+                    .px_1p5()
+                    .rounded(px(5.0))
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .justify_between()
                     .cursor_pointer()
-                    .text_size(theme.font_px(11.5))
-                    .text_color(theme.text_muted)
-                    .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+                    .hover(move |s| s.bg(theme.surface_hover))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
+                        cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
-                            this.inspector_released_expanded = !this.inspector_released_expanded;
+                            if !this.inspector_released_toggled_months.remove(&toggle_key) {
+                                this.inspector_released_toggled_months
+                                    .insert(toggle_key.clone());
+                            }
                             cx.notify();
                         }),
                     )
-                    .child(toggle_label),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child(if is_open { "▾" } else { "▸" }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.font_px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_features(tabular_nums())
+                                    .text_color(theme.text_secondary)
+                                    .child(month_key),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(10.5))
+                            .font_features(tabular_nums())
+                            .text_color(theme.text_muted)
+                            .child(format!("{count} 个版本")),
+                    ),
             );
+            if is_open {
+                for release in items {
+                    list = list.child(render_release_card(view, release, false, theme, cx));
+                }
+            }
         }
         panel = panel.child(list);
     }
@@ -713,7 +824,12 @@ fn render_release_card(
             )
         });
 
-    // Row 3: Optional release notes (inline editable)
+    // Row 3: Optional release notes + release links
+    let editing_links = view
+        .inspector_release_link_edit
+        .as_ref()
+        .filter(|state| state.release_id == release_id);
+    let has_links = !release.links.is_empty();
     let notes_section = if let Some(input) = editing_notes_input {
         Some(div().w_full().pt_0p5().child(input).into_any_element())
     } else if !release.notes.is_empty() {
@@ -739,7 +855,250 @@ fn render_release_card(
     } else {
         Some(
             div()
-                .id(("release-notes-add", raw_id))
+                .flex()
+                .items_center()
+                .gap_3()
+                .opacity(0.0)
+                .group_hover(group_name.clone(), |s| s.opacity(1.0))
+                .child(
+                    div()
+                        .id(("release-notes-add", raw_id))
+                        .cursor_pointer()
+                        .text_size(theme.font_px(10.5))
+                        .text_color(theme.text_muted)
+                        .hover(move |s| s.text_color(theme.accent_text))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.start_release_notes_edit(release_id, window, cx);
+                            }),
+                        )
+                        .child("+ 添加里程碑说明"),
+                )
+                .when(!has_links && editing_links.is_none(), |el| {
+                    el.child(
+                        div()
+                            .id(("release-link-add-inline", raw_id))
+                            .cursor_pointer()
+                            .text_size(theme.font_px(10.5))
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.text_color(theme.accent_text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.start_release_link_add(release_id, window, cx);
+                                }),
+                            )
+                            .child("+ 添加关联链接"),
+                    )
+                })
+                .into_any_element(),
+        )
+    };
+
+    let links_section: Option<gpui::AnyElement> = if has_links || editing_links.is_some() {
+        let mut box_el = div()
+            .w_full()
+            .pt_1()
+            .border_t_1()
+            .border_color(theme.grid_line)
+            .flex()
+            .flex_col()
+            .gap_1();
+        for (idx, link) in release.links.iter().enumerate() {
+            let url = link.url.clone();
+            let display = link.display_title();
+            let link_row_group: SharedString = format!("rel-link-{raw_id}-{idx}").into();
+            let link_key = raw_id.saturating_mul(100).saturating_add(idx as u64);
+            box_el = box_el.child(
+                div()
+                    .id(("release-link-row", link_key))
+                    .group(link_row_group.clone())
+                    .h(px(22.0))
+                    .px_1()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        div()
+                            .id(("release-link-open", link_key))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    crate::markdown::open_validated_url(this, &url, cx);
+                                }),
+                            )
+                            .child(
+                                gpui::svg()
+                                    .path("link.svg")
+                                    .size(px(11.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.accent_text),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(theme.font_px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(display),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .opacity(0.0)
+                            .group_hover(link_row_group, |s| s.opacity(1.0))
+                            .child(
+                                div()
+                                    .id(("release-link-edit", link_key))
+                                    .px_1()
+                                    .cursor_pointer()
+                                    .text_size(theme.font_px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .hover(move |s| s.text_color(theme.text_primary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            cx.stop_propagation();
+                                            this.start_release_link_edit(
+                                                release_id, idx, window, cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("✎"),
+                            )
+                            .child(
+                                div()
+                                    .id(("release-link-del", link_key))
+                                    .px_1()
+                                    .cursor_pointer()
+                                    .text_size(theme.font_px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .hover(move |s| s.text_color(theme.danger))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_release_link(release_id, idx, cx);
+                                        }),
+                                    )
+                                    .child("✕"),
+                            ),
+                    ),
+            );
+        }
+        if let Some(edit) = editing_links {
+            box_el = box_el.child(
+                div()
+                    .w_full()
+                    .p_1p5()
+                    .rounded(px(6.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(edit.title_input.clone())
+                    .child(edit.url_input.clone())
+                    .when_some(edit.error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(theme.font_px(10.5))
+                                .text_color(theme.danger)
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("release-link-cancel", raw_id))
+                                    .h(px(22.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(theme.font_px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.cancel_release_link_edit(cx);
+                                        }),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id(("release-link-save", raw_id))
+                                    .h(px(22.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .bg(theme.accent_fill)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(theme.font_px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.on_accent)
+                                    .hover(move |s| s.bg(theme.accent_fill_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.submit_release_link_edit(cx);
+                                        }),
+                                    )
+                                    .child("保存"),
+                            ),
+                    ),
+            );
+        } else {
+            box_el = box_el.child(
+                div()
+                    .id(("release-link-add-more", raw_id))
+                    .cursor_pointer()
+                    .text_size(theme.font_px(10.5))
+                    .text_color(theme.text_muted)
+                    .hover(move |s| s.text_color(theme.accent_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.start_release_link_add(release_id, window, cx);
+                        }),
+                    )
+                    .child("+ 添加关联链接"),
+            );
+        }
+        Some(box_el.into_any_element())
+    } else if !release.notes.is_empty() {
+        Some(
+            div()
+                .id(("release-link-add-under-notes", raw_id))
                 .opacity(0.0)
                 .group_hover(group_name.clone(), |s| s.opacity(1.0))
                 .cursor_pointer()
@@ -748,14 +1107,16 @@ fn render_release_card(
                 .hover(move |s| s.text_color(theme.accent_text))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _event, window, cx| {
+                    cx.listener(move |this, _ev, window, cx| {
                         cx.stop_propagation();
-                        this.start_release_notes_edit(release_id, window, cx);
+                        this.start_release_link_add(release_id, window, cx);
                     }),
                 )
-                .child("+ 添加里程碑说明")
+                .child("+ 添加关联链接")
                 .into_any_element(),
         )
+    } else {
+        None
     };
 
     div()
@@ -777,4 +1138,5 @@ fn render_release_card(
         .child(top_row)
         .child(progress_row)
         .when_some(notes_section, gpui::ParentElement::child)
+        .when_some(links_section, gpui::ParentElement::child)
 }
